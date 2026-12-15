@@ -518,6 +518,7 @@ fn spawn_impl(
             .call_invoke_sub_task(&mut store, &func_name, &params_json)
             .await;
         if let Err(e) = result {
+            crate::tools::builtins::stop_turn_jobs().await;
             session.emit_turn_failed(&submission_id_str, &Coded::new(e, "engine.wasm.invocation"));
         }
     });

@@ -214,8 +214,9 @@ async fn run_inner(
         );
     }
 
-    // Drop the conversation explicitly (cascades core shutdown) before exit.
-    drop(convo);
+    // An error can reach the event stream before turn cleanup finishes.
+    // Wait for it here since process::exit skips pending tasks and drops.
+    convo.shutdown().await;
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

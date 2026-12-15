@@ -12,7 +12,7 @@ cd "$(dirname "$0")"
 if command -v wasm-tools >/dev/null 2>&1; then
   # if wasm-tools is available, rebuild wit.
   # this is not always necessary because wit files are checked-in in the repo.
-  wasm-tools component wit ../../src-core/wit/tool --out-dir ./wit
+  wasm-tools component wit ../../core/wit/tool/tool.wit --out-dir ./wit
 fi
 
 cargo component build --release

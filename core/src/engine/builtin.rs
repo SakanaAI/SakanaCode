@@ -360,13 +360,12 @@ mod tests {
         let mut token_usage_count = 0;
         let mut unexpected_terminals = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
-            match event.msg {
-                EventMsg::Error { message, .. } => errors.push(message),
-                EventMsg::TokenUsage { .. } => token_usage_count += 1,
-                EventMsg::TurnAborted | EventMsg::TurnComplete => {
-                    unexpected_terminals.push(event.msg)
-                }
-                _ => {}
+            if let EventMsg::Error { message, .. } = event.msg {
+                errors.push(message);
+            } else if matches!(event.msg, EventMsg::TokenUsage { .. }) {
+                token_usage_count += 1;
+            } else if matches!(event.msg, EventMsg::TurnAborted | EventMsg::TurnComplete) {
+                unexpected_terminals.push(event.msg);
             }
         }
         assert_eq!(errors.len(), 1, "{errors:?}");

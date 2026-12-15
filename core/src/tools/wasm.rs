@@ -890,7 +890,13 @@ pub async fn invoke_wasm_tool(
     let args_json = serde_json::to_string(&args).context("serialize tool arguments")?;
     let cancel = tool_args.cancel().clone();
     let policy = tool_args.policy().clone();
+    let stopped = cancel.clone();
     let mut task = tokio::task::spawn_blocking(move || {
+        // A queued job outlives an aborted caller: one cancelled before a
+        // worker picked it up must not run at all.
+        if stopped.is_cancelled() {
+            anyhow::bail!("cancelled");
+        }
         module.invoke_with_preopens(&tool_name, &args_json, &preopens, Some(policy))
     });
     tokio::select! {
@@ -2208,25 +2214,29 @@ tools = ["get_weather"]
     /// Invoke the `increment` tool on `file`, mounting `dir` writable — the
     /// full path a real call takes, `invoke_wasm_tool` and its preopens
     /// included, so the module actually touches the filesystem.
-    async fn call_increment(tool: &Arc<WasmTool>, dir: &Path, file: &Path) -> ToolOutput {
+    async fn call_increment(
+        tool: &Arc<WasmTool>,
+        dir: &Path,
+        file: &Path,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<ToolOutput> {
         let (_spec, tool_impl) = tool
             .registrations()
             .into_iter()
             .find(|(spec, _)| spec.name() == "increment")
             .expect("increment tool registered");
         let args = serde_json::json!({ "path": file }).to_string();
-        let cancel = CancellationToken::new();
         let policy = Policy::workspace_write([dir.to_path_buf()]);
         let tool_args = ToolArgs::new(
             &args,
             dir,
             &policy,
-            &cancel,
+            cancel,
             AgentState::test_default(LlmClient::new_null()),
             "test-session",
         )
         .unwrap();
-        tool_impl.invoke(tool_args).await.unwrap()
+        tool_impl.invoke(tool_args).await
     }
 
     /// A disk-installed module reads and writes a workspace file through the
@@ -2237,14 +2247,36 @@ tools = ["get_weather"]
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("counter.txt");
         let module = increment_module();
+        let cancel = CancellationToken::new();
+        let call = || async {
+            call_increment(&module, dir.path(), &file, &cancel)
+                .await
+                .unwrap()
+        };
 
-        let first = call_increment(&module, dir.path(), &file).await;
+        let first = call().await;
         assert_eq!(first.exit_code, None, "{}", first.output);
         assert_eq!(first.output, "0");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "0");
 
-        assert_eq!(call_increment(&module, dir.path(), &file).await.output, "1");
-        assert_eq!(call_increment(&module, dir.path(), &file).await.output, "2");
+        assert_eq!(call().await.output, "1");
+        assert_eq!(call().await.output, "2");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "2");
+    }
+
+    /// A call cancelled before a worker picks it up never runs the module:
+    /// the caller may already be gone, so nothing may land on disk later.
+    #[tokio::test]
+    async fn a_call_cancelled_before_it_starts_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("counter.txt");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let error = call_increment(&increment_module(), dir.path(), &file, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+        assert!(!file.exists());
     }
 }

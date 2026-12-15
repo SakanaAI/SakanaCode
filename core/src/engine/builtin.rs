@@ -149,8 +149,12 @@ pub async fn run_turn(
         // cancel will be checked at the beginning of the next iteration, so no need to check here.
     }
 
-    // Exactly one terminal event per turn (Error returns earlier).
-    if is_err || cancel.is_cancelled() {
+    // The failing operation already emitted TokenUsage + Error.
+    if is_err {
+        return;
+    }
+    // Exactly one terminal event per turn.
+    if cancel.is_cancelled() {
         session.finish_turn_aborted(id).await;
     } else {
         session.finish_turn_completed(id).await;
@@ -353,13 +357,22 @@ mod tests {
         .await;
 
         let mut errors = Vec::new();
+        let mut token_usage_count = 0;
+        let mut unexpected_terminals = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
-            if let EventMsg::Error { message, .. } = event.msg {
-                errors.push(message);
+            match event.msg {
+                EventMsg::Error { message, .. } => errors.push(message),
+                EventMsg::TokenUsage { .. } => token_usage_count += 1,
+                EventMsg::TurnAborted | EventMsg::TurnComplete => {
+                    unexpected_terminals.push(event.msg)
+                }
+                _ => {}
             }
         }
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].starts_with("compaction failed"), "{errors:?}");
+        assert_eq!(token_usage_count, 1);
+        assert!(unexpected_terminals.is_empty(), "{unexpected_terminals:?}");
 
         drop(std::fs::remove_dir_all(&cwd));
     }

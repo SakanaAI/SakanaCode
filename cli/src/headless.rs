@@ -113,6 +113,10 @@ async fn run_inner(
     let client = client
         .client()?
         .with_metadata([("client", "Sakana Code (headless)")])
+        .with_client_name(&format!(
+            "sakana-code-cli-headless/{}",
+            crate::update::VERSION
+        ))
         .with_retry();
     // Only for the model catalog; no picker reads the answer.
     drop(crate::tui::spawn_model_discovery());

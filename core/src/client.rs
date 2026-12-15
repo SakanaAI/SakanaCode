@@ -158,6 +158,18 @@ impl LlmClient {
         }
     }
 
+    /// Name the calling frontend in the `x-sakana-client` request header.
+    #[must_use]
+    pub fn with_client_name(self, name: &str) -> Self {
+        match self {
+            Self::Http(imp) => Self::Http(imp.with_client_name(name)),
+            Self::Retryable(imp) => Self::Retryable(imp.with_client_name(name)),
+            Self::Null => self,
+            #[cfg(test)]
+            Self::Mock(_) => self,
+        }
+    }
+
     /// The model id this client targets, used for catalog lookups. `None`
     /// means the client has no notion of a model (test doubles); wrappers
     /// forward to the client they hold.

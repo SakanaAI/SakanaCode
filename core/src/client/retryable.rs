@@ -134,6 +134,13 @@ impl Retryable {
         }
     }
 
+    pub fn with_client_name(self, name: &str) -> Self {
+        Self {
+            inner: Box::new(self.inner.with_client_name(name)),
+            ..self
+        }
+    }
+
     pub fn web_search(&self) -> Option<bool> {
         self.inner.web_search()
     }

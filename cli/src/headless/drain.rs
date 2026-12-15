@@ -148,7 +148,7 @@ pub async fn drain_turn(
                 let id = items.next();
                 let started = json!({
                     "type": "item.started",
-                    "item": command_execution(&id, tool, args, "", None),
+                    "item": command_execution(&id, tool, args, "", None, false),
                 });
                 open_tools.insert(call_id.clone(), (id, tool.clone(), args.clone()));
                 Some(started)
@@ -164,7 +164,7 @@ pub async fn drain_turn(
                     .unwrap_or_else(|| (items.next(), String::new(), String::new()));
                 Some(json!({
                     "type": "item.completed",
-                    "item": command_execution(&id, &tool, &args, output, *code),
+                    "item": command_execution(&id, &tool, &args, output, *code, true),
                 }))
             }
             // Informational: the core is retrying a transient API failure.

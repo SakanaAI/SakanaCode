@@ -187,15 +187,16 @@ mod tests {
         assert!(message.len() < 8800);
     }
 
-    /// Each delivery keeps the start of its new output as well as the end.
+    /// Yielding must not drop diagnostics from the middle of a captured log.
     #[tokio::test]
-    async fn bash_yield_and_poll_keep_early_output() {
+    async fn bash_yield_and_poll_keep_middle_errors() {
         jobs::with_turn_scope(async {
             let dir = tempfile::tempdir().unwrap();
             let filler = "printf '%010240d' 0";
             let command = format!(
-                "echo FIRST; {filler}; while [ ! -f release ]; do sleep 0.05; done; \
-                 echo LATER; {filler}; echo DONE; exit 1"
+                "echo FIRST; {filler}; echo FIRST_ERROR; {filler}; \
+                 while [ ! -f release ]; do sleep 0.05; done; \
+                 echo LATER; {filler}; echo LATER_ERROR; {filler}; echo DONE; exit 1"
             );
             let args = serde_json::json!({"command": command, "yield_time_ms": 1000});
             let out = bash(tool_args(
@@ -207,21 +208,15 @@ mod tests {
             ))
             .await
             .unwrap();
-            assert!(
-                out.output.contains("bytes omitted: 2054]\nFIRST\n"),
-                "{}",
-                out.output
-            );
+            assert!(out.output.contains("FIRST_ERROR"));
+            assert!(!out.output.contains("bytes omitted"));
             std::fs::write(dir.path().join("release"), "").unwrap();
             let done = jobs::poll(running_id(&out.output), None, false)
                 .await
                 .unwrap();
             assert_eq!(done.exit_code, Some(1));
-            assert!(
-                done.output.contains("bytes omitted: 2059]\nLATER\n"),
-                "{}",
-                done.output
-            );
+            assert!(done.output.contains("LATER_ERROR"));
+            assert!(!done.output.contains("bytes omitted"));
             assert!(done.output.ends_with("DONE\n") && !done.output.contains("FIRST"));
         })
         .await;

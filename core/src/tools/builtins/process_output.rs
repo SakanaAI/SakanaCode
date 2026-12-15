@@ -3,8 +3,7 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// Bytes kept from the start and from the end of each stream in one window of
-/// output: what one yield or poll delivers, or what a stopped command left.
+/// Bytes kept from each end when a stream exceeds the capture limit.
 #[cfg(not(windows))]
 const HEAD_BYTES: usize = 4096;
 #[cfg(not(windows))]
@@ -35,12 +34,13 @@ impl CappedCapture {
         }
     }
 
-    /// Take the output since the last window: its head and tail, with the
-    /// bytes between them counted. From then on only each window's head and
-    /// tail are kept.
+    /// Drain this window. Leave complete captures to the usual tool output limit.
     #[cfg(not(windows))]
     pub(super) fn take_window(&mut self, name: &str, finished: bool) -> String {
-        let mut head = self.kept[..self.kept.len().min(HEAD_BYTES)].to_vec();
+        let mut head = std::mem::take(&mut self.kept);
+        if self.total > head.len() as u64 {
+            head.truncate(HEAD_BYTES);
+        }
         let unseen = self.total - head.len() as u64;
         let tail_len = (self.tail.len() as u64).min(unseen) as usize;
         let mut tail: Vec<u8> = self
@@ -126,9 +126,7 @@ where
     R: AsyncRead + Unpin,
 {
     read_chunks(stream, |bytes| {
-        let mut capture = capture.lock().unwrap();
-        let cap = if capture.yielded { HEAD_BYTES } else { cap };
-        capture.push(bytes, cap);
+        capture.lock().unwrap().push(bytes, cap);
     })
     .await
 }
@@ -182,7 +180,7 @@ mod tests {
         // Both ends of the omitted middle fall inside a code point.
         let (x, z) = ("x".repeat(HEAD_BYTES - 6), "z".repeat(TAIL_BYTES - 2));
         let bytes = format!("ERROR{x}€{}€{z}", "y".repeat(100));
-        read_into(Some(bytes.as_bytes()), &output, 100)
+        read_into(Some(bytes.as_bytes()), &output, HEAD_BYTES)
             .await
             .unwrap();
         assert_eq!(

@@ -87,4 +87,17 @@ for kind in valid invalid; do
   done < <(find "$base" -type f -name '*.json' | sort)
 done
 
+# Each crate compiles against a copy of the schemas beside it, because its
+# schema generator takes a crate-relative path and a published crate carries
+# only what is under its own directory. Keeping the copies real files (rather
+# than symlinks, which a Windows checkout writes out as text stubs) means they
+# can drift from the source of truth; that fails here.
+for copy in ../core/protocol/*.json ../sdk/rust/protocol/*.json; do
+  name="$(basename "$copy")"
+  if ! cmp -s "$copy" "$name"; then
+    echo "::error file=$copy::stale copy of protocol/$name; copy the schema over it again"
+    exit 1
+  fi
+done
+
 echo "protocol contracts hold: $valid_count positive and $invalid_count negative examples validated"

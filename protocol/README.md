@@ -24,6 +24,12 @@ negative example against the matching API contract. Language-specific
 generators are intentionally separate from this language-neutral validation
 command.
 
+Each crate that generates DTOs at compile time carries a copy of the schemas it
+reads, because its generator takes a crate-relative path and a published crate
+carries only its own directory: `core/protocol/` and `sdk/rust/protocol/`. The
+script fails when a copy differs from the schema above, so change a schema here
+and copy it over every copy.
+
 ## Compatibility policy
 
 The `v0` schemas describe the existing wire format. Readers should tolerate

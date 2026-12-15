@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.sakana.dev/tool/v0/plugin-api.json",
+  "description": "Self-contained DTO catalog for the sakanacode:tool@0.1.0 WIT boundary.",
+  "$defs": {
+    "ToolWasmModuleResponse": {
+      "title": "ToolWasmModuleResponse",
+      "description": "The response JSON returned by sakanacode:tool/tool-module.invoke. Tool arguments are defined by each tool manifest and are not part of this schema.",
+      "type": "object",
+      "properties": {
+        "plugin_api": {
+          "enum": [
+            "sakanacode.tool.v0"
+          ]
+        },
+        "output": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        }
+      },
+      "required": [
+        "plugin_api",
+        "output"
+      ]
+    }
+  }
+}

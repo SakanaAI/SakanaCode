@@ -1,0 +1,381 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.sakana.dev/engine/v0/plugin-api.json",
+  "description": "Self-contained DTO catalog for the sakanacode:engine@0.1.0 WIT boundary.",
+  "$defs": {
+    "Message": {
+      "title": "Message",
+      "description": "A complete conversation message crossing a Sakana Code plugin JSON boundary.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "content": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attachments": {
+          "description": "Files the user attached to this message. The host sends the images among them to the model.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "default": []
+        },
+        "tool_calls": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ToolCall"
+          }
+        },
+        "tool_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "response_items": {
+          "type": "array",
+          "items": true,
+          "default": []
+        },
+        "is_cmd": {
+          "description": "The user sent this message as a slash command (a `/name` the session's middleware offers) rather than an instruction for the model.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "role"
+      ]
+    },
+    "Attachment": {
+      "title": "Attachment",
+      "description": "A file the user attached to an input, kept with the session.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "mime": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "description": "The kept file, relative to the session's working directory."
+        }
+      },
+      "required": [
+        "name",
+        "mime",
+        "size",
+        "sha256"
+      ]
+    },
+    "FunctionCall": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "string",
+          "description": "JSON-encoded arguments as emitted by the model."
+        }
+      },
+      "required": [
+        "name",
+        "arguments"
+      ]
+    },
+    "ToolCall": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "function": {
+          "$ref": "#/$defs/FunctionCall"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "function"
+      ]
+    },
+    "EngineSubmission": {
+      "title": "EngineSubmission",
+      "description": "A submission JSON passed to the engine export or queue host functions.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/UserInput"
+        },
+        {
+          "$ref": "#/$defs/StartSteering"
+        },
+        {
+          "$ref": "#/$defs/Interrupt"
+        },
+        {
+          "$ref": "#/$defs/Compact"
+        },
+        {
+          "$ref": "#/$defs/EngineSubmissionError"
+        },
+        {
+          "$ref": "#/$defs/End"
+        },
+        {
+          "$ref": "#/$defs/TurnEnd"
+        }
+      ]
+    },
+    "UserInput": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "user_input"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "attachments": {
+          "description": "Files the user attached to this input.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "default": []
+        },
+        "client_message_id": {
+          "type": "string",
+          "default": ""
+        },
+        "origin": {
+          "description": "Who authored this input. Absent means the user typed it; `middleware` marks a module-authored continuation.",
+          "type": "object",
+          "properties": {
+            "by": {
+              "enum": [
+                "user",
+                "middleware"
+              ]
+            },
+            "module_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "text"
+      ]
+    },
+    "StartSteering": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "start_steering"
+          ]
+        },
+        "client_message_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "client_message_id"
+      ]
+    },
+    "Interrupt": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "interrupt"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ]
+    },
+    "Compact": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "compact"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ]
+    },
+    "EngineSubmissionError": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "error"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "reason"
+      ],
+      "title": "EngineSubmissionError"
+    },
+    "End": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "end"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ]
+    },
+    "TurnEnd": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "turn_end"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ]
+    },
+    "EngineLlmResult": {
+      "title": "EngineLlmResult",
+      "description": "The JSON returned by the engine host call-llm function.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Message"
+        },
+        {
+          "$ref": "#/$defs/EngineLlmError"
+        },
+        {
+          "$ref": "#/$defs/EngineLlmCancelled"
+        }
+      ]
+    },
+    "EngineLlmError": {
+      "title": "EngineLlmError",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "error"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "EngineLlmCancelled": {
+      "title": "EngineLlmCancelled",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "cancelled"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "EngineToolCall": {
+      "title": "EngineToolCall",
+      "description": "A tool call JSON passed by an engine to the host call-tool function.",
+      "$ref": "#/$defs/ToolCall"
+    },
+    "CompactionParams": {
+      "title": "CompactionParams",
+      "description": "Parameters passed to the engine host spawn-builtin-compaction function.",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "title": "CompactionReason",
+          "enum": [
+            "manual",
+            "tokens"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    }
+  }
+}

@@ -142,6 +142,7 @@ where
                 return true;
             }
             Some("response.incomplete") => {
+                self.handler.on_response_incomplete(&event["response"]);
                 self.error = Some(incomplete_error(&event));
                 return true;
             }
@@ -238,7 +239,7 @@ fn event_index(event: &Value) -> usize {
         .unwrap_or(0) as usize
 }
 
-fn response_usage(value: &Value) -> Option<Usage> {
+pub fn response_usage(value: &Value) -> Option<Usage> {
     Some(Usage {
         prompt_tokens: value.get("input_tokens")?.as_u64()?,
         completion_tokens: value.get("output_tokens")?.as_u64()?,

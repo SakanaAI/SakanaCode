@@ -5,15 +5,14 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::message::Message;
-use crate::client::{LlmError, OnRetryFn};
+use crate::client::LlmError;
 use crate::constants::agent::{
     COMPACT_USER_MESSAGE_MAX_TOKENS, SUMMARIZATION_PROMPT, SUMMARY_PREFIX,
 };
 use crate::error::Coded;
 use crate::error::CodedError;
 use crate::protocol::EventMsg;
-use crate::session::Session;
-use crate::session::{approx_history_tokens, approx_token_count};
+use crate::session::{approx_history_tokens, approx_token_count, Session, TurnRecovery};
 use crate::transcript::CompactionReason;
 
 /// User message text from `history`, oldest first, excluding the system prefix
@@ -91,44 +90,23 @@ fn truncate_to_tokens(text: &str, max_tokens: u64) -> String {
     out
 }
 
-/// Stream the summary, retrying on context-overflow by trimming the oldest
-/// exchange (codex's trim-from-the-front fallback). Transient failures are
-/// retried with backoff by [`stream_with_retry`]; other errors fail fast.
+/// Unattended recovery trims in [`Session::stream_step`] and keeps the last
+/// exchange. Other callers trim the oldest exchange here on overflow.
 async fn stream_summary_with_trim(
     session: &Session,
     id: &str,
     mut input: Vec<Message>,
     cancel: &CancellationToken,
+    mut recovery: Option<&mut TurnRecovery>,
 ) -> Result<String, LlmError> {
     loop {
-        // this attempt count is not global meaning that it is incremented for each HTTP failure,
-        // but is resetted for each `LlmError::ContextWindowExceeded`.
-        let mut attempt: usize = 0;
-        let handler = OnRetryFn::new(move |e: &LlmError, delay, max_attempts: Option<usize>| {
-            attempt += 1;
-            let ma = max_attempts.unwrap_or(0);
-            log::warn!("compaction call failed (retry {attempt}/{ma} in {delay:?}): {e}");
-            session.emit(
-                id,
-                EventMsg::StreamRetry {
-                    attempt: attempt as u32,
-                    max_attempts: max_attempts.map(|x| u32::try_from(x).unwrap_or(u32::MAX)),
-                    message: e.to_string(),
-                },
-            );
-        });
-        match session.client().stream(&input, &[], handler, cancel).await {
-            Ok(reply) => {
-                // Summarization is real spend: fold it into the metrics.
-                // (`context_tokens` is overwritten right after by the
-                // post-fold estimate, so the transient value is harmless.)
-                if let Some(usage) = reply.usage() {
-                    session.record_usage(usage);
-                }
-                return Ok(reply.message().content.clone().unwrap_or_default());
-            }
-            Err(LlmError::ContextWindowExceeded(msg)) => {
-                if trim_oldest_exchange(&mut input) {
+        match session
+            .stream_step(id, &mut input, None, cancel, recovery.as_deref_mut())
+            .await
+        {
+            Ok(reply) => return Ok(reply.message().content.clone().unwrap_or_default()),
+            Err(LlmError::ContextWindowExceeded(msg)) if recovery.is_none() => {
+                if trim_oldest_exchange(&mut input, false) {
                     continue;
                 }
                 // Trimmed everything and it still overflows: the summarization
@@ -147,19 +125,37 @@ async fn stream_summary_with_trim(
 /// to the next user) after the system prefix; keeps the prefix and trailing
 /// prompt. Returns `false` when only prefix + prompt remain. Removing a whole
 /// exchange — not one message — keeps the request valid (no orphaned tool result).
-fn trim_oldest_exchange(input: &mut Vec<Message>) -> bool {
-    // The leading system messages form the prefix; the last item is the
-    // summarization prompt.
+/// With `whole`, only user input ends an exchange, not a tool's image, and the
+/// last exchange stays.
+pub fn trim_oldest_exchange(input: &mut Vec<Message>, whole: bool) -> bool {
+    // The leading system messages form the prefix; the summarization prompt
+    // is last or just before a recovery hint.
     let start = input
         .iter()
         .position(|m| m.role != "system")
         .unwrap_or(input.len());
-    if start >= input.len().saturating_sub(1) {
+    let prompt = input
+        .iter()
+        .rposition(|m| m.content.as_deref() == Some(SUMMARIZATION_PROMPT))
+        .unwrap_or_else(|| input.len().saturating_sub(1));
+    if start >= prompt {
         return false;
     }
+    let ends = |m: &Message| {
+        if whole {
+            m.is_user_input()
+                && m.tool_output_attachments.is_empty()
+                && !m.content.as_deref().is_some_and(is_summary_message)
+        } else {
+            m.role == "user"
+        }
+    };
     let mut end = start + 1;
-    while end < input.len() - 1 && input[end].role != "user" {
+    while end < prompt && !ends(&input[end]) {
         end += 1;
+    }
+    if whole && end == prompt {
+        return false;
     }
     input.drain(start..end);
     true
@@ -189,6 +185,7 @@ pub async fn run_compaction(
     id: &str,
     reason: CompactionReason,
     cancel: &CancellationToken,
+    mut recovery: Option<&mut TurnRecovery>,
 ) -> Result<bool, Coded<anyhow::Error>> {
     let snapshot = session.messages();
     let user_messages = collect_user_messages(&snapshot);
@@ -203,7 +200,7 @@ pub async fn run_compaction(
     let mut input = snapshot.clone();
     input.push(Message::user(SUMMARIZATION_PROMPT));
 
-    let summary = stream_summary_with_trim(session, id, input, cancel)
+    let summary = stream_summary_with_trim(session, id, input, cancel, recovery.as_deref_mut())
         .await
         .map_err(|e| {
             let message = anyhow::anyhow!("compaction failed (reason={e})");
@@ -239,6 +236,9 @@ pub async fn run_compaction(
             "compaction",
         ));
     }
+    if let Some(state) = recovery {
+        state.compacted();
+    }
     // Seed the live token estimate so the trigger clears until the next real
     // call reports usage for the (now smaller) history.
     session.set_context_tokens(tokens_after);
@@ -262,7 +262,9 @@ pub async fn run_compaction(
 pub fn spawn_compaction(session: Arc<Session>, id: String, reason: CompactionReason) {
     Arc::clone(&session).spawn_task(
         &id.clone(),
-        async move |session, cancel| match run_compaction(&session, &id, reason, &cancel).await {
+        async move |session, cancel| match run_compaction(&session, &id, reason, &cancel, None)
+            .await
+        {
             Ok(_) => session.emit_turn_complete(&id),
             Err(e) => session.emit_turn_failed(&id, &e),
         },
@@ -315,6 +317,7 @@ mod tests {
             "sub-1",
             CompactionReason::Manual,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect("trim must recover the compaction");
@@ -329,6 +332,63 @@ mod tests {
             );
         }
         assert!(saw_compacted);
+    }
+
+    /// Recovery drops older exchanges within the turn's retries, never the last.
+    #[tokio::test]
+    async fn recovery_trims_only_an_older_exchange() {
+        for (questions, failures, compacts) in [(2, 1, true), (1, 1, false), (10, 9, false)] {
+            let cwd = tempfile::tempdir().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+            let overflow = LlmError::ContextWindowExceeded("prompt too long".to_owned());
+            let client = LlmClient::new_flaky_mock(failures, overflow, "ok");
+            let state = AgentState::default_with_client(client)
+                .with_policy(Policy::full_access())
+                .with_cwd(cwd.path())
+                .with_event_sender(tx);
+            let session = Session::new("s".to_owned(), Arc::new(state));
+            for i in 0..questions {
+                session.record(Message::user(format!("question {i}")));
+            }
+            let mut recovery = TurnRecovery::default();
+            let result = run_compaction(
+                &session,
+                "turn",
+                CompactionReason::Tokens,
+                &CancellationToken::new(),
+                Some(&mut recovery),
+            )
+            .await;
+            assert_eq!(result.is_ok(), compacts);
+            let retries = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|e| matches!(e.msg, EventMsg::StreamRetry { .. }))
+                .count();
+            assert_eq!(retries, (questions - 1).min(TurnRecovery::MAX_RETRIES));
+        }
+    }
+
+    /// Neither a tool's image nor a sub-agent report ends an exchange, so no
+    /// result loses its call.
+    #[test]
+    fn recovery_trim_keeps_tool_batches_and_the_prompt() {
+        let mut image = Message::user("(image from the previous tool call)");
+        image.tool_output_attachments.push(Default::default());
+        let mut input = vec![
+            Message::system("rules"),
+            Message::user("first"),
+            Message::assistant("calls a and b"),
+            Message::tool_result("a", "out"),
+            image,
+            Message::tool_result("b", "out"),
+            Message::sub_agent("report", "helper"),
+            Message::user("second"),
+            Message::user(SUMMARIZATION_PROMPT),
+            Message::user("hint"),
+        ];
+        assert!(trim_oldest_exchange(&mut input, true));
+        assert!(!trim_oldest_exchange(&mut input, true));
+        let texts: Vec<_> = input.iter().filter_map(|m| m.content.as_deref()).collect();
+        assert_eq!(texts, ["rules", "second", SUMMARIZATION_PROMPT, "hint"]);
     }
 
     /// A compaction task settles with `TokenUsage` immediately before its

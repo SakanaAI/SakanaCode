@@ -338,7 +338,7 @@ fn is_yes(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-fn agent_state(
+pub(crate) fn agent_state(
     client: LlmClient,
     cwd: &Path,
     mode: PermissionMode,

@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use super::common_tasks::{run_compaction, spawn_compaction};
 use crate::client::message::Message;
 use crate::protocol::{Op, Submission, UserInputPayload};
-use crate::session::Session;
+use crate::session::{Session, TurnRecovery};
 use crate::transcript::CompactionReason;
 
 pub fn handle_submission(session: Arc<Session>, sub: Submission) -> ControlFlow<()> {
@@ -90,6 +90,10 @@ pub async fn run_turn(
     let mut is_err: bool = false;
     // Off once compaction can't get under the limit, so steps aren't all re-summarized.
     let mut compaction_helps = true;
+    let mut recovery = session
+        .agent_state()
+        .recover_token_limits
+        .then(TurnRecovery::default);
 
     loop {
         if cancel.is_cancelled() {
@@ -102,7 +106,15 @@ pub async fn run_turn(
 
         // Checked before every request; a failed compaction ends the turn rather than overflow.
         if compaction_helps && session.over_compact_limit() {
-            match run_compaction(session, id, CompactionReason::Tokens, cancel).await {
+            match run_compaction(
+                session,
+                id,
+                CompactionReason::Tokens,
+                cancel,
+                recovery.as_mut(),
+            )
+            .await
+            {
                 Ok(_) => compaction_helps = !session.over_compact_limit(),
                 Err(e) => {
                     if !cancel.is_cancelled() {
@@ -114,9 +126,11 @@ pub async fn run_turn(
             }
         }
 
-        // error is logged automatically, but ignored.
-        let Ok(reply) = session.call_llm(id, cancel).await else {
-            is_err = true;
+        let Ok(reply) = session
+            .call_llm_with_recovery(id, cancel, recovery.as_mut())
+            .await
+        else {
+            is_err = !cancel.is_cancelled();
             break;
         };
 
@@ -149,8 +163,10 @@ pub async fn run_turn(
         // cancel will be checked at the beginning of the next iteration, so no need to check here.
     }
 
-    // Exactly one terminal event per turn (Error returns earlier).
-    if is_err || cancel.is_cancelled() {
+    if is_err && recovery.is_some() {
+        // Error already settled this turn. Only the middleware cleanup remains.
+        session.notify_turn_cancelled(id).await;
+    } else if is_err || cancel.is_cancelled() {
         session.finish_turn_aborted(id).await;
     } else {
         session.finish_turn_completed(id).await;
@@ -159,7 +175,9 @@ pub async fn run_turn(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use wiremock::ResponseTemplate;
 
     use super::*;
     use crate::agent::AgentState;
@@ -384,11 +402,11 @@ mod tests {
                 "total_tokens": input_tokens + 1,
             }},
         });
-        let body: String = items
-            .iter()
-            .chain([&completed])
-            .map(|item| format!("data: {item}\n\n"))
-            .collect();
+        stream(items.iter().chain([&completed]))
+    }
+
+    fn stream<'a, I: Iterator<Item = &'a Value>>(items: I) -> ResponseTemplate {
+        let body: String = items.map(|item| format!("data: {item}\n\n")).collect();
         wiremock::ResponseTemplate::new(200).set_body_raw(body.into_bytes(), "text/event-stream")
     }
 
@@ -422,6 +440,309 @@ mod tests {
                     .iter()
                     .any(|item| item["type"] == "function_call_output")
             })
+    }
+
+    fn step(id: &str, reason: &str) -> Value {
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "function_call",
+                "call_id": id,
+                "name": "continue",
+                "arguments": json!({"reason": reason}).to_string(),
+            },
+        })
+    }
+
+    fn cutoff() -> Value {
+        json!({"type": "response.incomplete", "response": {
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "usage": {"input_tokens": 7, "output_tokens": 5, "total_tokens": 12},
+        }})
+    }
+
+    fn overflow() -> ResponseTemplate {
+        ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"code": "context_length_exceeded", "message": "too long"}
+        }))
+    }
+
+    async fn unattended(
+        responses: Vec<ResponseTemplate>,
+    ) -> (Vec<wiremock::Request>, Vec<EventMsg>, Vec<Message>) {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        let expected = responses.len();
+        for response in responses {
+            Mock::given(path("/responses"))
+                .respond_with(response)
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        let cwd = tempfile::tempdir().unwrap();
+        let (mut agent, mut rx) = AgentState::test_with_cwd_and_event_rx(
+            LlmClient::new_http(server.uri(), "test-key", "test-model").with_retry(),
+            cwd.path(),
+        );
+        Arc::get_mut(&mut agent).unwrap().recover_token_limits = true;
+        let session = Session::new("exec", agent);
+        run_turn(
+            &session,
+            "turn",
+            &UserInputPayload::new("task"),
+            &CancellationToken::new(),
+        )
+        .await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), expected);
+        let events = std::iter::from_fn(|| rx.try_recv().ok().map(|event| event.msg)).collect();
+        (requests, events, session.messages())
+    }
+
+    #[tokio::test]
+    async fn separated_overflows_clip_only_the_results_they_carried() {
+        let large = "x".repeat(10_000);
+        let (requests, events, history) = unattended(vec![
+            sse(&[step("first", &large)], 1),
+            overflow(),
+            sse(&[step("next", &large)], 1),
+            overflow(),
+            text_reply("done"),
+        ])
+        .await;
+        // Per request: whether it carried the result, and whether that was cut.
+        let cut = |id: &str| -> Vec<_> {
+            requests
+                .iter()
+                .map(|request| {
+                    let body = request.body_json::<Value>().unwrap();
+                    body["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| {
+                            item["type"] == "function_call_output" && item["call_id"] == id
+                        })
+                        .map(|result| result["output"].as_str().unwrap().contains("[truncated]"))
+                })
+                .collect()
+        };
+        assert_eq!(
+            cut("first"),
+            [None, Some(false), Some(true), Some(true), Some(true)]
+        );
+        // A later result is sent whole until a request with it overflows.
+        assert_eq!(cut("next"), [None, None, None, Some(false), Some(true)]);
+        assert!(requests
+            .iter()
+            .all(|request| has_user_text(request, "task")));
+        assert_eq!(
+            history
+                .iter()
+                .filter(|m| m.role == "tool" && m.content.as_ref() == Some(&large))
+                .count(),
+            2
+        );
+        assert_eq!(events.last(), Some(&EventMsg::TurnComplete));
+    }
+
+    #[tokio::test]
+    async fn overflow_reduces_a_batch_of_sub_8k_tool_results() {
+        let output = "XY".repeat(3999);
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
+                let mut call = step(&i.to_string(), &output);
+                call["output_index"] = json!(i);
+                call
+            })
+            .collect();
+        let (requests, events, history) = unattended(vec![
+            sse(&calls, 1),
+            ResponseTemplate::new(413)
+                .set_body_json(json!({"error":{"code":"context_length_exceeded"}})),
+            sse(&[step("next", &output)], 1),
+            text_reply("done"),
+        ])
+        .await;
+        for (i, request) in requests.iter().enumerate().skip(1) {
+            let body = request.body_json::<Value>().unwrap();
+            let items = body["input"].as_array().unwrap();
+            let results: Vec<_> = items
+                .iter()
+                .filter(|v| v["type"] == "function_call_output")
+                .collect();
+            assert_eq!(results.len(), if i == 3 { 9 } else { 8 });
+            for result in results {
+                assert!(items
+                    .iter()
+                    .any(|v| v["type"] == "function_call" && v["call_id"] == result["call_id"]));
+                let text = result["output"].as_str().unwrap();
+                if i == 1 || result["call_id"] == "next" {
+                    assert_eq!(text, output);
+                } else {
+                    assert!(text.len() <= output.len() / 2 && text.contains("[truncated]"));
+                }
+            }
+        }
+        assert_eq!(
+            history
+                .iter()
+                .filter(|m| m.role == "tool" && m.content.as_ref() == Some(&output))
+                .count(),
+            9
+        );
+        assert_eq!(events.last(), Some(&EventMsg::TurnComplete));
+    }
+
+    #[tokio::test]
+    async fn cutoff_discards_the_entire_batch_and_counts_usage_once() {
+        let partial = [
+            json!({"type": "response.output_text.delta", "delta": "draft"}),
+            step("discard", "unused"),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 1, "delta": "{"}),
+            cutoff(),
+        ];
+        let (requests, events, history) = unattended(vec![
+            stream(partial.iter()),
+            sse(&[step("fixed", "small")], 1),
+            text_reply("done"),
+        ])
+        .await;
+        assert!(has_user_text(&requests[1], "shorter complete answer"));
+        assert!(!has_user_text(&requests[2], "shorter complete answer"));
+        assert!(!has_tool_result(&requests[1]));
+        assert_eq!(history.iter().filter(|m| m.role == "user").count(), 1);
+        assert_eq!(
+            history
+                .iter()
+                .find(|m| m.role == "tool")
+                .unwrap()
+                .tool_call_id
+                .as_deref(),
+            Some("fixed")
+        );
+        assert!(!history
+            .iter()
+            .any(|m| m.content.as_deref() == Some("draft")));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, EventMsg::ToolCallEnd { .. }))
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            EventMsg::TokenUsage {
+                total_input_tokens: 9,
+                total_output_tokens: 7,
+                ..
+            }
+        )));
+        assert_eq!(events.last(), Some(&EventMsg::TurnComplete));
+    }
+
+    #[tokio::test]
+    async fn summary_overflow_never_drops_the_only_exchange() {
+        use crate::constants::agent::SUMMARIZATION_PROMPT;
+
+        let (requests, events, history) = unattended(vec![
+            sse(&[step("first", &"x".repeat(10_000))], 1_000_000),
+            overflow(),
+            overflow(),
+        ])
+        .await;
+        assert!(has_user_text(&requests[2], SUMMARIZATION_PROMPT));
+        assert!(has_user_text(&requests[2], "task"));
+        assert!(has_tool_result(&requests[2]));
+        assert!(requests[2].body.len() < requests[1].body.len());
+        assert!(history.iter().any(|m| m.role == "tool"));
+        assert!(matches!(events.last(), Some(EventMsg::Error { .. })));
+    }
+
+    #[tokio::test]
+    async fn summary_and_answer_share_one_output_retry() {
+        let limit = stream([cutoff()].iter());
+        let (requests, events, _) = unattended(vec![
+            sse(&[step("first", "result")], 1_000_000),
+            limit.clone(),
+            text_reply("private summary"),
+            limit,
+        ])
+        .await;
+        assert!(has_user_text(&requests[2], "shorter, complete summary"));
+        assert!(has_user_text(&requests[3], "private summary"));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, EventMsg::AgentMessageDelta { .. })));
+        assert!(matches!(events.last(), Some(EventMsg::Error { .. })));
+    }
+
+    #[tokio::test]
+    async fn separated_cutoffs_are_each_retried() {
+        let limit = stream([cutoff()].iter());
+        let (requests, events, _) = unattended(vec![
+            limit.clone(),
+            sse(&[step("first", "step")], 1),
+            limit,
+            text_reply("done"),
+        ])
+        .await;
+        let hinted: Vec<_> = requests
+            .iter()
+            .map(|r| has_user_text(r, "shorter complete answer"))
+            .collect();
+        assert_eq!(hinted, [false, true, false, true]);
+        let calls = events
+            .iter()
+            .filter(|e| matches!(e, EventMsg::ToolCallEnd { .. }));
+        assert_eq!(calls.count(), 1);
+        assert_eq!(events.last(), Some(&EventMsg::TurnComplete));
+    }
+
+    #[tokio::test]
+    async fn recovery_stops_on_unsafe_or_exhausted_retries() {
+        let limit = stream([cutoff()].iter());
+        let call = sse(&[step("same", "step")], 1);
+        // Accepted replies between cutoffs do not lift the per-turn bound.
+        let mut spaced: Vec<_> = (0..TurnRecovery::MAX_RETRIES)
+            .flat_map(|i| [limit.clone(), sse(&[step(&i.to_string(), "step")], 1)])
+            .collect();
+        spaced.push(limit.clone());
+        let search = json!({"type": "response.web_search_call.completed", "item_id": "ws"});
+        let failed = json!({"type": "response.failed", "response": {"error": {"code": "max_output_tokens"}}});
+        let mut filtered = cutoff();
+        filtered["response"]["incomplete_details"]["reason"] = json!("content_filter");
+        for (responses, expected_calls) in [
+            (vec![overflow()], 0),
+            (vec![call.clone(), overflow()], 1),
+            (
+                vec![
+                    sse(&[step("large", &"x".repeat(10_000))], 1),
+                    overflow(),
+                    overflow(),
+                ],
+                1,
+            ),
+            (vec![stream([search, cutoff()].iter())], 0),
+            (vec![stream([failed].iter())], 0),
+            (vec![stream([filtered].iter())], 0),
+            (vec![limit.clone(), sse(&[step("", "missing")], 1)], 0),
+            (vec![limit.clone(), limit.clone()], 0),
+            (spaced, TurnRecovery::MAX_RETRIES),
+            (vec![call.clone(), limit, call], 1),
+        ] {
+            let (_, events, _) = unattended(responses).await;
+            assert!(matches!(events.last(), Some(EventMsg::Error { .. })));
+            let calls = events
+                .iter()
+                .filter(|e| matches!(e, EventMsg::ToolCallEnd { .. }));
+            assert_eq!(calls.count(), expected_calls);
+        }
     }
 
     /// Two tool calls in one reply run concurrently: each writes its own marker
@@ -517,16 +838,7 @@ mod tests {
         let limit = session.compact_limit();
 
         // Just under the limit; the ~100-token tool result tips it over.
-        let call = serde_json::json!({
-            "type": "response.output_item.done",
-            "output_index": 0,
-            "item": {
-                "type": "function_call",
-                "call_id": "call_1",
-                "name": "continue",
-                "arguments": serde_json::json!({"reason": "x".repeat(400)}).to_string(),
-            },
-        });
+        let call = step("call_1", &"x".repeat(400));
         Mock::given(method("POST"))
             .and(path("/responses"))
             .and(|r: &Request| {

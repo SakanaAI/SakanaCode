@@ -277,6 +277,9 @@ pub trait LlmStreamHandler: Send {
         Ok(())
     }
 
+    /// Report a terminal incomplete response for accounting. It is still a failed call.
+    fn on_response_incomplete(&mut self, _response: &Value) {}
+
     fn on_retry(&mut self, _err: &LlmError, _retry_delay: Duration, _max_attempts: Option<usize>) {}
 }
 
@@ -325,6 +328,12 @@ where
 }
 
 impl<'a> LlmStreamHandler for Arc<Mutex<dyn LlmStreamHandler + 'a>> {
+    fn on_response_incomplete(&mut self, response: &Value) {
+        self.lock()
+            .expect("shared pointer for LLM event handler is poisoned")
+            .on_response_incomplete(response);
+    }
+
     fn on_message_delta(&mut self, content: &str) -> Result<(), anyhow::Error> {
         self.lock()
             .expect("shared pointer for LLM event handler is poisoned")

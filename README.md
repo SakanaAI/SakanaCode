@@ -17,6 +17,8 @@
 An open-source coding agent built for extensibility. This repository contains 
 the `sakana` CLI and the `sakanacode-core` Rust library.
 
+![Sakana Code terminal with the prompt: Create a realistic, interactive 3D school of fish in Three.js.](assets/cli.png)
+
 ## Install
 
 ### CLI from official releases (macOS, Linux)

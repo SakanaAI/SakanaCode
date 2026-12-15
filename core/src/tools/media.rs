@@ -133,33 +133,26 @@ const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 /// type, stopping at `IDAT`/`IEND` (an animation control must precede the image
 /// data). Non-PNG bytes return false — the format check downstream rejects
 /// those. APNG is refused because only the first frame would ever be shown.
-fn is_apng(bytes: &[u8]) -> bool {
-    if bytes.len() < 8 || bytes[..8] != PNG_SIGNATURE {
-        return false;
-    }
-    let mut offset = 8;
-    // Each chunk: 4-byte big-endian length, 4-byte type, `length` data, 4 CRC.
-    while offset + 8 <= bytes.len() {
-        let length = u32::from_be_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]) as usize;
-        let chunk_type = &bytes[offset + 4..offset + 8];
-        match chunk_type {
-            b"acTL" => return true,
-            b"IDAT" | b"IEND" => return false,
+pub(super) fn is_apng(bytes: &[u8]) -> bool {
+    png_chunk(bytes, b"acTL").is_some()
+}
+
+/// Stop at IDAT for animation control. EXIF can also follow the image data.
+pub(super) fn png_chunk<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut chunks = bytes.strip_prefix(&PNG_SIGNATURE)?;
+    while let Some(header) = chunks.get(..8) {
+        let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+        match &header[4..] {
+            // A truncated payload still counts as present for the APNG guard.
+            tag if tag == kind => return Some(chunks[8..].get(..length).unwrap_or_default()),
+            b"IDAT" if kind == b"acTL" => return None,
+            b"IEND" => return None,
             _ => {}
         }
-        // 4 (length) + 4 (type) + data + 4 (CRC). Saturating stops a malformed
-        // length from wrapping the offset past the buffer.
-        offset = match offset.checked_add(12).and_then(|o| o.checked_add(length)) {
-            Some(next) => next,
-            None => return false,
-        };
+        // Skip the length, type, payload and CRC.
+        chunks = chunks.get(length.checked_add(12)?..)?;
     }
-    false
+    None
 }
 
 /// Validate one tool-provided image string.

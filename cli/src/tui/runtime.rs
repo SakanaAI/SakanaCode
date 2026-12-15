@@ -36,6 +36,7 @@ use crate::spawn::{self, ClientSettings};
 /// instead of copied into the login and mode-change arms.
 struct Runtime {
     app: App,
+    api_key: Arc<str>,
     convo: Conversation,
     screen: Screen,
     /// The alternate screen while the Ctrl+O view is open.
@@ -237,7 +238,7 @@ impl Runtime {
             // conversation, keeping the session id so the transcript context
             // carries over.
             Request::Restart => {
-                self.respawn_with(self.client()?).await;
+                self.respawn_with(self.client()).await;
             }
             Request::Login => self.login().await?,
             Request::Clear => self.clear()?,
@@ -247,7 +248,7 @@ impl Runtime {
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
-                    self.quota_rx = Some(super::spawn_quota_query());
+                    self.quota_rx = Some(super::spawn_quota_query(Arc::clone(&self.api_key)));
                 }
             }
         }
@@ -276,26 +277,21 @@ impl Runtime {
         let Some(signed_in) = stored? else {
             return Ok(());
         };
-        match self.client() {
-            Ok(client) => {
-                self.respawn_with(client).await;
-                self.app.note(format!(
-                    "· Signed in — key saved to {}; the session reconnected",
-                    signed_in.store
-                ));
-                if let Some(credit) = &signed_in.promotion_credit {
-                    self.app
-                        .note(format!("· {}", credit.grant_message(&TimeZone::system())));
-                }
-                if let Some(note) = super::app::env_key_note() {
-                    self.app.note(format!("· {note}"));
-                }
-            }
-            // Key stored but unusable (should not happen): keep the old
-            // session rather than dying inside the TUI.
-            Err(e) => self.app.note(format!(
-                "· Sign-in saved a key, but it can't be used: {e:#}"
-            )),
+        self.api_key = signed_in.api_key;
+        // Don't show a pending quota response for the previous account.
+        self.quota_rx = None;
+        self.models_rx = Some(super::spawn_model_discovery(Arc::clone(&self.api_key)));
+        self.respawn_with(self.client()).await;
+        self.app.note(format!(
+            "· Signed in — key saved to {}; the session reconnected",
+            signed_in.store
+        ));
+        if let Some(credit) = &signed_in.promotion_credit {
+            self.app
+                .note(format!("· {}", credit.grant_message(&TimeZone::system())));
+        }
+        if let Some(note) = super::app::env_key_note() {
+            self.app.note(format!("· {note}"));
         }
         Ok(())
     }
@@ -307,7 +303,7 @@ impl Runtime {
     /// the fresh header from the top row.
     fn clear(&mut self) -> Result<()> {
         self.screen.hard_clear(&mut std::io::stdout().lock())?;
-        self.convo = self.spawn(self.client()?);
+        self.convo = self.spawn(self.client());
         self.app.set_session_id(self.convo.session_id().to_string());
         self.app.rebind(self.convo.submitter());
         Ok(())
@@ -380,7 +376,7 @@ impl Runtime {
             // together in the scrollback with only a note between them.
             // Opened before the current one closes, so a session held by
             // another process leaves this one untouched.
-            Resumption::Switch(id) => match self.respawn(self.client()?, id.clone()) {
+            Resumption::Switch(id) => match self.respawn(self.client(), id.clone()) {
                 Ok(convo) => {
                     self.screen.hard_clear(&mut std::io::stdout().lock())?;
                     std::mem::replace(&mut self.convo, convo).shutdown().await;
@@ -398,7 +394,7 @@ impl Runtime {
     /// `/fork`: copy the conversation into a new session and carry on there.
     /// The screen already shows that conversation, so nothing is repainted.
     async fn fork(&mut self) -> Result<()> {
-        let client = self.client()?;
+        let client = self.client();
         let forked = crate::sessions::fork_session(&self.store, &self.cwd, self.convo.session_id())
             .and_then(|id| Ok(self.respawn(client, id)?));
         match forked {
@@ -416,8 +412,8 @@ impl Runtime {
     }
 
     /// The client for the next conversation, from the app's current settings.
-    fn client(&self) -> Result<LlmClient> {
-        super::client(&self.app.client_settings())
+    fn client(&self) -> LlmClient {
+        super::client(&self.app.client_settings(), Arc::clone(&self.api_key))
     }
 
     /// A fresh conversation under the app's current mode.
@@ -563,7 +559,7 @@ pub(super) async fn run(
 ) -> Result<()> {
     // First, so the least type-ahead is lost to the terminal query.
     theme::init();
-    let ready_client = super::client(&settings).ok();
+    let api_key = spawn::api_key();
     // Before raw mode, like onboarding: a broken engine is an error in the
     // user's shell, and the wasm compile cost is paid here rather than
     // behind a repainting tail.
@@ -577,15 +573,15 @@ pub(super) async fn run(
     // No key: onboarding runs on the alt screen, and the guard is dropped
     // before the inline surface starts, so the sign-in never lands in the
     // shell's scrollback.
-    let (client, onboarded) = match ready_client {
-        Some(client) => (client, None),
+    let (api_key, onboarded) = match api_key {
+        Some(key) => (key, None),
         None => {
             let mut guard = TerminalGuard::new()?;
             input = Some(super::input::spawn_thread(term_tx.clone()));
             status::set(Status::SignIn);
             match onboarding::run(&mut guard, &mut term_rx, session_picker::Context::Launch).await?
             {
-                Some(signed_in) => (super::client(&settings)?, Some(signed_in)),
+                Some(signed_in) => (Arc::clone(&signed_in.api_key), Some(signed_in)),
                 None => return Ok(()),
             }
         }
@@ -642,6 +638,7 @@ pub(super) async fn run(
     }
     // A named resume binds its session at spawn, exactly like the respawn
     // `/resume` performs later; everything else starts fresh.
+    let client = super::client(&settings, Arc::clone(&api_key));
     let convo = match &resume {
         super::Resume::Session(id) => spawn::respawn_with_trust(
             client,
@@ -712,7 +709,8 @@ pub(super) async fn run(
         guard,
         input,
         term_rx,
-        models_rx: Some(super::spawn_model_discovery()),
+        models_rx: Some(super::spawn_model_discovery(Arc::clone(&api_key))),
+        api_key,
         update_rx: Some(crate::update::spawn_background()),
         quota_rx: None,
         tick: tokio::time::interval(Duration::from_millis(90)),

@@ -118,6 +118,9 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
 - Signed macOS release builds use the system Keychain (service `sakanacode`).
   Linux builds and default source builds use `$SAKANA_HOME/credentials.json`
   (owner-only, plain text; `SAKANA_HOME` defaults to `~/.sakana`).
+- The CLI reads the API key once at startup. Use `/login` to switch keys in
+  the current session, or restart to pick up changes made by another process.
+  An environment key still takes precedence.
 - Env: `SAKANA_API_KEY`, `SAKANA_MODEL`, and `SAKANA_REASONING_EFFORT` override the defaults.
 - Theme: the terminal UI asks the terminal for its background and paints a
   dark or a light palette to match; `SAKANA_THEME=dark` or `light` forces one.

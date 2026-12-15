@@ -40,11 +40,11 @@ use crate::cli::PermissionMode;
 use crate::spawn::ClientSettings;
 
 /// The client a TUI session runs on.
-fn client(settings: &ClientSettings) -> Result<LlmClient> {
-    Ok(settings
-        .client()?
+fn client(settings: &ClientSettings, api_key: Arc<str>) -> LlmClient {
+    settings
+        .client(api_key)
         .with_metadata([("client", "Sakana Code")])
-        .with_retry())
+        .with_retry()
 }
 
 /// Parse project activation BEFORE any screen setup so config errors remain
@@ -62,12 +62,10 @@ fn middleware_notes(cwd: &std::path::Path) -> Vec<String> {
     }
 }
 
-/// Model discovery: one background fetch, from the same env the client was
-/// built from. It refreshes core's model catalog and cache, which sessions
-/// read live, and answers the `/model` picker with the live list.
-pub(crate) fn spawn_model_discovery() -> oneshot::Receiver<Vec<String>> {
+/// Refresh the shared model catalog and the `/model` picker using the same
+/// credential as the conversation.
+pub(crate) fn spawn_model_discovery(api_key: Arc<str>) -> oneshot::Receiver<Vec<String>> {
     let (models_tx, models_rx) = oneshot::channel();
-    let api_key = api_key();
     tokio::spawn(async move {
         if let Ok(models) = sakanacode_core::model_catalog::refresh(&api_key).await {
             let _ = models_tx.send(models);
@@ -76,18 +74,9 @@ pub(crate) fn spawn_model_discovery() -> oneshot::Receiver<Vec<String>> {
     models_rx
 }
 
-/// The key the client is built with: the environment's, else the stored one.
-fn api_key() -> String {
-    providers::active()
-        .api_key_from_env()
-        .or_else(sakanacode_core::credentials::load_api_key)
-        .unwrap_or_default()
-}
-
 /// Ask the provider for the user's quota, for `/usage`.
-pub(crate) fn spawn_quota_query() -> oneshot::Receiver<Quota> {
+pub(crate) fn spawn_quota_query(api_key: Arc<str>) -> oneshot::Receiver<Quota> {
     let (quota_tx, quota_rx) = oneshot::channel();
-    let api_key = api_key();
     tokio::spawn(async move {
         let _ = quota_tx.send(providers::active().quota(&api_key).await);
     });

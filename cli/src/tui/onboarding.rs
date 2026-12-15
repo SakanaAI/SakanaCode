@@ -7,6 +7,8 @@
 //! bind, browser open, abortable wait, key store. That split keeps
 //! every transition testable without a terminal or a stored key.
 
+use std::sync::Arc;
+
 use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -48,10 +50,9 @@ enum Action {
     Quit,
 }
 
-/// A completed sign-in: where the key was stored, and the credit granted on
-/// it (browser sign-in only).
-#[derive(Clone, Debug)]
+/// Return the effective key directly instead of reading it back from the vault.
 pub struct SignedIn {
+    pub api_key: Arc<str>,
     pub store: KeyStore,
     pub promotion_credit: Option<PromotionCredit>,
 }
@@ -402,10 +403,14 @@ pub async fn run(
                 promotion_credit,
             }) => match sakanacode_core::credentials::store_api_key(&key) {
                 Ok(store) => {
+                    let api_key = sakanacode_core::providers::active()
+                        .api_key_from_env()
+                        .unwrap_or(key);
                     return Ok(Some(SignedIn {
+                        api_key: api_key.into(),
                         store,
                         promotion_credit,
-                    }))
+                    }));
                 }
                 Err(e) => ob.fail(format!("Could not save the key: {e:#}")),
             },

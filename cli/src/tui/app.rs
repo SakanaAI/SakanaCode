@@ -503,9 +503,7 @@ pub fn workspace_label(cwd: &std::path::Path) -> String {
     cwd_label(cwd)
 }
 
-/// A notice when an environment key shadows the stored key: `HttpClient::from_env`
-/// prefers `SAKANA_API_KEY` over the stored key, so login and logout do not change
-/// what sessions actually use until it is unset.
+/// Login and logout cannot override an API key supplied by the environment.
 pub fn env_key_note() -> Option<String> {
     providers::active().api_key_from_env().map(|_| {
         "Note: the environment variable for the API key is set and takes precedence over the stored key".to_string()

@@ -724,7 +724,15 @@ fn init_file(path: &Path) -> Option<File> {
             return None;
         }
     }
-    match OpenOptions::new().create(true).append(true).open(path) {
+    // Read access as well as append: `try_lock` takes a Windows `LockFileEx`,
+    // which refuses a handle that carries only `FILE_APPEND_DATA` with
+    // "Access is denied". Appends still land at the end; nothing reads here.
+    match OpenOptions::new()
+        .read(true)
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         Ok(file) => Some(file),
         Err(e) => {
             eprintln!("sakanacode: transcript open {}: {e}", path.display());

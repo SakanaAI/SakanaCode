@@ -261,20 +261,24 @@ impl Message {
 pub struct Reply {
     message: Message,
     usage: Option<Usage>,
+    /// Refusal deltas also populate message content for ordinary turns.
+    #[serde(skip)]
+    pub(crate) refused: bool,
 }
 
 impl Reply {
     /// Construct [`StreamReply`] with consuming the parts.
     pub const fn from_parts(message: Message, usage: Option<Usage>) -> Self {
-        Self { message, usage }
+        Self {
+            message,
+            usage,
+            refused: false,
+        }
     }
 
     /// Construct empty reply.
     pub fn cancelled_empty() -> Self {
-        Self {
-            message: Message::assistant(""),
-            usage: None,
-        }
+        Self::from_parts(Message::assistant(""), None)
     }
 
     pub const fn message(&self) -> &Message {

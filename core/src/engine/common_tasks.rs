@@ -12,27 +12,37 @@ use crate::constants::agent::{
 use crate::error::Coded;
 use crate::error::CodedError;
 use crate::protocol::EventMsg;
-use crate::session::Session;
-use crate::session::{approx_history_tokens, approx_token_count};
+use crate::session::{approx_history_tokens, approx_token_count, ModelRequest, Session};
 use crate::transcript::CompactionReason;
 
-/// User message text from `history`, oldest first, excluding the system prefix
-/// and prior summaries (codex's `collect_user_messages`). Assistant/tool turns
-/// are dropped — only user intent is carried verbatim; the rest is in the summary.
-fn collect_user_messages(history: &[Message]) -> Vec<String> {
-    history
-        .iter()
-        .filter(|m| m.role == "user")
-        .filter_map(|m| m.content.as_deref())
-        .filter(|c| !is_summary_message(c))
-        .map(str::to_owned)
-        .collect()
+#[derive(PartialEq)]
+enum UserExchange {
+    Text(String),
+    Images(Vec<String>),
 }
 
-/// Does this text begin with the compaction summary framing? Such messages are
-/// recaps, not real user input — excluded when re-collecting on a re-compaction.
-fn is_summary_message(content: &str) -> bool {
-    content.starts_with(&format!("{SUMMARY_PREFIX}\n"))
+/// Tool images and prior summaries also use the user role. Replayed response
+/// items override message text on the wire, so they cannot establish a turn.
+fn user_exchange(message: &Message) -> Option<UserExchange> {
+    if !message.is_user_input()
+        || !message.tool_output_attachments.is_empty()
+        || !message.response_items.is_empty()
+    {
+        return None;
+    }
+    let text = message.content.as_deref().unwrap_or_default();
+    if !text.trim().is_empty() {
+        return (!text.starts_with(&format!("{SUMMARY_PREFIX}\n")))
+            .then(|| UserExchange::Text(text.to_owned()));
+    }
+    // Compare identities: an image that cannot be loaded is still the user's turn.
+    let images: Vec<_> = message
+        .attachments
+        .iter()
+        .filter(|a| a.is_image())
+        .map(|a| a.sha256.clone())
+        .collect();
+    (!images.is_empty()).then_some(UserExchange::Images(images))
 }
 
 fn collect_system_prefix(history: &[Message]) -> Vec<Message> {
@@ -45,7 +55,7 @@ fn collect_system_prefix(history: &[Message]) -> Vec<Message> {
 
 fn build_compacted_history(
     system_prefix: Vec<Message>,
-    user_messages: &[String],
+    user_messages: &[UserExchange],
     summary_text: &str,
     max_tokens: u64,
 ) -> Vec<Message> {
@@ -55,7 +65,10 @@ fn build_compacted_history(
     // them back in chronological order (codex's selection).
     let mut selected: Vec<String> = Vec::new();
     let mut remaining = max_tokens;
-    for message in user_messages.iter().rev() {
+    for exchange in user_messages.iter().rev() {
+        let UserExchange::Text(message) = exchange else {
+            continue;
+        };
         if remaining == 0 {
             break;
         }
@@ -91,18 +104,18 @@ fn truncate_to_tokens(text: &str, max_tokens: u64) -> String {
     out
 }
 
-/// Stream the summary, retrying on context-overflow by trimming the oldest
-/// exchange (codex's trim-from-the-front fallback). Transient failures are
-/// retried with backoff by [`stream_with_retry`]; other errors fail fast.
+/// Retry without function schemas before trimming the oldest exchange. Only
+/// the leading `exchanges_left` user exchanges of `request` may be trimmed.
 async fn stream_summary_with_trim(
     session: &Session,
     id: &str,
-    mut input: Vec<Message>,
+    mut request: ModelRequest,
+    mut exchanges_left: usize,
     cancel: &CancellationToken,
 ) -> Result<String, LlmError> {
+    request.messages.push(Message::user(SUMMARIZATION_PROMPT));
     loop {
-        // this attempt count is not global meaning that it is incremented for each HTTP failure,
-        // but is resetted for each `LlmError::ContextWindowExceeded`.
+        // Each distinct request gets its own transient retry budget.
         let mut attempt: usize = 0;
         let handler = OnRetryFn::new(move |e: &LlmError, delay, max_attempts: Option<usize>| {
             attempt += 1;
@@ -117,25 +130,43 @@ async fn stream_summary_with_trim(
                 },
             );
         });
-        match session.client().stream(&input, &[], handler, cancel).await {
+        match session
+            .client()
+            .stream(&request.messages, &request.tools, handler, cancel)
+            .await
+        {
             Ok(reply) => {
-                // Summarization is real spend: fold it into the metrics.
-                // (`context_tokens` is overwritten right after by the
-                // post-fold estimate, so the transient value is harmless.)
                 if let Some(usage) = reply.usage() {
-                    session.record_usage(usage);
+                    session.record_spend(usage);
                 }
-                return Ok(reply.message().content.clone().unwrap_or_default());
+                if cancel.is_cancelled() {
+                    return Ok(String::new());
+                }
+                let message = reply.message();
+                if reply.refused {
+                    return Err(LlmError::Other("expected a text summary".to_owned()));
+                }
+                if message.tool_calls.is_none() {
+                    return Ok(message.content.clone().unwrap_or_default());
+                }
+                // A tool request, even with accompanying text, is not a summary.
+                if request.tools.is_empty() {
+                    return Err(LlmError::Other("compaction requested a tool".to_owned()));
+                }
+                request.tools.clear();
             }
             Err(LlmError::ContextWindowExceeded(msg)) => {
-                if trim_oldest_exchange(&mut input) {
+                // Shed schemas before sacrificing any conversation history.
+                if !request.tools.is_empty() {
+                    request.tools.clear();
                     continue;
                 }
-                // Trimmed everything and it still overflows: the summarization
-                // prompt itself exceeds the window. Annotate so it's diagnosable.
+                if exchanges_left > 1 && trim_oldest_exchange(&mut request.messages) {
+                    exchanges_left -= 1;
+                    continue;
+                }
                 return Err(LlmError::ContextWindowExceeded(format!(
-                    "compaction overflowed even after trimming all history; \
-                     the summarization prompt may exceed the context window: {msg}"
+                    "compaction overflowed with no more exchanges to trim: {msg}"
                 )));
             }
             Err(e) => return Err(e),
@@ -145,7 +176,7 @@ async fn stream_summary_with_trim(
 
 /// Remove the oldest exchange (a user message + the assistant/tool messages up
 /// to the next user) after the system prefix; keeps the prefix and trailing
-/// prompt. Returns `false` when only prefix + prompt remain. Removing a whole
+/// prompt. Never discard the only exchange left to summarize. Removing a whole
 /// exchange — not one message — keeps the request valid (no orphaned tool result).
 fn trim_oldest_exchange(input: &mut Vec<Message>) -> bool {
     // The leading system messages form the prefix; the last item is the
@@ -157,10 +188,14 @@ fn trim_oldest_exchange(input: &mut Vec<Message>) -> bool {
     if start >= input.len().saturating_sub(1) {
         return false;
     }
-    let mut end = start + 1;
-    while end < input.len() - 1 && input[end].role != "user" {
-        end += 1;
-    }
+    let Some((end, _)) = input[..input.len() - 1]
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| user_exchange(m).is_some())
+        .nth(1)
+    else {
+        return false;
+    };
     input.drain(start..end);
     true
 }
@@ -188,22 +223,50 @@ pub async fn run_compaction(
     session: &Session,
     id: &str,
     reason: CompactionReason,
+    previous: Option<ModelRequest>,
     cancel: &CancellationToken,
 ) -> Result<bool, Coded<anyhow::Error>> {
-    let snapshot = session.messages();
-    let user_messages = collect_user_messages(&snapshot);
-    // Nothing but the system prefix (and maybe a prior summary): nothing to fold.
+    let mut snapshot = session.messages();
+    // Leave pending slash commands for normal middleware to expand exactly once.
+    let end = snapshot
+        .iter()
+        .rposition(|m| !m.is_cmd || m.role != "user")
+        .map_or(0, |i| i + 1);
+    let pending = snapshot.split_off(end);
+    let user_messages: Vec<_> = snapshot.iter().filter_map(user_exchange).collect();
+    // Nothing to fold without a genuine user exchange.
     if user_messages.is_empty() {
         return Ok(false);
     }
 
     let tokens_before = session.compaction_tokens();
+    let system_prefix = collect_system_prefix(&snapshot);
 
-    // Input = the whole current history + the summarization request.
-    let mut input = snapshot.clone();
-    input.push(Message::user(SUMMARIZATION_PROMPT));
-
-    let summary = stream_summary_with_trim(session, id, input, cancel)
+    // Reuse the actual input across a tool batch without rerunning stateful hooks.
+    let request = if let Some(request) = previous.and_then(|r| r.with_tool_batch(&snapshot)) {
+        request
+    } else {
+        let (request, short_circuit) = session.prepare_model_request(id, snapshot).await;
+        if short_circuit.is_some() {
+            return Err(Coded::new(
+                anyhow::anyhow!("compaction short-circuited by middleware"),
+                "compaction",
+            ));
+        }
+        request
+    };
+    // Summarize what middleware lets the model see, but trim only at
+    // exchanges that still match history: never a rewritten or injected one.
+    let prepared: Vec<_> = request.messages.iter().filter_map(user_exchange).collect();
+    if prepared.is_empty() {
+        return Ok(false);
+    }
+    let matching = user_messages
+        .iter()
+        .zip(&prepared)
+        .take_while(|(user, prepared)| user == prepared)
+        .count();
+    let summary = stream_summary_with_trim(session, id, request, matching, cancel)
         .await
         .map_err(|e| {
             let message = anyhow::anyhow!("compaction failed (reason={e})");
@@ -222,13 +285,13 @@ pub async fn run_compaction(
     let summary_text = format!("{SUMMARY_PREFIX}\n{summary}");
 
     // Replace the history: system prefix + recent user messages + summary.
-    let system_prefix = collect_system_prefix(&snapshot);
-    let replacement = build_compacted_history(
+    let mut replacement = build_compacted_history(
         system_prefix,
         &user_messages,
         &summary_text,
         COMPACT_USER_MESSAGE_MAX_TOKENS,
     );
+    replacement.extend(pending);
     let tokens_after = approx_history_tokens(&replacement);
 
     // If the record can't be persisted, apply_compaction leaves history intact —
@@ -262,7 +325,9 @@ pub async fn run_compaction(
 pub fn spawn_compaction(session: Arc<Session>, id: String, reason: CompactionReason) {
     Arc::clone(&session).spawn_task(
         &id.clone(),
-        async move |session, cancel| match run_compaction(&session, &id, reason, &cancel).await {
+        async move |session, cancel| match run_compaction(&session, &id, reason, None, &cancel)
+            .await
+        {
             Ok(_) => session.emit_turn_complete(&id),
             Err(e) => session.emit_turn_failed(&id, &e),
         },
@@ -296,7 +361,7 @@ mod tests {
         let cwd = cwd_guard.path().to_path_buf();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let client = LlmClient::new_flaky_mock(
-            1,
+            2,
             LlmError::ContextWindowExceeded("prompt too long".to_owned()),
             "the summary",
         );
@@ -308,12 +373,12 @@ mod tests {
         session.record(Message::user("first question"));
         session.record(Message::user("second question"));
 
-        // The first call overflows, one trim drops the oldest exchange, and
-        // the mock's next call succeeds.
+        // Drop the schemas on the first overflow, then the oldest exchange.
         let compacted = run_compaction(
             &session,
             "sub-1",
             CompactionReason::Manual,
+            None,
             &CancellationToken::new(),
         )
         .await

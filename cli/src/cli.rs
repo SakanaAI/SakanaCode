@@ -6,6 +6,7 @@
 //!   - `(none)`                      → interactive terminal UI.
 //!   - `resume [ID] [--last]`        → reopen a past session (picker with no
 //!     id); `--fork` opens a copy of it.
+//!   - `acp [--stdio]`               → Agent Client Protocol server.
 //!   - `exec [PROMPT]` / `-p`        → one headless turn; stdin when piped.
 //!   - `module list|check`           → inspect / validate wasm middlewares.
 //!   - `module new|build`            → scaffold / build wasm plugins.
@@ -48,7 +49,12 @@ pub struct Cli {
     /// Override the reasoning effort for this run (over
     /// SAKANA_REASONING_EFFORT): high or xhigh. Omit for the model's
     /// first level (high).
-    #[arg(long, value_name = "NAME", global = true)]
+    #[arg(
+        long,
+        visible_alias = "reasoning-effort",
+        value_name = "NAME",
+        global = true
+    )]
     pub effort: Option<String>,
 
     /// Drop the provider's web-search tool for this run. To make it the
@@ -103,7 +109,7 @@ pub struct Cli {
     pub prompt: Option<String>,
 
     /// Machine-readable output: the codex-schema event stream for `exec` /
-    /// `-p`, and a JSON array for `module list`.
+    /// `-p`, a JSON array for `module list`, or local health for `doctor`.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -123,6 +129,16 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Serve the Agent Client Protocol over stdin/stdout.
+    #[command(version = crate::update::VERSION)]
+    Acp {
+        /// Explicitly select stdio (the default).
+        #[arg(long)]
+        stdio: bool,
+        /// Run tools without prompting, within the selected sandbox.
+        #[arg(long)]
+        auto_approve: bool,
+    },
     /// Run one prompt without the UI and exit — the scripting surface.
     /// Omit PROMPT (or pass `-`) to read it from stdin.
     Exec {

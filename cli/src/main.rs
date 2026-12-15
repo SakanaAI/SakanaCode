@@ -17,6 +17,7 @@
 //!   --engine <engine>  → agent loop: `builtin` or a wasm engine manifest,
 //!                        imported exactly like the GUI's engine selector.
 
+mod acp;
 mod cli;
 mod doctor;
 mod headless;
@@ -55,7 +56,15 @@ fn main() -> Result<()> {
     tui::program_resume::take_token();
     // Parsed first: `--help` and `--version` exit here and leave no log line.
     let args = Cli::parse_args();
-    logger::init();
+    if matches!(args.command, Some(Command::Acp { .. })) {
+        fern::Dispatch::new()
+            .level(log::LevelFilter::Warn)
+            .chain(std::io::stderr())
+            .apply()?;
+        std::panic::set_hook(Box::new(|panic| eprintln!("sakana acp: {panic}")));
+    } else {
+        logger::init();
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -120,6 +129,17 @@ async fn run(args: Cli) -> Result<()> {
     };
 
     match command {
+        Some(Command::Acp { auto_approve, .. }) => {
+            acp::run(
+                cwd,
+                client,
+                mode,
+                auto_approve || args.yolo,
+                allow_network,
+                engine,
+            )
+            .await
+        }
         Some(Command::Exec { prompt }) => {
             headless::run(
                 cwd,
@@ -182,6 +202,15 @@ async fn run(args: Cli) -> Result<()> {
                 check,
             } => module::build_plugins(&cwd, &manifests, all, check),
         },
+        Some(Command::Doctor) if args.json => {
+            let configured = providers::active().api_key_from_env().is_some()
+                || sakanacode_core::credentials::load_api_key().is_some();
+            println!(
+                "{}",
+                serde_json::json!({"version":update::VERSION,"acp":true,"credentialsConfigured":configured})
+            );
+            Ok(())
+        }
         Some(Command::Doctor) => {
             if let Some(path) = global_config_path() {
                 load_runtime_section::<ClientConfig>(&path, "client").map_err(|error| {

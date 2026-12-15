@@ -15,8 +15,10 @@ pub fn confine(
     home: Option<&Path>,
     _cwd: &Path,
     program: &str,
+    env: &[(&str, &str)],
 ) -> anyhow::Result<Command> {
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.envs(env.iter().copied());
     cmd.arg("-p").arg(profile(policy, home)).arg(program);
     Ok(cmd)
 }
@@ -125,7 +127,7 @@ mod tests {
 
     #[test]
     fn confine_runs_the_program_under_sandbox_exec() {
-        let cmd = confine(&ws(), None, Path::new("/"), "bash").unwrap();
+        let cmd = confine(&ws(), None, Path::new("/"), "bash", &[]).unwrap();
         let cmd = cmd.as_std();
         assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
         let args: Vec<_> = cmd.get_args().collect();

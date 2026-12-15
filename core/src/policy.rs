@@ -345,7 +345,7 @@ impl Policy {
     }
 
     /// Open `path` for reading if both it and its symlink-resolved target pass the read policy.
-    pub(crate) fn open_confined_read(&self, path: &Path) -> anyhow::Result<std::fs::File> {
+    pub fn open_confined_read(&self, path: &Path) -> anyhow::Result<std::fs::File> {
         let deny = || {
             anyhow::anyhow!(
                 "denied: reading {} is not allowed by the policy",

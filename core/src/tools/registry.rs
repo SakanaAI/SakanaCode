@@ -6,7 +6,7 @@ use super::tooldefs::ToolImpl;
 use super::wasm::register_wasm_tools;
 use super::ToolCapability;
 
-use crate::client::protocol::ToolSpec;
+pub use crate::client::protocol::ToolSpec;
 use crate::project_config::{ToolActivation, ToolServiceActivation};
 
 /// Metadata of a tool module: identity, what a settings card shows, and
@@ -85,6 +85,15 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    /// A private copy for a session that also needs tools supplied by its frontend.
+    pub fn with_standard_tools() -> Self {
+        root_registry().clone()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.all_tools.contains_key(name)
+    }
+
     /// Specs of the tools `activation` and `services` enable, in name order.
     pub fn specs<'a>(
         &'a self,

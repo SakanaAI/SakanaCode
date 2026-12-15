@@ -26,6 +26,7 @@ Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop A
 3. [Headless & Scripting (`sakana exec` / `-p`)](#3-headless--scripting-sakana-exec---p)
    - [One-Shot Execution & Stdin Piping](#one-shot-execution--stdin-piping)
    - [JSON Event Streams & Output Files](#json-event-streams--output-files)
+   - [Agent Client Protocol](#agent-client-protocol)
    - [CLI Flags Reference](#cli-flags-reference)
    - [Environment Variables & Storage Paths](#environment-variables--storage-paths)
 4. [Configuration Reference (`config.toml`)](#4-configuration-reference-configtoml)
@@ -238,6 +239,54 @@ In headless mode, progress and tool activity stream to `stderr` (when `stderr` i
   sakana exec "draft release notes for the last 5 commits" -o RELEASE_NOTES.md
   ```
 
+### Agent Client Protocol
+
+Editors can launch `sakana acp` and exchange one JSON-RPC 2.0 message per line
+on standard input and output. Diagnostics go to standard error. Sign in with
+`sakana login` or set `SAKANA_API_KEY` in the editor's environment. Use
+`sakana doctor --json` to check the version, ACP support and whether credentials
+are configured locally. It does not validate them online.
+
+```bash
+sakana acp --stdio --cwd . --model fugu-max-v2.0 --reasoning-effort high
+sakana acp --permission-mode read-only --deny-network
+```
+
+In Orca builds with Sakana Code support, select **Sakana Code → Chat** in
+Settings → Agents. For [Zed](https://zed.dev/docs/ai/external-agents), add a
+custom agent to your settings.
+
+```json
+{
+  "agent_servers": {
+    "Sakana Code": {
+      "type": "custom",
+      "command": "sakana",
+      "args": ["acp", "--stdio"]
+    }
+  }
+}
+```
+
+- Stdio is the default. Each session's absolute `cwd` selects its workspace.
+  To trust project instructions, review them in the interactive CLI first.
+- Editors can request `_sakana/models` after initialization to list models
+  and their reasoning efforts without creating a session. Choose a model
+  and reasoning effort from the session's `configOptions`.
+  Use `/status` to inspect the active settings or `/compact` to shorten the
+  model context. Load a conversation in its original workspace to replay it.
+- By default the client asks for approval before each tool call. “Always” applies only to
+  identical arguments for that tool during this session. `--auto-approve`
+  skips the prompts within the selected sandbox. `--yolo` also removes the
+  sandbox. Use it only in a trusted environment.
+- Images and attached files are kept beside the transcript. Tools use the
+  local core filesystem and terminal even when an editor offers callbacks.
+- Only configure trusted stdio servers in `mcpServers`. Use absolute command
+  paths. Servers start under the selected sandbox when the session opens,
+  before individual tool approvals, and stop when it closes. Cancelling an
+  active MCP call stops that server. Close and reload to reconnect.
+  HTTP and SSE transports are unsupported.
+
 ### CLI Flags Reference
 
 All global flags can be used with interactive `sakana`, `sakana resume`, or headless `sakana exec` / `-p`:
@@ -247,13 +296,13 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (reads stdin when `PROMPT` is omitted or `-`) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Set the working directory for the session |
 | `--model <NAME>` | Override the model for this run (overrides `SAKANA_MODEL`) |
-| `--effort <NAME>` | Override reasoning effort: `high` or `xhigh` (overrides `SAKANA_REASONING_EFFORT`) |
+| `--effort <NAME>`, `--reasoning-effort <NAME>` | Choose `high` or `xhigh` (overrides `SAKANA_REASONING_EFFORT`) |
 | `--permission-mode <MODE>` | Sandbox mode: `read-only`, `workspace-write`, or `full-access` |
 | `--yolo` | Shorthand for `--permission-mode full-access` (no sandbox) |
 | `--deny-network` | Block network access inside sandboxed shell commands (in `read-only` and `workspace-write`) |
 | `--no-web-search` | Disable the provider's `web_search` tool for this run |
 | `--engine <ENGINE>` | Agent loop engine: `builtin` (default) or path to a Wasm engine `manifest.toml` |
-| `--json` | Emit machine-readable JSONL events (`exec` / `-p`) or JSON array (`module list`) |
+| `--json` | Emit JSONL events (`exec` / `-p`), a JSON array (`module list`) or local health (`doctor`) |
 | `-o, --output-last-message <PATH>` | Write the final assistant message to `<PATH>` (`exec` / `-p`) |
 
 ### Environment Variables & Storage Paths

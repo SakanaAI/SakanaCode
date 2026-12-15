@@ -96,15 +96,18 @@ pub fn confine(
     home: Option<&Path>,
     cwd: &Path,
     program: &str,
+    env: &[(&str, &str)],
 ) -> anyhow::Result<Command> {
     let ruleset = landlock::ruleset(policy, home)?;
     let exposed = exposed(policy).context("refusing to run: cannot check the sandbox")?;
     if policy.protected_paths().is_empty() || exposed.is_some() {
-        return landlocked(policy, ruleset, program);
+        let mut cmd = landlocked(policy, ruleset, program)?;
+        cmd.envs(env.iter().copied());
+        return Ok(cmd);
     }
     // No descriptor: this kernel has no Landlock, and nothing would be enforced.
     let ruleset = Option::<OwnedFd>::from(ruleset).context("no Landlock ruleset was made")?;
-    bwrap::confine(policy, cwd, ruleset, program)
+    bwrap::confine(policy, cwd, ruleset, program, env)
         .context("refusing to run: cannot build the sandbox")
 }
 

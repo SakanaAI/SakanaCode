@@ -10,7 +10,7 @@ pub mod store;
 mod trusted_repos;
 
 pub use error::{OpenSessionError, SessionError};
-pub use trusted_repos::trust_signature;
+pub use trusted_repos::{ensure_trusted, trust_signature};
 
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
@@ -915,9 +915,9 @@ impl Session {
     ///
     /// Collecting middleware slash commands runs Wasm modules, so the
     /// conversation starts right away instead of waiting for it.
-    fn spawn_agent_initialization(&self) {
+    fn spawn_agent_initialization(&self) -> JoinHandle<()> {
         let agent_state = self.agent_state();
-        tokio::spawn(async move { agent_state.initialize().await });
+        tokio::spawn(async move { agent_state.initialize().await })
     }
 
     pub(crate) fn client(&self) -> LlmClient {
@@ -1296,6 +1296,22 @@ impl Session {
         Ok(reply_msg)
     }
 
+    fn emit_tool_begin(&self, id: &str, call: &ToolCall) {
+        log::info!(
+            "Tool Call: id={}, tool={}, args=[redacted]",
+            call.id,
+            call.function.name
+        );
+        self.emit(
+            id,
+            EventMsg::ToolCallBegin {
+                call_id: call.id.clone(),
+                tool: call.function.name.clone(),
+                args: call.function.arguments.clone(),
+            },
+        );
+    }
+
     pub(crate) async fn call_tool(
         &self,
         id: &str,
@@ -1311,19 +1327,7 @@ impl Session {
             self.record_middleware(id, Some(call.id.clone()), audit);
         }
 
-        log::info!(
-            "Tool Call: id={}, tool={}, args=[redacted]",
-            call.id,
-            call.function.name
-        );
-        self.emit(
-            id,
-            EventMsg::ToolCallBegin {
-                call_id: call.id.clone(),
-                tool: call.function.name.clone(),
-                args: call.function.arguments.clone(),
-            },
-        );
+        self.emit_tool_begin(id, &call);
 
         // Every result meets the hard limit once before it reaches events, the
         // transcript, or model history; one oversized result must never
@@ -1332,6 +1336,12 @@ impl Session {
         let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
             cap_tool_output(&mut output, max_bytes);
             (output, exit_code, Vec::new())
+        } else if !self.agent_state().approved(&call, cancel).await {
+            (
+                "error: tool call denied by user".to_owned(),
+                Some(1),
+                Vec::new(),
+            )
         } else {
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()

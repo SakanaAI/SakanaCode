@@ -169,6 +169,7 @@ pub fn confine(
     cwd: &Path,
     ruleset: OwnedFd,
     program: &str,
+    env: &[(&str, &str)],
 ) -> io::Result<Command> {
     if !ENTERS.load(Ordering::Relaxed) {
         let why = "this program does not run the sandbox's inner step";
@@ -194,7 +195,10 @@ pub fn confine(
     // can be replaced (an update, or the agent when a writable root holds
     // it), and the step runs before Landlock confines anything.
     let image = File::open("/proc/self/exe")?;
-    let environment = inherited(std::env::vars_os())?;
+    let overrides = env
+        .iter()
+        .map(|&(name, value)| (OsString::from(name), OsString::from(value)));
+    let environment = inherited(std::env::vars_os().chain(overrides))?;
     launch
         .arg(format!("/proc/self/fd/{}", image.as_raw_fd()))
         .arg(INNER_STEP)

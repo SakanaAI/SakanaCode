@@ -30,7 +30,7 @@ use crate::protocol::{Event, EventMsg, UserInputPayload};
 use crate::session::store::SessionStore;
 use crate::session::Session;
 use crate::tools::capability::ToolCapability;
-use crate::tools::registry::root_registry;
+use crate::tools::registry::{root_registry, ToolRegistry};
 use crate::tools::tooldefs::{ToolArgs, ToolOutput};
 
 /// Identify the source of a message waiting in an agent's mailbox.
@@ -200,6 +200,16 @@ impl std::fmt::Display for UiKind {
     }
 }
 
+/// An optional frontend veto on a call after middleware has finalized its arguments.
+/// Dropping the request denies the call. Approval never relaxes the tool's policy.
+#[derive(Debug)]
+pub struct ToolApproval {
+    pub call_id: String,
+    pub tool: String,
+    pub arguments: String,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
 /// Immutable agent profile used by the turn loop.
 #[derive(Debug)]
 pub struct AgentState {
@@ -217,6 +227,8 @@ pub struct AgentState {
     cwd: PathBuf,
     /// Policy
     policy: Policy,
+    approvals: Option<UnboundedSender<ToolApproval>>,
+    tool_registry: Option<Arc<ToolRegistry>>,
     /// Builder for the engine (main loop)
     engine_builder: EngineBuilder,
     /// Middleware framework interface
@@ -260,6 +272,8 @@ impl AgentState {
             tool_services: self.tool_services.clone(),
             cwd: self.cwd.clone(),
             policy: self.policy.clone(),
+            approvals: self.approvals.clone(),
+            tool_registry: self.tool_registry.clone(),
             engine_builder: self.engine_builder.clone(),
             middleware_host: Arc::new(self.middleware_host.fresh()),
             mailbox: Mutex::new(Mailbox::default()),
@@ -292,6 +306,8 @@ impl AgentState {
             tool_services: ToolServiceActivation::default(),
             cwd: cwd.to_path_buf(),
             policy: Policy::strict(),
+            approvals: None,
+            tool_registry: None,
             engine_builder: EngineBuilder::builtin(),
             middleware_host,
             mailbox: Mutex::new(Mailbox::default()),
@@ -335,6 +351,8 @@ impl AgentState {
                 tool_services: ToolServiceActivation::default(),
                 cwd,
                 policy: Policy::full_access(),
+                approvals: None,
+                tool_registry: None,
                 engine_builder: EngineBuilder::builtin(),
                 middleware_host,
                 mailbox: Mutex::new(Mailbox::default()),
@@ -371,6 +389,8 @@ impl AgentState {
                 tool_services: ToolServiceActivation::default(),
                 cwd: cwd.to_path_buf(),
                 policy: Policy::full_access(),
+                approvals: None,
+                tool_registry: None,
                 engine_builder: EngineBuilder::builtin(),
                 middleware_host,
                 mailbox: Mutex::new(Mailbox::default()),
@@ -429,6 +449,40 @@ impl AgentState {
         self
     }
 
+    /// Require an answer from the frontend before each engine tool dispatch.
+    #[must_use]
+    pub fn with_tool_approvals(mut self, tx: UnboundedSender<ToolApproval>) -> Self {
+        self.approvals = Some(tx);
+        self
+    }
+
+    pub(crate) async fn approved(
+        &self,
+        call: &crate::client::protocol::ToolCall,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let Some(tx) = &self.approvals else {
+            return true;
+        };
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(ToolApproval {
+                call_id: call.id.clone(),
+                tool: call.function.name.clone(),
+                arguments: call.function.arguments.clone(),
+                reply,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            result = rx => result.unwrap_or(false),
+        }
+    }
+
     pub fn with_policy(mut self, policy: Policy) -> Self {
         self.policy = policy;
         self
@@ -472,6 +526,15 @@ impl AgentState {
         T: Into<EventSender>,
     {
         self.tx_event = tx_event.into();
+        self
+    }
+
+    /// Append frontend instructions when creating a fresh conversation.
+    #[must_use]
+    pub fn with_additional_system_prompt(mut self, text: &str) -> Self {
+        let mut prompts = self.system_prompts.to_vec();
+        prompts.push(Message::system(text));
+        self.system_prompts = Arc::from(prompts);
         self
     }
 
@@ -578,20 +641,37 @@ impl AgentState {
         Ok(())
     }
 
+    /// Use a session-local registry without changing tools for other conversations.
+    #[must_use]
+    pub fn with_tool_registry(mut self, registry: Arc<ToolRegistry>) -> Self {
+        self.tool_registry = Some(registry);
+        self
+    }
+
+    fn registry_query<R, F: FnOnce(&ToolRegistry) -> R>(&self, read: F) -> R {
+        match &self.tool_registry {
+            Some(tools) => read(tools),
+            None => read(&root_registry()),
+        }
+    }
+
     /// Specs of the tools this agent's activation enables.
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        // this needs copy because root_registry is a mutex and can be invalidated.
-        root_registry()
-            .specs(&self.tool_activation, &self.tool_services)
-            .cloned()
-            .collect()
+        self.registry_query(|tools| {
+            tools
+                .specs(&self.tool_activation, &self.tool_services)
+                .cloned()
+                .collect()
+        })
     }
 
     /// Returns what kind of ops does this tool with `name` may perform.
     ///
     /// Empty for a tool this agent cannot call.
     pub fn declared_tool_capabilities(&self, name: &str) -> Vec<ToolCapability> {
-        root_registry().declared_for(name, &self.tool_activation, &self.tool_services)
+        self.registry_query(|tools| {
+            tools.declared_for(name, &self.tool_activation, &self.tool_services)
+        })
     }
 
     pub const fn policy(&self) -> &Policy {
@@ -616,7 +696,9 @@ impl AgentState {
         // Checked here, not only when listing specs: the model may still name
         // a tool that is off (from older history, or by guessing), and a
         // default-off module must stay uncallable.
-        let tool = root_registry().get_impl(name, &self.tool_activation, &self.tool_services);
+        let tool = self.registry_query(|tools| {
+            tools.get_impl(name, &self.tool_activation, &self.tool_services)
+        });
         let Some(tool) = tool else {
             anyhow::bail!("unknown tool: {name}")
         };

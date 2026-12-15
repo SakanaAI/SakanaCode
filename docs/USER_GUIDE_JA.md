@@ -26,6 +26,7 @@ Sakana Code（サカナコード）は、**macOS デスクトップアプリ（G
 3. [ヘッドレス実行とスクリプト連携（`sakana exec` / `-p`）](#3-ヘッドレス実行とスクリプト連携sakana-exec---p)
    - [ワンショット実行と標準入力パイプ](#ワンショット実行と標準入力パイプ)
    - [JSON イベントストリームと出力ファイル保存](#json-イベントストリームと出力ファイル保存)
+   - [Agent Client Protocol](#agent-client-protocol)
    - [CLI オプション一覧](#cli-オプション一覧)
    - [環境変数と保存先パス](#環境変数と保存先パス)
 4. [設定ファイル仕様（`config.toml`）](#4-設定ファイル仕様configtoml)
@@ -238,6 +239,54 @@ cat prompt.txt | sakana exec -
   sakana exec "直近5つのコミットからリリースノートの下書きを作成して" -o RELEASE_NOTES.md
   ```
 
+### Agent Client Protocol
+
+エディターから `sakana acp` を起動すると、標準入出力で 1 行につき 1 件の
+JSON-RPC 2.0 メッセージを送受信できます。診断は標準エラー出力に送られます。
+事前に `sakana login` を実行するか、エディターの環境変数に
+`SAKANA_API_KEY` を設定してください。`sakana doctor --json` でバージョン、
+ACP 対応状況、認証情報の設定有無を確認できます。オンラインでの認証は行いません。
+
+```bash
+sakana acp --stdio --cwd . --model fugu-max-v2.0 --reasoning-effort high
+sakana acp --permission-mode read-only --deny-network
+```
+
+Sakana Code に対応した Orca では、Settings → Agents で **Sakana Code → Chat**
+を選択します。[Zed](https://zed.dev/docs/ai/external-agents) では次のカスタム
+エージェントを設定に追加します。
+
+```json
+{
+  "agent_servers": {
+    "Sakana Code": {
+      "type": "custom",
+      "command": "sakana",
+      "args": ["acp", "--stdio"]
+    }
+  }
+}
+```
+
+- 通信方式は標準入出力が既定です。各セッションの `cwd` には絶対パスを指定します。
+  プロジェクト固有の指示がある場合は、対話型 CLI で内容を確認してから信頼を許可してください。
+- 初期化後に `_sakana/models` を呼び出すと、セッションを作成せずにモデルと
+  対応する推論エフォートの一覧を取得できます。モデルと推論エフォートは
+  セッションの `configOptions` から選択します。
+  `/status` で設定を確認し、`/compact` でコンテキストを圧縮できます。
+  履歴を再生するときは元のワークスペースでセッションを読み込みます。
+- 既定ではツール実行前に承認を求めます。「常に許可」「常に拒否」は同一セッション内で
+  同じツールと引数の組み合わせにのみ適用されます。`--auto-approve` では指定した
+  サンドボックス内で承認を省略します。`--yolo` はサンドボックスも解除するため、
+  信頼できる環境でのみ使用してください。
+- 画像や添付ファイルは会話履歴と同じ場所に保存されます。エディターがファイル操作や
+  端末の機能を提供していても、ツールはローカルのコアを使用します。
+- `mcpServers` には信頼できる stdio サーバーのみを指定し、コマンドには絶対パスを
+  使用してください。サーバーはツールごとの承認よりも前に、セッション開始時に指定した
+  サンドボックス内で起動し、終了時に停止します。実行中の MCP 呼び出しをキャンセルすると
+  そのサーバーは停止します。再接続にはセッションを閉じてから再度読み込んでください。
+  HTTP と SSE には対応していません。
+
 ### CLI オプション一覧
 
 対話型 `sakana`、セッション再開 `sakana resume`、ヘッドレス実行 `sakana exec` / `-p` で共通して利用できる主なオプションです：
@@ -247,13 +296,13 @@ cat prompt.txt | sakana exec -
 | `-p, --prompt [PROMPT]` | ヘッドレスで 1 プロンプトを実行して終了（省略時または `-` で標準入力から読み取り） |
 | `-C, --cwd <DIR>`（別名: `--cd`） | セッションの作業ディレクトリを指定 |
 | `--model <NAME>` | 使用するモデルを指定（環境変数 `SAKANA_MODEL` より優先） |
-| `--effort <NAME>` | 推論エフォートを指定: `high`, `xhigh`（環境変数 `SAKANA_REASONING_EFFORT` より優先） |
+| `--effort <NAME>`, `--reasoning-effort <NAME>` | 推論エフォートを `high` または `xhigh` に指定（環境変数 `SAKANA_REASONING_EFFORT` より優先） |
 | `--permission-mode <MODE>` | サンドボックスモード: `read-only`, `workspace-write`, `full-access` |
 | `--yolo` | `--permission-mode full-access` の短縮形（サンドボックス無効） |
 | `--deny-network` | サンドボックス内のシェルからのネットワークアクセスを遮断（`read-only` と `workspace-write` の両方） |
 | `--no-web-search` | プロバイダーの Web 検索ツールを無効化 |
 | `--engine <ENGINE>` | エージェントループエンジン: `builtin`（デフォルト）または Wasm エンジンの `manifest.toml` パス |
-| `--json` | 機械可読な JSONL イベント（`exec` / `-p`）または JSON 配列（`module list`）を出力 |
+| `--json` | JSONL イベント（`exec` / `-p`）、JSON 配列（`module list`）、またはローカルの診断結果（`doctor`）を出力 |
 | `-o, --output-last-message <PATH>` | 最終回答のメッセージ本文を指定したファイルに書き出し（`exec` / `-p`） |
 
 ### 環境変数と保存先パス

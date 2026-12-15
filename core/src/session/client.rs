@@ -110,6 +110,7 @@ pub struct Conversation {
     transcript_path: PathBuf,
     agent_state: Weak<AgentState>,
     main_loop: Option<JoinHandle<()>>,
+    initialization: Option<JoinHandle<()>>,
 }
 
 impl Conversation {
@@ -152,7 +153,7 @@ impl Conversation {
             .expect("Engine should be built without an error");
         let sub = Submitter::new(tx_sub);
         let session = Arc::new(Session::new(id.clone(), agent_state).with_submitter(sub.clone()));
-        session.spawn_agent_initialization();
+        let initialization = session.spawn_agent_initialization();
         let main_loop = tokio::spawn(engine.main_loop(session, rx_sub));
         Self {
             sub,
@@ -161,6 +162,7 @@ impl Conversation {
             transcript_path,
             agent_state: agent_state_weak,
             main_loop: Some(main_loop),
+            initialization: Some(initialization),
         }
     }
 
@@ -212,7 +214,7 @@ impl Conversation {
             });
         }
         let session = Arc::new(session.with_submitter(sub.clone()));
-        session.spawn_agent_initialization();
+        let initialization = session.spawn_agent_initialization();
         let main_loop = tokio::spawn(engine.main_loop(session, rx_sub));
         Ok(Self {
             sub,
@@ -221,6 +223,7 @@ impl Conversation {
             transcript_path,
             agent_state: agent_state_weak,
             main_loop: Some(main_loop),
+            initialization: Some(initialization),
         })
     }
 
@@ -251,6 +254,14 @@ impl Conversation {
         self.sub.submit(Op::End);
         if let Some(main_loop) = self.main_loop.take() {
             let _ = main_loop.await;
+        }
+        self.wait_for_initialization().await;
+    }
+
+    /// Wait for middleware command discovery before presenting completions.
+    pub async fn wait_for_initialization(&mut self) {
+        if let Some(task) = self.initialization.take() {
+            let _ = task.await;
         }
     }
 

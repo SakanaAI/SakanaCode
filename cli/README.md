@@ -12,6 +12,7 @@ sakana resume                 # pick a past session in this workspace to reopen
 sakana resume --last          # reopen the most recently active session
 sakana resume "flaky hunt"    # reopen a session by its /rename name or short ID
 sakana resume --last --fork   # continue in a copy of a session, leaving the original as it is
+sakana acp                    # run an ACP editor server over stdio
 sakana exec "fix the tests"   # run one prompt headlessly and exit
 echo "prompt" | sakana -p     # pipe a prompt in from stdin
 sakana exec … --json          # emit machine-readable JSONL event stream
@@ -105,13 +106,26 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (shorthand for `exec`) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Working directory for the session |
 | `--model <NAME>` | Override the model for this run (over `SAKANA_MODEL`) |
-| `--effort <NAME>` | Override reasoning effort (`high`, `xhigh`; over `SAKANA_REASONING_EFFORT`) |
+| `--effort <NAME>`, `--reasoning-effort <NAME>` | Override reasoning effort (`high`, `xhigh`; over `SAKANA_REASONING_EFFORT`) |
 | `--permission-mode <MODE>` | Sandbox mode: `read-only`, `workspace-write` (default), or `full-access` |
 | `--yolo` | Shorthand for `--permission-mode full-access` |
 | `--deny-network` | Block network access in sandboxed shell commands |
 | `--no-web-search` | Disable the provider's `web_search` tool for this run |
-| `--json` | Emit JSONL events (`exec` / `-p`) |
+| `--json` | Emit JSONL events (`exec` / `-p`), a JSON array (`module list`) or local health (`doctor`) |
 | `-o, --output-last-message <PATH>` | Write the final assistant message to `<PATH>` (`exec` / `-p`) |
+
+## Editor integration (`sakana acp`)
+
+Run `sakana login` first. Configure the editor to launch `sakana` with
+`["acp", "--stdio"]`. Stdio is the default. Only ACP frames go to stdout.
+For example, `sakana acp --cwd . --model fugu-max-v2.0 --reasoning-effort high`
+starts a server with explicit defaults. `--auto-approve` skips tool prompts
+within the selected `--permission-mode`. See the
+[Orca and Zed examples](../docs/USER_GUIDE.md#agent-client-protocol).
+
+エディターで `sakana acp` を使用する場合は、先に `sakana login` を実行します。
+標準出力には ACP メッセージのみが出力されます。
+[Orca と Zed の設定例](../docs/USER_GUIDE_JA.md#agent-client-protocol)をご覧ください。
 
 ## Auth & environment
 
@@ -126,7 +140,7 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
   `[runtime.client] web_search = false` in `$SAKANA_HOME/config.toml`.
   `doctor` reports the effective setting.
 - Configuration reference: see [Configuration Reference (`config.toml`)](../docs/USER_GUIDE.md#4-configuration-reference-configtoml) for supported keys, types, precedence, and working examples.
-- `doctor` exits non-zero when no key is configured, so it works as a
+- `doctor` without `--json` exits non-zero when no key is configured, so it works as a
   preflight check in scripts.
 
 ## Updates

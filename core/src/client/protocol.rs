@@ -74,7 +74,7 @@ pub enum ToolSpec {
 
 impl ToolSpec {
     /// Construct a function tool specification from its name, description, and JSON Schema parameters.
-    pub(crate) fn function<P: Serialize>(
+    pub fn function<P: Serialize>(
         name: String,
         description: String,
         parameters: P,

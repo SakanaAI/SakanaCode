@@ -16,6 +16,7 @@ use anyhow::Context as _;
 use tokio::process::Command;
 
 use crate::policy::Policy;
+pub use crate::process_tree::ProcessTree;
 use crate::providers;
 
 #[cfg(target_os = "linux")]
@@ -103,10 +104,28 @@ pub fn enter() -> std::io::Result<()> {
 /// `env_remove` and `env_clear` take nothing inherited (a secret) away from
 /// `program`: its environment is saved here and restored inside the sandbox.
 pub fn command(policy: &Policy, cwd: &Path, program: &str) -> anyhow::Result<Command> {
+    command_with_env(policy, cwd, program, &[])
+}
+
+/// Pass frontend-provided environment values to the tool, never to bubblewrap.
+/// The provider-key filter applies to both inherited and supplied variables.
+pub fn command_with_env(
+    policy: &Policy,
+    cwd: &Path,
+    program: &str,
+    env: &[(&str, &str)],
+) -> anyhow::Result<Command> {
+    anyhow::ensure!(
+        env.iter()
+            .all(|(k, v)| !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0')),
+        "invalid tool environment"
+    );
     let mut cmd = if policy.is_unrestricted() {
-        Command::new(program)
+        let mut cmd = Command::new(program);
+        cmd.envs(env.iter().copied());
+        cmd
     } else {
-        confine(policy, dirs::home_dir().as_deref(), cwd, program)?
+        confine(policy, dirs::home_dir().as_deref(), cwd, program, env)?
     };
     cmd.current_dir(cwd);
     detach_from_terminal(&mut cmd);
@@ -146,6 +165,7 @@ fn confine(
     _home: Option<&Path>,
     _cwd: &Path,
     program: &str,
+    _env: &[(&str, &str)],
 ) -> anyhow::Result<Command> {
     anyhow::bail!(
         "cannot run {program}: this permission mode needs a kernel sandbox, which this OS \
@@ -199,7 +219,7 @@ mod tests {
 
     /// `bash` in `cwd` under `policy`, with `home` as the home folder.
     fn bash_at_home(policy: &Policy, home: &Path, cwd: &Path) -> Command {
-        let mut cmd = confine(policy, Some(home), cwd, "bash").unwrap();
+        let mut cmd = confine(policy, Some(home), cwd, "bash", &[]).unwrap();
         cmd.current_dir(cwd);
         cmd
     }

@@ -1,0 +1,33 @@
+name: CLI install script
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - cli/install.sh
+      - cli/install_test.sh
+      - .github/workflows/install_script.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            shells: sh dash bash
+          - os: macos-latest
+            shells: sh dash
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Test the install script
+        env:
+          SHELLS: ${{ matrix.shells }}
+        run: cli/install_test.sh $SHELLS

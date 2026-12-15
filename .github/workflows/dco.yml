@@ -1,0 +1,40 @@
+name: DCO sign-off
+
+# External contributions must certify the Developer Certificate of Origin.
+# This automation covers fork PRs; maintainers must check other external
+# contributors with direct repository access during review.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pull request with its history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Require a matching Signed-off-by on every commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for commit in $(git rev-list --no-merges "${BASE_SHA}..${HEAD_SHA}"); do
+            author="$(git show -s --format='%an <%ae>' "$commit")"
+            if ! git show -s --format=%B "$commit" | git interpret-trailers --parse | grep -Fqx "Signed-off-by: ${author}"; then
+              echo "::error::$(git show -s --format='%h %s' "$commit") needs 'Signed-off-by: ${author}'"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Add sign-offs with: git rebase --signoff ${BASE_SHA}, then force-push your branch."
+            echo "See CONTRIBUTING.md for details."
+            exit 1
+          fi

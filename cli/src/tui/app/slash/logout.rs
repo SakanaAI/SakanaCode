@@ -26,6 +26,12 @@ pub(super) fn run(app: &mut App, _args: &str) {
                 app.exit_notes.push(note);
             }
         }
+        // Another process may have removed the stored key while this one was running.
+        Ok(false) if env_key_note().is_none() => {
+            app.should_quit = true;
+            app.exit_notes
+                .push("Logged out. No key was stored.".to_string());
+        }
         Ok(false) => app.note("· Not signed in — no key is stored".to_string()),
         Err(e) => app.note(format!("· Sign-out failed: {e:#}")),
     }

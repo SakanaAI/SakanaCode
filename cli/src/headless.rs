@@ -110,12 +110,14 @@ async fn run_inner(
         label: engine_label,
     } = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     let model = client.model.clone();
+    let api_key =
+        spawn::api_key().context("no API key: run `sakana login` or set SAKANA_API_KEY")?;
     let client = client
-        .client()?
+        .client(Arc::clone(&api_key))
         .with_metadata([("client", "Sakana Code (headless)")])
         .with_retry();
     // Only for the model catalog; no picker reads the answer.
-    drop(crate::tui::spawn_model_discovery());
+    drop(crate::tui::spawn_model_discovery(api_key));
     // The permission mode binds as the session policy at spawn — the same
     // seam the TUI and the GUI use.
     let mut convo = spawn::spawn(

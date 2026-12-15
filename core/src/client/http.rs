@@ -1,6 +1,8 @@
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
@@ -21,12 +23,21 @@ use crate::constants::llm_api::HTTP2_RESPONSE_HEADERS_TIMEOUT as RESPONSE_HEADER
 use crate::constants::llm_api::STREAM_IDLE_TIMEOUT;
 use crate::retry::TimeoutOrCancelled;
 
+#[derive(Clone)]
+struct ApiKey(Arc<str>);
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// Talks to an OpenAI-compatible `/responses` endpoint.
 #[derive(Clone, Debug)]
 pub struct Client {
     http: reqwest::Client,
     base_url: String,
-    api_key: String,
+    api_key: ApiKey,
     model: String,
     /// `reasoning.effort` for every request; `None` omits the field and leaves
     /// the effort to the provider's default.
@@ -45,6 +56,15 @@ impl Client {
         api_key: A,
         model: M,
     ) -> Self {
+        Self::new_with_shared_key(base_url, Arc::from(api_key.into()), model)
+    }
+
+    /// Reuse the caller's API key allocation across clients and their clones.
+    pub fn new_with_shared_key<B: Into<String>, M: Into<String>>(
+        base_url: B,
+        api_key: Arc<str>,
+        model: M,
+    ) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
@@ -55,7 +75,7 @@ impl Client {
                 .build()
                 .expect("default reqwest client must build"),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
-            api_key: api_key.into(),
+            api_key: ApiKey(api_key),
             model: model.into(),
             reasoning_effort: None,
             enable_web_search: true,
@@ -176,7 +196,7 @@ impl Client {
             let mut request = self
                 .http
                 .post(format!("{}/responses", self.base_url))
-                .bearer_auth(&self.api_key)
+                .bearer_auth(self.api_key.0.as_ref())
                 .json(&body);
             if let Some(session_id) = &self.session_id {
                 request = request.header("x-session-affinity", session_id);
@@ -374,6 +394,17 @@ mod tests {
                 &CancellationToken::new(),
             )
             .await
+    }
+
+    #[test]
+    fn clones_share_the_api_key_and_debug_redacts_it() {
+        let key: Arc<str> = Arc::from("dummy-secret-key");
+        let client = Client::new_with_shared_key("http://unused", Arc::clone(&key), "model");
+        let cloned = client.clone();
+
+        assert!(Arc::ptr_eq(&key, &client.api_key.0));
+        assert!(Arc::ptr_eq(&client.api_key.0, &cloned.api_key.0));
+        assert!(!format!("{cloned:?}").contains(key.as_ref()));
     }
 
     #[test]

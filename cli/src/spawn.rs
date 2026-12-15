@@ -16,9 +16,10 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use sakanacode_core::agent::{AgentState, UiKind};
-use sakanacode_core::client::LlmClient;
+use sakanacode_core::client::{HttpClient, LlmClient};
 use sakanacode_core::engine::EngineBuilder;
 use sakanacode_core::policy::Policy;
+use sakanacode_core::providers;
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
@@ -38,12 +39,23 @@ pub struct ClientSettings {
     pub web_search: bool,
 }
 
+/// Resolve once at launch. Rebuilding a conversation must not reopen the Keychain.
+pub fn api_key() -> Option<Arc<str>> {
+    providers::active()
+        .api_key_from_env()
+        .or_else(sakanacode_core::credentials::load_api_key)
+        .map(Arc::from)
+}
+
 impl ClientSettings {
-    pub fn client(&self) -> Result<LlmClient> {
-        Ok(LlmClient::from_env()?
-            .with_model(&self.model)
-            .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
-            .with_web_search(self.web_search))
+    pub fn client(&self, api_key: Arc<str>) -> LlmClient {
+        LlmClient::Http(HttpClient::new_with_shared_key(
+            providers::active().resolved_base_url(),
+            api_key,
+            &self.model,
+        ))
+        .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
+        .with_web_search(self.web_search)
     }
 }
 
@@ -357,6 +369,26 @@ fn agent_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilding_clients_reuses_the_session_key_with_current_settings() {
+        let key: Arc<str> = Arc::from("test-session-key");
+        let mut settings = ClientSettings {
+            model: "first".into(),
+            model_named: true,
+            effort: Some("high".into()),
+            web_search: false,
+        };
+        let first = settings.client(Arc::clone(&key));
+        settings.model = "second".into();
+        let second = settings.client(Arc::clone(&key));
+
+        assert_eq!(Arc::strong_count(&key), 3);
+        assert_eq!(first.model_id(), Some("first"));
+        assert_eq!(second.model_id(), Some("second"));
+        assert_eq!(second.reasoning_effort(), Some("high"));
+        assert_eq!(second.web_search(), Some(false));
+    }
 
     /// The engine fixture sakanacode-core's own e2e tests run against.
     fn engine_fixture() -> PathBuf {

@@ -1,4 +1,3 @@
 /target
 /src/bindings.rs
-/base_system_prompt.wasm
 Cargo.lock

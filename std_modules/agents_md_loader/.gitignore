@@ -1,4 +1,3 @@
 /target
 /src/bindings.rs
-/agents_md_loader.wasm
 Cargo.lock

@@ -1,4 +1,3 @@
 /target
 /src/bindings.rs
-/output_limit.wasm
 Cargo.lock

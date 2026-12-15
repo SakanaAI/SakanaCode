@@ -1,4 +1,3 @@
 /target
 /src/bindings.rs
-/apply_patch.wasm
 Cargo.lock

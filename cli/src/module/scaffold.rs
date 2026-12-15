@@ -224,7 +224,6 @@ fn render_go_files(spec: &ScaffoldSpec<'_>, sdk_path: &Path) -> Vec<(&'static st
         ("sakanacode_abi.go", abi.to_owned()),
         ("go.mod", go_mod),
         ("README.md", readme),
-        (".gitignore", format!("/{}.wasm\n", spec.slug)),
     ]
 }
 
@@ -278,9 +277,7 @@ fn render_rust_files(
         ("README.md", readme),
         (
             ".gitignore",
-            format!(
-                "/target\n/.sakana-plugin-build-*\n/src/bindings.rs\n/{crate_name}.wasm\nCargo.lock\n"
-            ),
+            "/target\n/.sakana-plugin-build-*\n/src/bindings.rs\nCargo.lock\n".to_string(),
         ),
     ]
 }

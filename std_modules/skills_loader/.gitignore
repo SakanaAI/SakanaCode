@@ -1,4 +1,3 @@
 /target
 /src/bindings.rs
-/skills_loader.wasm
 Cargo.lock

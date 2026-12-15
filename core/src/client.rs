@@ -158,7 +158,7 @@ impl LlmClient {
         }
     }
 
-    /// Name the calling frontend in the `x-sakana-client` request header.
+    /// Name the calling frontend in the `User-Agent` request header.
     #[must_use]
     pub fn with_client_name(self, name: &str) -> Self {
         match self {

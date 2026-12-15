@@ -4,7 +4,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderValue, USER_AGENT};
 use serde_json::Value;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::io::StreamReader;
@@ -22,9 +22,7 @@ use crate::constants::llm_api::HTTP2_RESPONSE_HEADERS_TIMEOUT as RESPONSE_HEADER
 use crate::constants::llm_api::STREAM_IDLE_TIMEOUT;
 use crate::retry::TimeoutOrCancelled;
 
-/// Request header naming the calling client, so usage can be split by client.
-const CLIENT_HEADER: &str = "x-sakana-client";
-/// Client name sent when the frontend sets none.
+/// `User-Agent` sent when the frontend sets no client name.
 const DEFAULT_CLIENT_NAME: &str = "sakana-code";
 
 /// Talks to an OpenAI-compatible `/responses` endpoint.
@@ -42,7 +40,7 @@ pub struct Client {
     metadata: BTreeMap<String, String>,
     /// Stable conversation identity for provider prompt-cache routing.
     session_id: Option<String>,
-    /// Value of the [`CLIENT_HEADER`] header on every request.
+    /// Value of the `User-Agent` header on every request.
     client_name: HeaderValue,
 }
 
@@ -73,7 +71,7 @@ impl Client {
         }
     }
 
-    /// Name this frontend in [`CLIENT_HEADER`], e.g. `sakana-code-cli/1.2.3`.
+    /// Name this frontend in `User-Agent`, e.g. `sakana-code-cli/1.2.3`.
     /// A blank or non-header-safe name keeps the current one.
     #[must_use]
     pub fn with_client_name(mut self, name: &str) -> Self {
@@ -197,7 +195,7 @@ impl Client {
                 .http
                 .post(format!("{}/responses", self.base_url))
                 .bearer_auth(&self.api_key)
-                .header(CLIENT_HEADER, &self.client_name)
+                .header(USER_AGENT, &self.client_name)
                 .json(&body);
             if let Some(session_id) = &self.session_id {
                 request = request.header("x-session-affinity", session_id);
@@ -419,7 +417,7 @@ mod tests {
 
     /// Every request names its client; blank or unsafe names are ignored.
     #[tokio::test]
-    async fn client_header_names_the_frontend() {
+    async fn user_agent_names_the_frontend() {
         for (name, expected) in [
             (None, DEFAULT_CLIENT_NAME),
             (Some("sakana-code-cli/1.2.3"), "sakana-code-cli/1.2.3"),
@@ -441,7 +439,7 @@ mod tests {
                 )
                 .await;
             let requests = server.received_requests().await.unwrap();
-            assert_eq!(requests[0].headers[CLIENT_HEADER], expected);
+            assert_eq!(requests[0].headers[USER_AGENT], expected);
         }
     }
 

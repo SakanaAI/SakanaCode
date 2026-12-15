@@ -81,10 +81,18 @@ Use `sakana exec [PROMPT]` or `-p` / `--prompt [PROMPT]` for non-interactive
 automation and shell pipelines. Omit `PROMPT` (or pass `-`) to read the prompt
 from `stdin`:
 
-Headless runs load repository instructions without a trust prompt. Only run
+By default, headless runs load repository instructions without a trust prompt. Only run
 them on code you trust. For untrusted code, use an isolated CI runner without
 access to sensitive credentials and with restricted network access.
 `--deny-network` limits shell commands, not Sakana Code's own model connection.
+
+`sakana exec --bare "…"` and `sakana --bare -p` use the bundled base prompt and
+shell and file tools, including `apply_patch` and `edit_file`. They keep the
+bundled read-before-write guard and tool output limit at their default settings.
+Bare mode skips external plugins, repository instructions, skills, subagents,
+web search, saved model preferences, model discovery and the local model cache.
+It uses the built-in engine and fallback context limits. Authentication, sandbox
+and network settings, tool restrictions and session logging still apply.
 
 ```sh
 # Direct prompt
@@ -103,6 +111,7 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
 | Flag | Description |
 | --- | --- |
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (shorthand for `exec`) |
+| `--bare` | Run `exec` or `-p` with the bundled base prompt, shell and file tools only |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Working directory for the session |
 | `--model <NAME>` | Override the model for this run (over `SAKANA_MODEL`) |
 | `--effort <NAME>` | Override reasoning effort (`high`, `xhigh`; over `SAKANA_REASONING_EFFORT`) |

@@ -26,6 +26,7 @@ pub use actions::MiddlewareAction;
 pub(crate) use apply::SessionTitleProposal;
 use audit::MiddlewarePointAudit;
 pub use errors::{ModuleLoadError, ModuleLoadReport};
+pub use registry::init_embedded_middlewares;
 pub(crate) use runtime::MiddlewareHost;
 pub use runtime::MiddlewareTurnContext;
 pub(crate) use runtime::SessionContinuation;

@@ -277,13 +277,17 @@ impl AgentState {
     /// Create an agent with the default tool activation; see
     /// [`Self::with_tool_activation`] to choose another.
     pub fn new(client: LlmClient, cwd: &Path) -> Self {
+        Self::new_with_middleware(client, cwd, &middleware_config_from_cwd(cwd))
+    }
+
+    /// Use explicit middleware activation without reading project configuration.
+    pub fn new_with_middleware(
+        client: LlmClient,
+        cwd: &Path,
+        config: &MiddlewareActivation,
+    ) -> Self {
         let (tx_event, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let middleware_config = middleware_config_from_cwd(cwd);
-        let middleware_host = Arc::new(MiddlewareHost::from_config(
-            client.clone(),
-            cwd,
-            &middleware_config,
-        ));
+        let middleware_host = Arc::new(MiddlewareHost::from_config(client.clone(), cwd, config));
         Self {
             agent_id: generate_random_agent_id("root"),
             client,

@@ -502,7 +502,7 @@ fn compute_replacements(
         let mut pattern: &[String] = &chunk.old_lines;
         let mut new_slice: &[String] = &chunk.new_lines;
         let mut found = seek_sequence(original_lines, pattern, line_index, chunk.is_end_of_file);
-        if found.is_none() && pattern.last().is_some_and(String::is_empty) {
+        if found.is_none() && pattern.len() > 1 && pattern.last().is_some_and(String::is_empty) {
             // A trailing empty old line often stands for the file's final
             // newline, which the line split does not carry; retry without
             // it.

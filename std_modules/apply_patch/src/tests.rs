@@ -185,6 +185,16 @@ fn derive_contents_multiple_chunks_and_errors() {
 }
 
 #[test]
+fn lone_empty_old_line_does_not_become_an_insertion() {
+    let chunks = vec![UpdateFileChunk {
+        old_lines: lines(&[""]),
+        new_lines: lines(&["inserted"]),
+        ..Default::default()
+    }];
+    assert!(derive_new_contents("foo\nbar\n", "foo.txt", &chunks).is_err());
+}
+
+#[test]
 fn add_update_move_delete_in_one_patch() {
     let dir = scratch("all");
     std::fs::write(format!("{dir}/app.py"), "def greet():\n    print(\"Hi\")\n").unwrap();

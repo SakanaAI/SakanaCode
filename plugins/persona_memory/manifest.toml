@@ -1,0 +1,27 @@
+name = "@me/persona-memory"
+version = "0.1.0"
+description = "Loads user and project persona files and offers explicit memory slash commands."
+kind = "middleware.wasm_module"
+api_version = "1.0.0"
+source = "./persona_memory.wasm"
+trust = "sandboxed-runtime"
+priority = 0
+
+[build]
+toolchain = "cargo-component"
+
+# WASI is needed to read the fixed profile paths. The host preopens middleware
+# roots read-only; this module does not link WASI network interfaces.
+[links]
+wasi = true
+
+[contributes]
+hooks = ["model.before_call"]
+
+[permissions]
+middleware_actions = ["model.system.append", "model.user.inject"]
+
+[limits]
+timeout_ms = 2000
+memory_mb = 16
+max_output_bytes = 262144

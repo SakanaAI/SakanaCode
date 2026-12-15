@@ -1,0 +1,6 @@
+/target/
+/src/bindings.rs
+/Cargo.lock
+/persona_memory.wasm
+__pycache__/
+*.py[cod]

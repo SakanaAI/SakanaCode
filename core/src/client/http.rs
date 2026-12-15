@@ -15,15 +15,13 @@ use super::message::{Message, Reply};
 use super::protocol::ToolSpec;
 use super::sse_handler::StreamAccumulator;
 use super::{LlmStreamHandler, LlmStreamOutput};
+use crate::constants::llm_api::DEFAULT_CLIENT_NAME;
 use crate::constants::llm_api::HTTP2_CONNECT_TIMEOUT as CONNECT_TIMEOUT;
 use crate::constants::llm_api::HTTP2_KEEPALIVE_INTERVAL;
 use crate::constants::llm_api::HTTP2_KEEPALIVE_TIMEOUT;
 use crate::constants::llm_api::HTTP2_RESPONSE_HEADERS_TIMEOUT as RESPONSE_HEADERS_TIMEOUT;
 use crate::constants::llm_api::STREAM_IDLE_TIMEOUT;
 use crate::retry::TimeoutOrCancelled;
-
-/// `User-Agent` sent when the frontend sets no client name.
-const DEFAULT_CLIENT_NAME: &str = "sakana-code";
 
 /// Talks to an OpenAI-compatible `/responses` endpoint.
 #[derive(Clone, Debug)]

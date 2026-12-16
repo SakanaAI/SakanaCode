@@ -161,6 +161,7 @@ pub(super) async fn run(
         exit_code: Some(code),
         used: Vec::new(),
         images: Vec::new(),
+        approval: None,
     })
 }
 

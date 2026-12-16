@@ -4,6 +4,7 @@
 //! owns the submission sender and event receiver, and spawns the
 //! `engine.main_loop`.
 
+mod approval;
 pub mod client;
 mod error;
 pub mod store;
@@ -37,8 +38,11 @@ use crate::middleware::{
     MiddlewareHost, MiddlewareTurnContext, SessionContinuation, SessionTitleProposal,
     TokenUsageSummary, ToolResultEdit,
 };
-use crate::protocol::{EventMsg, Op, QueueMessageState, Submission, UserInputPayload};
-use crate::tools::media::ToolOutputAttachment;
+use crate::protocol::{
+    ApprovalRequest, EventMsg, Op, QueueMessageState, Submission, UserInputPayload,
+};
+use crate::tools::media::{ToolOutputAttachment, ToolOutputImage};
+use crate::tools::tooldefs::ToolOutput;
 use crate::transcript;
 use crate::transcript::{CompactionReason, Record, Transcript};
 
@@ -163,6 +167,8 @@ pub struct Session {
     queue: Mutex<Vec<Submission>>,
     /// `client_message_id`s already accepted, so a resent input runs once.
     accepted: Mutex<VecDeque<String>>,
+    /// Tool calls waiting for the user's answer.
+    approvals: Mutex<Vec<ApprovalRequest>>,
     /// Middleware-driven autonomy: the accepted continuation slot, the
     /// consecutive-turn ceiling, and the running turn's provenance.
     autonomy: Autonomy,
@@ -191,6 +197,7 @@ impl Session {
             submitter: None,
             queue: Mutex::new(Vec::new()),
             accepted: Mutex::new(VecDeque::new()),
+            approvals: Mutex::new(Vec::new()),
             autonomy: Autonomy::new(),
             agent_state,
         };
@@ -262,6 +269,7 @@ impl Session {
             submitter: None,
             queue: Mutex::new(Vec::new()),
             accepted: Mutex::new(VecDeque::new()),
+            approvals: Mutex::new(Vec::new()),
             autonomy: Autonomy::new(),
             agent_state,
         };
@@ -1347,15 +1355,11 @@ impl Session {
             },
         );
 
-        // Every result meets the hard limit once before it reaches events, the
-        // transcript, or model history; one oversized result must never
-        // overflow the next model request.
-        let max_bytes = self.tool_output_max_bytes();
         let (output, exit_code, media) = if let Some((mut output, exit_code)) = blocked_output {
-            cap_tool_output(&mut output, max_bytes);
+            cap_tool_output(&mut output, self.tool_output_max_bytes());
             (output, exit_code, Vec::new())
         } else {
-            let (mut output, exit_code, used, images, dispatch_ok) = match self
+            let dispatched = self
                 .agent_state()
                 .dispatch_tool(
                     &call.function.name,
@@ -1363,47 +1367,19 @@ impl Session {
                     cancel,
                     &self.id,
                 )
-                .await
-            {
-                Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
-                Err(e) => (format!("error: {e:#}"), None, Vec::new(), Vec::new(), false),
-            };
-            // Validate images centrally: a supported data:image within size and
-            // dimension bounds, never an arbitrary URL. Rejected images are
-            // dropped and the model is told in-band.
-            let (mut media, image_notice) = crate::tools::media::validate_all(images);
-            // The attachment is gone before any handler runs, so the log starts
-            // with it. Its note is appended after the handlers that may change
-            // the result, where none can erase it.
-            let dropped = image_notice.is_some();
-            let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
-            // The host's own edits run inside the pass: after the handlers
-            // that may change the result and before those that cannot, so the
-            // latter see the result committed to session history.
-            let after_audit = self
-                .middleware_host()
-                .reduce_tool_after(
-                    &self.middleware_turn_context(id),
-                    &call,
-                    &mut output,
-                    &mut media,
-                    success,
-                    &used,
-                    Vec::from_iter(dropped.then_some(ToolResultEdit::ATTACHMENT_DROPPED)),
-                    |output| {
-                        let mut edits = Vec::new();
-                        output.push_str(image_notice.as_deref().unwrap_or_default());
-                        if cap_tool_output(output, max_bytes) {
-                            edits.push(ToolResultEdit::TRUNCATED);
-                        }
-                        edits
-                    },
-                )
                 .await;
-            if let Some(audit) = after_audit {
-                self.record_middleware(id, Some(call.id.clone()), audit);
+            match dispatched {
+                // Not a result: no `tool.after_execute` until the call has run.
+                Ok(ToolOutput {
+                    approval: Some(approval),
+                    ..
+                }) => (
+                    approval::request(self, id, &call, approval),
+                    None,
+                    Vec::new(),
+                ),
+                dispatched => self.settle_tool_result(id, &call, dispatched).await,
             }
-            (output, exit_code, media)
         };
 
         // Typed attachments carry origin (this call id), audit metadata, and
@@ -1447,6 +1423,60 @@ impl Session {
             self.retain_tool_images_within_budget(LIVE_TOOL_IMAGE_BUDGET);
         }
         Ok((output, exit_code))
+    }
+
+    /// Turn what a tool returned into the result its call reports: validate
+    /// the images, run the `tool.after_execute` pass, and apply the hard limit.
+    async fn settle_tool_result(
+        &self,
+        id: &str,
+        call: &ToolCall,
+        dispatched: anyhow::Result<ToolOutput>,
+    ) -> (String, Option<i32>, Vec<ToolOutputImage>) {
+        // Every result meets the hard limit once before it reaches events, the
+        // transcript, or model history; one oversized result must never
+        // overflow the next model request.
+        let max_bytes = self.tool_output_max_bytes();
+        let (mut output, exit_code, used, images, dispatch_ok) = match dispatched {
+            Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
+            Err(e) => (format!("error: {e:#}"), None, Vec::new(), Vec::new(), false),
+        };
+        // Validate images centrally: a supported data:image within size and
+        // dimension bounds, never an arbitrary URL. Rejected images are
+        // dropped and the model is told in-band.
+        let (mut media, image_notice) = crate::tools::media::validate_all(images);
+        // The attachment is gone before any handler runs, so the log starts
+        // with it. Its note is appended after the handlers that may change
+        // the result, where none can erase it.
+        let dropped = image_notice.is_some();
+        let success = dispatch_ok && exit_code.is_none_or(|code| code == 0);
+        // The host's own edits run inside the pass: after the handlers
+        // that may change the result and before those that cannot, so the
+        // latter see the result committed to session history.
+        let after_audit = self
+            .middleware_host()
+            .reduce_tool_after(
+                &self.middleware_turn_context(id),
+                call,
+                &mut output,
+                &mut media,
+                success,
+                &used,
+                Vec::from_iter(dropped.then_some(ToolResultEdit::ATTACHMENT_DROPPED)),
+                |output| {
+                    let mut edits = Vec::new();
+                    output.push_str(image_notice.as_deref().unwrap_or_default());
+                    if cap_tool_output(output, max_bytes) {
+                        edits.push(ToolResultEdit::TRUNCATED);
+                    }
+                    edits
+                },
+            )
+            .await;
+        if let Some(audit) = after_audit {
+            self.record_middleware(id, Some(call.id.clone()), audit);
+        }
+        (output, exit_code, media)
     }
 }
 

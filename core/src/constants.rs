@@ -346,6 +346,12 @@ pub(crate) mod middleware {
 
 /// Limits and defaults for built-in and Wasm tools.
 pub(crate) mod tool {
+    /// Exit code for a tool call that failed before producing a process status.
+    ///
+    /// Frontends use nonzero tool exit codes to distinguish failed calls from
+    /// successful tools that do not have a process exit status.
+    pub const FAILURE_EXIT_CODE: i32 = 1;
+
     /// Regex for checking whether the tool name is allowed in Sakana Code.
     ///
     /// This is a subset of OpenAI API (responses API) specification where

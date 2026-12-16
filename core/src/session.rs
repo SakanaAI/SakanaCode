@@ -31,6 +31,7 @@ use crate::constants::agent::{DEFAULT_AUTO_CONTINUATION_LIMIT, TASK_STOP_GRACE};
 use crate::constants::envkey::AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIMIT_ENV;
 use crate::constants::envkey::AUTO_CONTINUATION_LIMIT as AUTO_CONTINUATION_LIMIT_ENV;
 use crate::constants::session_store::LIVE_TOOL_IMAGE_BUDGET;
+use crate::constants::tool::FAILURE_EXIT_CODE;
 use crate::error::{Coded, CodedError};
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::middleware::{
@@ -1366,7 +1367,7 @@ impl Session {
                 .await
             {
                 Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
-                Err(e) => (format!("error: {e:#}"), None, Vec::new(), Vec::new(), false),
+                Err(e) => failed_tool_dispatch(e),
             };
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
@@ -1448,6 +1449,24 @@ impl Session {
         }
         Ok((output, exit_code))
     }
+}
+
+fn failed_tool_dispatch(
+    error: anyhow::Error,
+) -> (
+    String,
+    Option<i32>,
+    Vec<crate::tools::ToolCapability>,
+    Vec<String>,
+    bool,
+) {
+    (
+        format!("error: {error:#}"),
+        Some(FAILURE_EXIT_CODE),
+        Vec::new(),
+        Vec::new(),
+        false,
+    )
 }
 
 struct EventEmitter<'a> {
@@ -2117,6 +2136,44 @@ mod tests {
         assert!(output.contains("middle removed)\n\nexit code 0\n"));
         assert!(output.ends_with("LAST-LINE\n"));
         assert!(output.len() <= 272_000, "{}", output.len());
+    }
+
+    #[tokio::test]
+    async fn call_tool_dispatch_errors_report_a_failure_exit_code() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (agent_state, mut event_rx) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
+        let session = Session::new("s".to_owned(), agent_state);
+        let call = ToolCall {
+            id: "call_1".to_owned(),
+            kind: "function".to_owned(),
+            function: FunctionCall {
+                name: "unknown_tool".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        };
+
+        let (output, exit_code) = session
+            .call_tool("turn-1", call, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(output.starts_with("error: unknown tool: unknown_tool"));
+        assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .map(|event| event.msg)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                EventMsg::ToolCallBegin { call_id, .. },
+                EventMsg::ToolCallEnd {
+                    call_id: end_call_id,
+                    exit_code: Some(FAILURE_EXIT_CODE),
+                    ..
+                }
+            ] if call_id == end_call_id
+        ));
     }
 
     /// The host's note about an attachment it dropped is its own edit of the

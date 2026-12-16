@@ -312,7 +312,8 @@ pub enum EventMsg {
         tool: String,
         args: String,
     },
-    /// A tool call finished; `exit_code` is set for shell commands only.
+    /// A tool call finished; `exit_code` carries a process status, or a
+    /// nonzero value when the call was denied or could not run.
     ///
     /// `images` carries any images the tool produced, already validated and
     /// count-bounded by [`validate_all`], so a frontend can show what the model

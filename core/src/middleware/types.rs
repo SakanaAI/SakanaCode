@@ -1,5 +1,9 @@
 //! Schema-generated wire types for the runtime Wasm middleware boundary.
 
+use std::num::NonZeroU64;
+
+use crate::client::LlmClient;
+
 #[allow(clippy::all, dead_code, missing_docs)]
 mod generated {
     typify::import_types!(
@@ -59,6 +63,42 @@ impl Message {
 impl ToolDefinitionSummary {
     pub fn new<T: Into<String>>(name: T) -> Self {
         Self { name: name.into() }
+    }
+}
+
+impl ModelMetadata {
+    /// Describe `id` with the active provider's catalog entry.
+    fn from_catalog(id: &str) -> Option<Self> {
+        let entry = crate::model_catalog::lookup(id)?;
+        Some(Self {
+            id: id.to_owned(),
+            context_window: entry.context_window.and_then(NonZeroU64::new),
+            is_representative: entry.is_representative,
+            is_preferred: entry.is_preferred,
+            disabled: entry.disabled,
+        })
+    }
+}
+
+impl MiddlewareContext {
+    /// Fill in the active model's facts from `client`.
+    ///
+    /// When a model absent from the provider catalog is given, it returns a
+    /// metadata that only contains `id` and `disabled == true`.
+    pub(crate) fn with_model(mut self, client: &LlmClient) -> Self {
+        let model_id = client.model_id();
+        self.active_model = model_id.map(str::to_owned);
+        self.active_model_metadata = model_id.map(|id| {
+            ModelMetadata::from_catalog(id).unwrap_or_else(|| ModelMetadata {
+                id: id.to_owned(),
+                context_window: None,
+                is_representative: None,
+                is_preferred: None,
+                disabled: true,
+            })
+        });
+        self.reasoning_effort = client.reasoning_effort().map(str::to_owned);
+        self
     }
 }
 
@@ -365,6 +405,8 @@ mod tests {
                 cwd: "/work".into(),
                 home: "/home/user".into(),
                 active_model: None,
+                active_model_metadata: None,
+                reasoning_effort: None,
                 is_subagent: false,
                 ui_kind: "cli".into(),
                 compaction_count: 0,
@@ -381,6 +423,59 @@ mod tests {
         assert_eq!(event_json["state"], json!({"count": 3}));
         assert_eq!(event_json["point"], "turn.start");
         assert_eq!(event_json["payload"]["point"], "turn_start");
+    }
+
+    #[test]
+    fn context_reports_the_active_model_and_effort() {
+        let client =
+            LlmClient::new_http("https://example.invalid", "key", "model-not-in-the-catalog")
+                .with_reasoning_effort("high");
+        let context = MiddlewareContext {
+            cwd: "/work".into(),
+            home: "/home/user".into(),
+            active_model: None,
+            active_model_metadata: None,
+            reasoning_effort: None,
+            is_subagent: false,
+            ui_kind: "cli".into(),
+            compaction_count: 0,
+            session_title: String::new(),
+        }
+        .with_model(&client);
+        assert_eq!(
+            context.active_model.as_deref(),
+            Some("model-not-in-the-catalog")
+        );
+        let metadata = context
+            .active_model_metadata
+            .as_ref()
+            .expect("an unknown model still reports its id");
+        assert_eq!(metadata.id, "model-not-in-the-catalog");
+        assert_eq!(metadata.context_window, None);
+        assert_eq!(context.reasoning_effort.as_deref(), Some("high"));
+        let wire = serde_json::to_value(&context).unwrap();
+        assert_eq!(
+            wire["active_model_metadata"]["id"],
+            "model-not-in-the-catalog"
+        );
+
+        let context = MiddlewareContext {
+            cwd: "/work".into(),
+            home: "/home/user".into(),
+            active_model: None,
+            active_model_metadata: None,
+            reasoning_effort: None,
+            is_subagent: false,
+            ui_kind: "cli".into(),
+            compaction_count: 0,
+            session_title: String::new(),
+        }
+        .with_model(&LlmClient::new_null());
+        assert!(context.active_model.is_none());
+        assert!(context.active_model_metadata.is_none());
+        assert!(context.reasoning_effort.is_none());
+        let wire = serde_json::to_value(&context).unwrap();
+        assert!(wire.get("active_model_metadata").is_none());
     }
 
     #[test]

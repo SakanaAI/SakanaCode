@@ -198,6 +198,11 @@ type MiddlewareContext struct {
 	// ActiveModel corresponds to the JSON schema field "active_model".
 	ActiveModel MiddlewareContextActiveModel `json:"active_model,omitempty"`
 
+	// The active model's catalog entry: provider-reported metadata plus local
+	// overrides. A catalog miss still carries the id alone. Absent only when the
+	// session has no model.
+	ActiveModelMetadata *ModelMetadata `json:"active_model_metadata,omitempty"`
+
 	// Compactions of any conversation sharing this module's state. A change means
 	// history the model had seen was replaced by a summary.
 	CompactionCount uint64 `json:"compaction_count,omitempty"`
@@ -212,6 +217,10 @@ type MiddlewareContext struct {
 
 	// IsSubagent corresponds to the JSON schema field "is_subagent".
 	IsSubagent bool `json:"is_subagent,omitempty"`
+
+	// The reasoning effort sent with model requests. Absent when the active model or
+	// provider accepts none.
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 
 	// The title currently displayed for this session, including manual or generated
 	// names.
@@ -346,6 +355,31 @@ type ModelBeforeCallPayload struct {
 type ModelBeforeCallPayloadPoint string
 
 const ModelBeforeCallPayloadPointModelBeforeCall ModelBeforeCallPayloadPoint = "model_before_call"
+
+// One model from the active provider's catalog, as reported by its `/models`
+// endpoint and local overrides.
+type ModelMetadata struct {
+	// ContextWindow corresponds to the JSON schema field "context_window".
+	ContextWindow ModelMetadataContextWindow `json:"context_window,omitempty"`
+
+	// Disabled corresponds to the JSON schema field "disabled".
+	Disabled bool `json:"disabled,omitempty"`
+
+	// ID corresponds to the JSON schema field "id".
+	ID string `json:"id"`
+
+	// IsPreferred corresponds to the JSON schema field "is_preferred".
+	IsPreferred ModelMetadataIsPreferred `json:"is_preferred,omitempty"`
+
+	// IsRepresentative corresponds to the JSON schema field "is_representative".
+	IsRepresentative ModelMetadataIsRepresentative `json:"is_representative,omitempty"`
+}
+
+type ModelMetadataContextWindow *uint64
+
+type ModelMetadataIsPreferred *bool
+
+type ModelMetadataIsRepresentative *bool
 
 // Replace the complete model request message list.
 type ModelRequestRewrite struct {

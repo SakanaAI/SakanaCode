@@ -2,7 +2,7 @@
 
 [日本語](README.md)
 
-An optional Sakana Code user middleware that injects persistent persona and memory files into model requests. It uses the plugin API and does not change the core or CLI.
+`@moruku36/persona-memory` is an optional Sakana Code user middleware that injects persistent persona and memory files into model requests. It uses the plugin API and does not change the core or CLI.
 
 ## Features
 
@@ -13,10 +13,11 @@ An optional Sakana Code user middleware that injects persistent persona and memo
 
 ## Build and install
 
-Requires Rust, `cargo-component`, and the `wasm32-wasip1` target. Run from the Sakana Code repository root:
+Requires the official `sakana` CLI, Rust, `cargo-component`, and the `wasm32-wasip1` target. Run from the Sakana Code repository root; no core or CLI rebuild is needed:
 
 ```sh
-cargo run --manifest-path cli/Cargo.toml -- module build plugins/persona_memory/manifest.toml
+sakana module build plugins/persona_memory/manifest.toml
+sakana module check plugins/persona_memory/manifest.toml
 ```
 
 Copy the generated `persona_memory.wasm`, `manifest.toml`, and `manage.py` into `ai.sakana.sakanacode/wasm_middleware/persona-memory/` under the OS config directory (macOS: `~/Library/Application Support`; Linux: `${XDG_CONFIG_HOME:-~/.config}`). Then check the module with `sakana module list` and restart Sakana Code if it was already running.
@@ -37,8 +38,10 @@ User middleware is enabled by default. To disable it in one workspace, add this 
 
 ```toml
 [runtime.middleware_activation.modules]
-"@me/persona-memory" = false
+"@moruku36/persona-memory" = false
 ```
+
+To uninstall, remove only the `persona-memory` directory created above and restart Sakana Code. If you added the workspace opt-out, you can remove just this module's entry. Your saved profiles are separate and will not be deleted.
 
 ## Usage
 
@@ -70,8 +73,8 @@ Use `--scope project` (the default) to manage `PERSONA.md` from the helper. If y
 
 - Global: `~/.sakana/persona.md`; newly created global files are stored with `0600` permissions.
 - Project: `<workspace>/PERSONA.md`; the user decides whether to commit it.
-- Each file is limited to 16 KiB. Oversized or invalid files are skipped rather than truncated.
-- Saved content is included in model requests and sent to the configured provider. Do not store passwords, API keys, credentials, or sensitive personal information.
+- Each file is limited to 16 KiB. Oversized files, symlinks, and invalid files are skipped. The model is told to prefer the project profile when saved preferences conflict.
+- Saved content is included in model requests and sent to the configured provider. Do not store passwords, API keys, credentials, or sensitive personal information. `/forget` edits the profile; it does not erase past conversations or logs.
 - WASI preopens are read-only roots, not file-level grants: the host exposes the workspace, `~/.sakana`, and `~/.agents` to middleware using WASI. This implementation opens only `PERSONA.md` and `~/.sakana/persona.md`; it does not link WASI networking, use the host's optional extra-LLM-call import, or write files. Install only middleware whose source you trust.
 - A custom `SAKANA_HOME` is not exposed to this module; it reads the standard `~/.sakana` path.
 

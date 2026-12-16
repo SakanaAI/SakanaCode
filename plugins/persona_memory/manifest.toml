@@ -1,4 +1,4 @@
-name = "@me/persona-memory"
+name = "@moruku36/persona-memory"
 version = "0.1.0"
 description = "Loads user and project persona files and offers explicit memory slash commands."
 kind = "middleware.wasm_module"

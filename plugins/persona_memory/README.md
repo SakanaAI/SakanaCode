@@ -2,7 +2,7 @@
 
 [English](README_EN.md)
 
-Sakana Code の拡張 API を使う、任意インストールのユーザーミドルウェアです。コアや CLI を変更せず、保存したペルソナ／メモを各モデルリクエストに追加します。
+Sakana Code の拡張 API を使う、任意インストールのユーザーミドルウェア (`@moruku36/persona-memory`) です。コアや CLI を変更せず、保存したペルソナ／メモを各モデルリクエストに追加します。
 
 ## できること
 
@@ -13,10 +13,11 @@ Sakana Code の拡張 API を使う、任意インストールのユーザーミ
 
 ## ビルドとインストール
 
-Rust、`cargo-component`、`wasm32-wasip1` が必要です。Sakana Code のリポジトリルートで実行します。
+公式 CLI の `sakana`、Rust、`cargo-component`、`wasm32-wasip1` が必要です。Sakana Code のリポジトリルートで実行します。コアや CLI の再ビルドは不要です。
 
 ```sh
-cargo run --manifest-path cli/Cargo.toml -- module build plugins/persona_memory/manifest.toml
+sakana module build plugins/persona_memory/manifest.toml
+sakana module check plugins/persona_memory/manifest.toml
 ```
 
 生成された `persona_memory.wasm` と `manifest.toml` を、OS の設定ディレクトリにある `ai.sakana.sakanacode/wasm_middleware/persona-memory/` にコピーします（macOS: `~/Library/Application Support`、Linux: `${XDG_CONFIG_HOME:-~/.config}` の下）。配置後、`sakana module list` で読み込み状態を確認できます。壊れた／古いビルドが残っている場合は、コピー先のディレクトリを更新してから Sakana Code を再起動してください。
@@ -39,8 +40,10 @@ cp plugins/persona_memory/manage.py "$dest/"
 
 ```toml
 [runtime.middleware_activation.modules]
-"@me/persona-memory" = false
+"@moruku36/persona-memory" = false
 ```
+
+アンインストールするには、上記で作成した `persona-memory` ディレクトリだけを削除し、Sakana Code を再起動します。無効化の設定を追加した場合は、このモジュールの行だけを削除できます。保存したプロファイルは別ファイルなので削除されません。
 
 ## 使い方
 
@@ -72,8 +75,8 @@ python3 plugins/persona_memory/manage.py --scope global clear
 
 - グローバル: `~/.sakana/persona.md`（スクリプトは新規作成ファイルを `0600` で保存）
 - プロジェクト: `<workspace>/PERSONA.md`（Git にコミットするかはユーザーが選択）
-- 各ファイルは最大 16 KiB まで読み込みます。超過ファイルは途中で切らず、警告して読み込みをスキップします。
-- 保存内容は各モデルリクエストに含まれ、設定中のモデル提供元へ送信されます。パスワード、API キー、認証情報、機微な個人情報は保存しないでください。
+- 各ファイルは最大 16 KiB まで読み込みます。サイズ超過やシンボリックリンクなど、通常のファイルとして読み込めない場合はスキップします。共通とプロジェクトの設定が矛盾する場合は、プロジェクト側を優先するようモデルに伝えます。
+- 保存内容は各モデルリクエストに含まれ、設定中のモデル提供元へ送信されます。パスワード、API キー、認証情報、機微な個人情報は保存しないでください。`/forget` はプロファイルを編集するもので、過去の会話やログは削除しません。
 - WASM のホスト側 preopen はファイル単位ではなく読み取り専用のルート単位で、ワークスペース、`~/.sakana`、`~/.agents` が対象です。この実装のコードは `PERSONA.md` と `~/.sakana/persona.md` だけを開きますが、WASI を使うミドルウェアは同じ preopen 範囲を技術的には読めます。ソースを確認した信頼できるモジュールだけをインストールしてください。このモジュールは WASI ネットワークをリンクせず、ホストの追加 LLM 呼び出し機能も使用しません。グローバル設定を変更する書き込み権限もありません。
 - カスタム `SAKANA_HOME` はこのモジュールの読み取り範囲に渡されません。この拡張は標準の `~/.sakana` を参照します。
 

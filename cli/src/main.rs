@@ -36,6 +36,7 @@ pub(crate) mod build_constants {
     include!(concat!(env!("OUT_DIR"), "/build_constants.rs"));
 }
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -356,7 +357,10 @@ fn resolve_model(
         let accepted = offered.contains(effort);
         if !accepted {
             let fallback = offered.first().map_or("none", String::as_str);
-            eprintln!("sakana: {model} doesn't take reasoning effort {effort}; using {fallback}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "sakana: {model} doesn't take reasoning effort {effort}; using {fallback}"
+            );
         }
         accepted
     });

@@ -18,20 +18,23 @@ Requires the official `sakana` CLI, Rust, `cargo-component`, and the `wasm32-was
 ```sh
 sakana module build plugins/persona_memory/manifest.toml
 sakana module check plugins/persona_memory/manifest.toml
+cargo build --release --manifest-path plugins/persona_memory/manage/Cargo.toml
 ```
 
-Copy the generated `persona_memory.wasm`, `manifest.toml`, and `manage.py` into `ai.sakana.sakanacode/wasm_middleware/persona-memory/` under the OS config directory (macOS: `~/Library/Application Support`; Linux: `${XDG_CONFIG_HOME:-~/.config}`). Then check the module with `sakana module list` and restart Sakana Code if it was already running.
+Copy the generated `persona_memory.wasm`, `manifest.toml`, and the native `persona-memory-manage` helper into `ai.sakana.sakanacode/wasm_middleware/persona-memory/` under the OS config directory (macOS: `~/Library/Application Support`; Linux: `${XDG_CONFIG_HOME:-~/.config}`). Then check the module with `sakana module list` and restart Sakana Code if it was already running.
 
 ```sh
 # macOS
 dest="$HOME/Library/Application Support/ai.sakana.sakanacode/wasm_middleware/persona-memory"
 mkdir -p "$dest"
-cp plugins/persona_memory/manifest.toml plugins/persona_memory/persona_memory.wasm plugins/persona_memory/manage.py "$dest/"
+cp plugins/persona_memory/manifest.toml plugins/persona_memory/persona_memory.wasm "$dest/"
+cp plugins/persona_memory/manage/target/release/persona-memory-manage "$dest/"
 
 # Linux
 dest="${XDG_CONFIG_HOME:-$HOME/.config}/ai.sakana.sakanacode/wasm_middleware/persona-memory"
 mkdir -p "$dest"
-cp plugins/persona_memory/manifest.toml plugins/persona_memory/persona_memory.wasm plugins/persona_memory/manage.py "$dest/"
+cp plugins/persona_memory/manifest.toml plugins/persona_memory/persona_memory.wasm "$dest/"
+cp plugins/persona_memory/manage/target/release/persona-memory-manage "$dest/"
 ```
 
 User middleware is enabled by default. To disable it in one workspace, add this to that workspace's `.sakana/config.toml`:
@@ -50,24 +53,25 @@ In Sakana Code:
 ```text
 /persona
 /persona set Answer in Japanese and put the main point first.
-/remember Run pytest after changing this repository.
-/forget Run pytest after changing this repository.
+/remember Run the tests after changing this repository.
+/forget Run the tests after changing this repository.
 ```
 
 `/persona` only summarizes the saved files. The other commands ask the agent to edit the relevant section of the workspace-root `PERSONA.md`. Because this file can be committed, add `PERSONA.md` to `.gitignore` or `.git/info/exclude` if its contents should stay local.
 
 ### User-wide profile
 
-The middleware can read but cannot write the user-wide file. Use the included helper instead:
+The middleware can read but cannot write the user-wide file. Use the included Rust helper instead:
 
 ```sh
-python3 plugins/persona_memory/manage.py --scope global edit
-python3 plugins/persona_memory/manage.py --scope global remember "Answer in Japanese"
-python3 plugins/persona_memory/manage.py --scope global show
-python3 plugins/persona_memory/manage.py --scope global clear
+manage=plugins/persona_memory/manage/target/release/persona-memory-manage
+$manage --scope global edit
+$manage --scope global remember "Answer in Japanese"
+$manage --scope global show
+$manage --scope global clear
 ```
 
-Use `--scope project` (the default) to manage `PERSONA.md` from the helper. If you copied `manage.py` during installation, it can also be run as `python3 "$dest/manage.py" ...`. A starter template is in [`PERSONA.md.example`](PERSONA.md.example).
+Use `--scope project` (the default) to manage `PERSONA.md` from the helper. If you copied the helper during installation, it can also be run as `"$dest/persona-memory-manage" ...`. A starter template is in [`PERSONA.md.example`](PERSONA.md.example).
 
 ## Storage and privacy
 
@@ -78,8 +82,8 @@ Use `--scope project` (the default) to manage `PERSONA.md` from the helper. If y
 - WASI preopens are read-only roots, not file-level grants: the host exposes the workspace, `~/.sakana`, and `~/.agents` to middleware using WASI. This implementation opens only `PERSONA.md` and `~/.sakana/persona.md`; it does not link WASI networking, use the host's optional extra-LLM-call import, or write files. Install only middleware whose source you trust.
 - A custom `SAKANA_HOME` is not exposed to this module; it reads the standard `~/.sakana` path.
 
-Run the Python helper tests with:
+Run the Rust helper tests with:
 
 ```sh
-python3 -m unittest discover -s plugins/persona_memory/tests -v
+cargo test --manifest-path plugins/persona_memory/manage/Cargo.toml
 ```

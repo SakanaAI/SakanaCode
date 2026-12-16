@@ -42,7 +42,7 @@ the `## Persona` and `## Memory` sections, preserve unrelated notes, and only
 change the section the user asked about. Keep the file at or below 16 KiB so
 future sessions can load it. The global file `~/.sakana/persona.md`
 is read-only to this module; do not try to modify it. The user can manage that
-file with the included `manage.py` helper.
+file with the included `persona-memory-manage` helper.
 
 For the slash commands: `/persona` summarizes saved context without editing;
 `/persona set <text>` replaces the project persona; `/persona clear` clears

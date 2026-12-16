@@ -592,11 +592,14 @@ impl MiddlewareHost {
             cwd: self.cwd.display().to_string(),
             home: middleware_home_dir().map_or_default(|home| home.display().to_string()),
             active_model: None,
+            active_model_metadata: None,
+            reasoning_effort: None,
             is_subagent: false,
             ui_kind: ui_kind.to_string(),
             compaction_count: 0,
             session_title: String::new(),
-        };
+        }
+        .with_model(&self.client);
         let mut ext_cmds = Vec::new();
         for imp in &middlewares {
             for mut command in imp

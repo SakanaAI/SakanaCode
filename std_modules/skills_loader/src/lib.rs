@@ -663,10 +663,12 @@ mod tests {
     fn test_context(cwd: &str, home: &str) -> MiddlewareContext {
         MiddlewareContext {
             active_model: None,
+            active_model_metadata: None,
             compaction_count: 0,
             cwd: cwd.to_owned(),
             home: home.to_owned(),
             is_subagent: false,
+            reasoning_effort: None,
             session_title: String::new(),
             ui_kind: "gui".to_owned(),
         }

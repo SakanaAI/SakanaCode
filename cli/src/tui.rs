@@ -44,6 +44,7 @@ fn client(settings: &ClientSettings) -> Result<LlmClient> {
     Ok(settings
         .client()?
         .with_metadata([("client", "Sakana Code")])
+        .with_client_name(&format!("sakana-code-cli/{}", crate::update::VERSION))
         .with_retry())
 }
 

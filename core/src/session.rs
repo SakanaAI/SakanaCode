@@ -38,6 +38,7 @@ use crate::middleware::{
     TokenUsageSummary, ToolResultEdit,
 };
 use crate::protocol::{EventMsg, Op, QueueMessageState, Submission, UserInputPayload};
+use crate::tools::media::ToolOutputAttachment;
 use crate::transcript;
 use crate::transcript::{CompactionReason, Record, Transcript};
 
@@ -312,28 +313,49 @@ impl Session {
         }
     }
 
-    /// Bound the tool-image bytes kept in live history to `budget` bytes,
-    /// clearing the data URLs off the oldest attachments once the newest exceed
-    /// it.
+    /// Evict old tool images in batches to keep live history within the image budget.
     ///
-    /// Per-call validation bounds one result, not a long session: without this,
-    /// every image's multi-megabyte data URL would live in memory for the whole
-    /// session. A byte budget generalizes better than a fixed carrier count (a
-    /// few large images vs. many small ones). Only tool attachments are pruned —
-    /// a user's own image is never touched. The bytes are never persisted (the
-    /// transcript keeps only the metadata) and stale images are not worth
-    /// resending, so dropping them only frees memory; the metadata and text
-    /// label stay, so history and audit remain valid.
+    /// On overflow, aim to free a quarter of the tool-image budget between
+    /// prompt rewrites. Keep user files, labels and metadata.
     fn retain_tool_images_within_budget(&self, budget: usize) {
         let mut history = self.history.lock().unwrap();
+        let mut total = 0;
+        let mut newest = 0;
+        let mut batch_start = None;
+        for message in history.iter() {
+            if message.role == "assistant" {
+                batch_start = message
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+                    .then_some(total);
+            }
+            let bytes: usize = message
+                .tool_output_attachments
+                .iter()
+                .map(ToolOutputAttachment::live_bytes)
+                .sum();
+            if bytes > 0 {
+                total += bytes;
+                newest = bytes;
+            }
+        }
+        if total <= budget {
+            return;
+        }
+
+        // The model sees parallel results only after the whole batch completes.
+        // Without a recorded tool call, protect just the newest result.
+        let unseen = batch_start.map_or(newest, |start| total - start);
+        let target = unseen.clamp(budget * 3 / 4, budget);
         let mut kept_bytes = 0usize;
         for message in history.iter_mut().rev() {
             for attachment in message.tool_output_attachments.iter_mut() {
                 if attachment.data_url.is_empty() {
                     continue;
                 }
-                kept_bytes = kept_bytes.saturating_add(attachment.data_url.len());
-                if kept_bytes > budget {
+                kept_bytes += attachment.live_bytes();
+                if kept_bytes > target {
                     attachment.data_url = String::new();
                 }
             }
@@ -1386,9 +1408,9 @@ impl Session {
 
         // Typed attachments carry origin (this call id), audit metadata, and
         // the live bytes together.
-        let attachments: Vec<crate::tools::media::ToolOutputAttachment> = media
+        let attachments: Vec<_> = media
             .into_iter()
-            .map(|image| crate::tools::media::ToolOutputAttachment::from_validated(&call.id, image))
+            .map(|image| ToolOutputAttachment::from_validated(&call.id, image))
             .collect();
         let image_urls: Vec<String> = attachments
             .iter()
@@ -2362,58 +2384,121 @@ mod tests {
         }
     }
 
-    /// Retention bounds live memory by byte budget: the newest attachments keep
-    /// their bytes, older ones drop to text-only, and user images are untouched.
-    #[test]
-    fn retain_tool_images_within_budget_drops_oldest_bytes() {
-        use crate::agent::AgentState;
-        use crate::tools::media::{MediaMeta, ToolOutputAttachment};
-
-        let agent_state = AgentState::test_default(LlmClient::new_null());
-        let session = Session::new("s".to_owned(), agent_state);
-
-        // A real user attachment recorded first — it must never be touched.
-        let mut user_img = Message::user("here is a picture");
-        user_img.attachments = vec![attachment()];
-        session.record(user_img);
-
-        let attach = |bytes: usize| ToolOutputAttachment {
-            call_id: "c".to_owned(),
-            data_url: "x".repeat(bytes),
-            meta: MediaMeta {
-                mime: "image/png".to_owned(),
-                encoded_bytes: 0,
-                decoded_bytes: 0,
-                width: 1,
-                height: 1,
-                sha256: String::new(),
-            },
-        };
-        // Six 100-byte attachments; a 250-byte budget keeps the newest two
-        // whole (200 <= 250) and clears the older four.
-        for _ in 0..6 {
-            let mut m = Message::user("(image from the previous tool call)");
-            m.tool_output_attachments = vec![attach(100)];
-            session.record(m);
-        }
-        session.retain_tool_images_within_budget(250);
-
-        let history = session.history.lock().unwrap();
-        // The user attachment stays as it is regardless of later screenshots.
-        let user = history
+    fn tool_images(sizes: &[usize]) -> Message {
+        let mut message = Message::user("tool images");
+        message.tool_output_attachments = sizes
             .iter()
-            .find(|m| m.content.as_deref() == Some("here is a picture"))
-            .unwrap();
-        assert_eq!(user.attachments, [attachment()]);
-
-        // Oldest four cleared, newest two retained (order is oldest -> newest).
-        let dropped: Vec<bool> = history
-            .iter()
-            .filter(|m| !m.tool_output_attachments.is_empty())
-            .map(|m| m.tool_output_attachments[0].data_url.is_empty())
+            .map(|&bytes| ToolOutputAttachment {
+                call_id: "c".to_owned(),
+                data_url: "x".repeat(bytes),
+                ..Default::default()
+            })
             .collect();
-        assert_eq!(dropped, vec![true, true, true, true, false, false]);
-        drop(history);
+        message
+    }
+
+    #[test]
+    fn tool_image_retention_preserves_the_wire_prefix_between_overflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = fresh_session(dir.path(), "s");
+        let mut user = Message::user("user image");
+        user.attachments = vec![attachment()];
+        let user_index = session.messages().len();
+        session.record(user);
+
+        // Four images exactly fill the budget. Each overflow leaves room for one more.
+        let mut previous = Vec::new();
+        for count in 1..=8 {
+            session.record(tool_images(&[6]));
+            session.retain_tool_images_within_budget(24);
+            let messages = session.messages();
+            let wire: Vec<_> = messages
+                .iter()
+                .flat_map(Message::to_response_items)
+                .collect();
+            let overflow = matches!(count, 5 | 7);
+            assert_eq!(wire.starts_with(&previous), !overflow, "image {count}");
+            let live = wire
+                .iter()
+                .filter(|item| item["content"].is_array())
+                .count();
+            assert_eq!(live, if overflow { 3 } else { count.min(4) });
+            previous = wire;
+        }
+
+        let history = session.messages();
+        assert_eq!(history[user_index].attachments, [attachment()]);
+        let evicted = &history[user_index + 1];
+        assert_eq!(evicted.to_response_items()[0]["content"], "tool images");
+        assert_eq!(evicted.tool_output_attachments[0].call_id, "c");
+        drop(session);
+        let replay = resume_session(dir.path(), "s").messages();
+        assert!(replay
+            .iter()
+            .flat_map(|m| &m.tool_output_attachments)
+            .all(|a| a.data_url.is_empty()));
+        assert_eq!(
+            serde_json::to_value(&history).unwrap(),
+            serde_json::to_value(&replay).unwrap()
+        );
+    }
+
+    #[test]
+    fn tool_image_retention_protects_only_the_current_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = fresh_session(dir.path(), "s");
+        // Use each call ID as its image URL, with one byte standing for one MiB.
+        let batch = |ids: &[&str]| {
+            session.record(tool_call_message(ids));
+            for &id in ids {
+                session.record(Message::tool_result(id, "image"));
+                let mut image = Message::user("tool image");
+                image.tool_output_attachments.push(ToolOutputAttachment {
+                    call_id: id.to_owned(),
+                    data_url: id.to_owned(),
+                    ..Default::default()
+                });
+                session.record(image);
+                session.retain_tool_images_within_budget(24);
+            }
+            session
+                .messages()
+                .iter()
+                .flat_map(Message::to_response_items)
+                .filter_map(|item| item["content"][1]["image_url"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(batch(&["older"]), ["older"]);
+        let parallel = ["aaaa", "bbbb", "cccc", "dddd", "eeee"];
+        assert_eq!(batch(&parallel), parallel);
+        // The preceding batch is now seen and can be trimmed to the low watermark.
+        assert_eq!(batch(&["later"]), ["cccc", "dddd", "eeee", "later"]);
+        let oversized = ["1111", "2222", "3333", "4444", "5555", "6666", "7777"];
+        assert_eq!(batch(&oversized), oversized[1..]);
+    }
+
+    #[test]
+    fn tool_image_retention_protects_the_newest_result_up_to_the_hard_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = fresh_session(dir.path(), "s");
+        let append = |sizes: &[usize]| {
+            session.record(tool_images(sizes));
+            session.retain_tool_images_within_budget(24);
+            session
+                .messages()
+                .into_iter()
+                .flat_map(|m| m.tool_output_attachments)
+                .map(|a| a.live_bytes())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(append(&[4, 1]), [4, 1]);
+        // Both newest images fit the hard cap even though they exceed the trim target.
+        assert_eq!(append(&[12, 8]), [0, 0, 12, 8]);
+        // Keep a prefix of an oversized result, even if the last image would fit alone.
+        assert_eq!(append(&[10, 7, 8, 1]), [0, 0, 0, 0, 10, 7, 0, 0]);
+        // A later overflow can retain part of that result up to the trim target.
+        assert_eq!(append(&[1, 7]), [0, 0, 0, 0, 10, 0, 0, 0, 1, 7]);
     }
 
     /// `record_middleware` lands the audit in the jsonl next to the messages,

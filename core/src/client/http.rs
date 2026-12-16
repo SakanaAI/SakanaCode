@@ -4,6 +4,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
+use reqwest::header::{HeaderValue, USER_AGENT};
 use serde_json::Value;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::io::StreamReader;
@@ -14,6 +15,7 @@ use super::message::{Message, Reply};
 use super::protocol::ToolSpec;
 use super::sse_handler::StreamAccumulator;
 use super::{LlmStreamHandler, LlmStreamOutput};
+use crate::constants::llm_api::DEFAULT_CLIENT_NAME;
 use crate::constants::llm_api::HTTP2_CONNECT_TIMEOUT as CONNECT_TIMEOUT;
 use crate::constants::llm_api::HTTP2_KEEPALIVE_INTERVAL;
 use crate::constants::llm_api::HTTP2_KEEPALIVE_TIMEOUT;
@@ -36,6 +38,8 @@ pub struct Client {
     metadata: BTreeMap<String, String>,
     /// Stable conversation identity for provider prompt-cache routing.
     session_id: Option<String>,
+    /// Value of the `User-Agent` header on every request.
+    client_name: HeaderValue,
 }
 
 impl Client {
@@ -61,7 +65,19 @@ impl Client {
             enable_web_search: true,
             metadata: BTreeMap::new(),
             session_id: None,
+            client_name: HeaderValue::from_static(DEFAULT_CLIENT_NAME),
         }
+    }
+
+    /// Name this frontend in `User-Agent`, e.g. `sakana-code-cli/1.2.3`.
+    /// A blank or non-header-safe name keeps the current one.
+    #[must_use]
+    pub fn with_client_name(mut self, name: &str) -> Self {
+        match HeaderValue::from_str(name.trim()) {
+            Ok(value) if !value.is_empty() => self.client_name = value,
+            _ => {}
+        }
+        self
     }
 
     /// Attach (or drop) the provider's `web_search` tool on every request.
@@ -177,6 +193,7 @@ impl Client {
                 .http
                 .post(format!("{}/responses", self.base_url))
                 .bearer_auth(&self.api_key)
+                .header(USER_AGENT, &self.client_name)
                 .json(&body);
             if let Some(session_id) = &self.session_id {
                 request = request.header("x-session-affinity", session_id);
@@ -394,6 +411,34 @@ mod tests {
             .build_request_payload(&[Message::user("hi")], &[tool]);
         assert_eq!(body["tools"][0], schema);
         assert!(body["tools"][0].get("strict").is_none());
+    }
+
+    /// Every request names its client; blank or unsafe names are ignored.
+    #[tokio::test]
+    async fn user_agent_names_the_frontend() {
+        for (name, expected) in [
+            (None, DEFAULT_CLIENT_NAME),
+            (Some("sakana-code-cli/1.2.3"), "sakana-code-cli/1.2.3"),
+            (Some("  "), DEFAULT_CLIENT_NAME),
+            (Some("bad\nname"), DEFAULT_CLIENT_NAME),
+        ] {
+            let server = MockServer::start().await;
+            mount(&server, ResponseTemplate::new(500)).await;
+            let mut client = Client::new(server.uri(), "key", "model");
+            if let Some(name) = name {
+                client = client.with_client_name(name);
+            }
+            let _ = client
+                .stream(
+                    &[Message::user("hi")],
+                    &[],
+                    NullHandler,
+                    &CancellationToken::new(),
+                )
+                .await;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests[0].headers[USER_AGENT], expected);
+        }
     }
 
     /// The request body carries `reasoning.effort` only when one is set; a

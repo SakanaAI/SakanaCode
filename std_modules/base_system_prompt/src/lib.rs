@@ -85,6 +85,12 @@ fn handle_inner(event_json: &str) -> String {
     let project_name = project_name(&event.runtime.cwd);
     let current_date = utc_date(event.timestamp_ms);
     let active_model = event.runtime.active_model.unwrap_or_default();
+    let active_model_metadata = event.runtime.active_model_metadata.as_ref();
+    let reasoning_effort = event
+        .runtime
+        .reasoning_effort
+        .as_deref()
+        .unwrap_or_default();
     let turn_id = event.turn_id.unwrap_or_default();
     let original_system_prompt = payload
         .messages
@@ -109,6 +115,8 @@ fn handle_inner(event_json: &str) -> String {
                 cwd => &event.runtime.cwd,
                 project_name => &project_name,
                 active_model => &active_model,
+                active_model_metadata => active_model_metadata,
+                reasoning_effort => reasoning_effort,
                 is_subagent => event.runtime.is_subagent,
                 original_system_prompt => &original_system_prompt,
                 session_id => &event.session_id,
@@ -177,6 +185,17 @@ fn configured_template(parameters: &Parameters) -> Option<&str> {
 mod tests {
     use super::*;
 
+    use std::num::NonZeroU64;
+
+    /// The embedded default template, extracted from its TOML wrapper.
+    fn manifest_template() -> &'static str {
+        include_str!("../manifest.toml")
+            .split_once("template = \"\"\"")
+            .and_then(|(_, rest)| rest.split_once("\"\"\""))
+            .map(|(template, _)| template)
+            .expect("manifest.toml carries a triple-quoted template")
+    }
+
     #[test]
     fn project_name_uses_the_last_path_component() {
         assert_eq!(project_name("/work/project/"), "project");
@@ -202,6 +221,46 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn the_default_template_renders_model_facts() {
+        let mut environment = Environment::new();
+        environment.set_undefined_behavior(UndefinedBehavior::Strict);
+        let template = environment
+            .template_from_str(manifest_template())
+            .expect("the default template parses");
+        let metadata = protocol::ModelMetadata {
+            id: "fugu-max".into(),
+            context_window: NonZeroU64::new(400_000),
+            is_representative: Some(true),
+            is_preferred: None,
+            disabled: false,
+        };
+        let render = |model: &str, metadata: Option<protocol::ModelMetadata>, effort: &str| {
+            template
+                .render(context! {
+                    cwd => "/work/sakanacode",
+                    project_name => "sakanacode",
+                    active_model => model,
+                    active_model_metadata => metadata,
+                    reasoning_effort => effort,
+                    is_subagent => false,
+                    original_system_prompt => "",
+                    current_date => "2026-12-13",
+                    ui_kind => "cli",
+                })
+                .expect("the default template renders")
+        };
+
+        let rendered = render("fugu-max", Some(metadata.clone()), "high");
+        assert!(rendered.contains("Active model: fugu-max (reasoning effort: high)."));
+
+        let without_window = protocol::ModelMetadata {
+            context_window: None,
+            ..metadata
+        };
+        assert!(render("fugu-max", Some(without_window), "").contains("Active model: fugu-max."));
     }
 }
 

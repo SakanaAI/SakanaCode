@@ -323,7 +323,7 @@ All configuration sections are organized under `[runtime.<section>]` tables. Sav
 
 ### Optional persona and persistent-memory plugin
 
-The repository includes a standalone user middleware at [`plugins/persona_memory`](../plugins/persona_memory/README_EN.md). After building and installing it, `/persona`, `/remember`, and `/forget` manage project context in `<workspace>/PERSONA.md`; the user's shared profile is read from `~/.sakana/persona.md` and edited with the included helper. The module does not automatically learn from conversations, and project-file edits still use the current workspace permissions. Saved content is included in model requests, so do not store secrets or sensitive personal data. See the plugin README for build and install steps.
+The repository includes a standalone user middleware at [`plugins/persona_memory`](../plugins/persona_memory/README.md). After building and installing it, `/persona`, `/remember`, and `/forget` manage project context in `<workspace>/PERSONA.md`; the user's shared profile is read from `~/.sakana/persona.md` and edited with the included helper. The module does not automatically learn from conversations, and project-file edits still use the current workspace permissions. Saved content is included in model requests, so do not store secrets or sensitive personal data. See the plugin README for build and install steps.
 
 ### Example Configurations
 

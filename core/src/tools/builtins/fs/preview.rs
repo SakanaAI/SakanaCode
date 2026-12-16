@@ -1,3 +1,8 @@
+//! Optional resizing for `read_image` before it builds a data URL.
+//!
+//! Both previews and originals go through the same validation as other tool
+//! images in [`crate::tools::media`].
+
 use std::io::Cursor;
 
 use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
@@ -8,10 +13,11 @@ use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, Li
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::constants::tool::image::preview::{
+    JPEG_QUALITY, MAX_SIDE, PATCH_BUDGET, PATCH_SIZE, TARGET_BYTES,
+};
 use crate::constants::tool::image::{MAX_DIMENSION, MAX_ENCODED_BYTES, MAX_PIXELS};
 use crate::tools::media::{is_apng, png_chunk};
-
-const PREVIEW_TARGET: usize = 4608 * 1024; // 4.5 MiB of base64, excluding the URL header.
 
 // Limit concurrent pixel buffers when a model requests several screenshots at once.
 static SLOT: Semaphore = Semaphore::const_new(1);
@@ -71,7 +77,7 @@ fn make_preview(bytes: &[u8], format: ImageFormat) -> Option<(Vec<u8>, String)> 
         }
         ImageFormat::Jpeg => resize(
             JpegDecoder::new(input).ok()?,
-            JpegEncoder::new_with_quality(&mut encoded, 85),
+            JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY),
             limits,
         ),
         ImageFormat::WebP => {
@@ -150,23 +156,19 @@ fn exif_may_reorient(exif: &[u8]) -> bool {
 }
 
 fn preview_fits(bytes: usize, original_base64: usize) -> bool {
-    base64::encoded_len(bytes, true).is_some_and(|size| size < original_base64.min(PREVIEW_TARGET))
+    base64::encoded_len(bytes, true).is_some_and(|size| size < original_base64.min(TARGET_BYTES))
 }
 
-// Codex high detail: fit the longest side, then fit the grid of 32px patches.
+// Codex high detail: fit the longest side, then fit the patch budget.
 fn preview_dimensions(w: u32, h: u32) -> (u32, u32) {
-    const MAX_SIDE: u32 = 2048;
-    const PATCH: u32 = 32;
-    const PATCH_BUDGET: u32 = 2500;
-
     let scale = (f64::from(MAX_SIDE) / f64::from(w.max(h))).min(1.0);
     let w = ((f64::from(w) * scale).round() as u32).max(1);
     let h = ((f64::from(h) * scale).round() as u32).max(1);
-    if w.div_ceil(PATCH) * h.div_ceil(PATCH) <= PATCH_BUDGET {
+    if w.div_ceil(PATCH_SIZE) * h.div_ceil(PATCH_SIZE) <= PATCH_BUDGET {
         return (w, h);
     }
     let (w, h) = (f64::from(w), f64::from(h));
-    let patch = f64::from(PATCH);
+    let patch = f64::from(PATCH_SIZE);
     let mut scale = (patch * patch * f64::from(PATCH_BUDGET) / w / h).sqrt();
     let (x, y) = (w * scale / patch, h * scale / patch);
     scale *= (x.floor() / x).min(y.floor() / y);
@@ -189,7 +191,7 @@ mod tests {
 
     #[test]
     fn preview_must_shrink_the_padded_payload_and_stay_below_target() {
-        let raw = PREVIEW_TARGET / 4 * 3;
+        let raw = TARGET_BYTES / 4 * 3;
         assert!(preview_fits(raw - 3, MAX_ENCODED_BYTES));
         assert!(!preview_fits(raw - 1, MAX_ENCODED_BYTES));
         assert!(!preview_fits(raw, MAX_ENCODED_BYTES));

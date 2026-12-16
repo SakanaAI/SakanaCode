@@ -491,7 +491,7 @@ fn within_protected_subpath(path: &Path, protected: &[PathBuf]) -> bool {
 /// A volume that keeps such spellings apart has `.Cargo` refused although
 /// it is not `.cargo` there: the accepted cost of deciding without asking
 /// the volume.
-fn name_folded(path: &Path) -> PathBuf {
+pub(crate) fn name_folded(path: &Path) -> PathBuf {
     let folded = path.to_string_lossy().to_uppercase().to_lowercase();
     let skipped_by_hfs = |c| {
         matches!(

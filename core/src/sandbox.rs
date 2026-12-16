@@ -8,6 +8,9 @@ mod linux;
 // Pure text, so Linux CI tests the profile too.
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+// Not wired in yet: confined modes still refuse commands on Windows.
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::path::Path;
 use std::process::Stdio;

@@ -13,7 +13,7 @@ pub use error::{OpenSessionError, SessionError};
 pub use trusted_repos::trust_signature;
 
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -24,13 +24,14 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentState, MailType};
-use crate::client::message::Message;
-use crate::client::protocol::{ToolCall, Usage};
+use crate::client::message::{Message, Reply};
+use crate::client::protocol::{ToolCall, ToolSpec, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
 use crate::constants::agent::{DEFAULT_AUTO_CONTINUATION_LIMIT, TASK_STOP_GRACE};
 use crate::constants::envkey::AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIMIT_ENV;
 use crate::constants::envkey::AUTO_CONTINUATION_LIMIT as AUTO_CONTINUATION_LIMIT_ENV;
 use crate::constants::session_store::LIVE_TOOL_IMAGE_BUDGET;
+use crate::engine::common_tasks::trim_oldest_exchange;
 use crate::error::{Coded, CodedError};
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::middleware::{
@@ -784,6 +785,12 @@ impl Session {
     /// task that never was.
     pub(crate) async fn finish_turn_aborted(&self, id: &str) {
         log::info!("Turn {id} aborted.");
+        self.notify_turn_cancelled(id).await;
+        self.emit_context_usage(id);
+        self.emit(id, EventMsg::TurnAborted);
+    }
+
+    pub(crate) async fn notify_turn_cancelled(&self, id: &str) {
         if let Some(audit) = self
             .middleware_host()
             .notify_turn_cancelled(
@@ -796,8 +803,6 @@ impl Session {
         {
             self.record_middleware(id, None, audit);
         }
-        self.emit_context_usage(id);
-        self.emit(id, EventMsg::TurnAborted);
     }
 
     /// Notify middleware and emit the terminal `TurnCompleted`.
@@ -1245,6 +1250,15 @@ impl Session {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<Message, SessionError> {
+        self.call_llm_with_recovery(id, cancel, None).await
+    }
+
+    pub(crate) async fn call_llm_with_recovery(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+        mut recovery: Option<&mut TurnRecovery>,
+    ) -> Result<Message, SessionError> {
         let agent_state = self.agent_state();
         let mut tool_specs = agent_state.tool_specs();
         let (mut messages, short_circuit, request_audit) = self
@@ -1272,28 +1286,26 @@ impl Session {
                     &mut message.attachments,
                 );
             }
-            let handler = EventEmitter {
-                id,
-                session: self,
-                retry_count: 0,
-            };
             let reply = self
-                .client()
-                .stream(&messages, &tool_specs, handler, cancel)
+                .stream_step(
+                    id,
+                    &mut messages,
+                    Some(&tool_specs),
+                    cancel,
+                    recovery.as_deref_mut(),
+                )
                 .await
                 .map_err(|e| {
                     if matches!(e, LlmError::ContextWindowExceeded(_)) {
                         self.token_count.mark_full(self.compact_limit());
                     }
-                    self.emit_turn_failed(id, &e);
+                    if recovery.is_none() || !cancel.is_cancelled() {
+                        self.emit_turn_failed(id, &e);
+                    }
                     log::error!("{e:#}");
                     SessionError::LlmCall(e)
                 })?;
             let mut reply_msg = reply.message().clone();
-
-            if let Some(usage) = reply.usage() {
-                self.record_usage(usage);
-            }
 
             let response_audit = self
                 .middleware_host()
@@ -1305,6 +1317,20 @@ impl Session {
             reply_msg
         };
 
+        if let Some(state) = recovery {
+            for call in reply_msg.tool_calls.iter().flatten() {
+                let fresh = state.call_ids.insert(call.id.clone());
+                if state.retries > 0 && (!fresh || call.id.trim().is_empty()) {
+                    let error =
+                        LlmError::Other("missing or repeated tool call ID after recovery".into());
+                    self.emit_turn_failed(id, &error);
+                    return Err(SessionError::LlmCall(error));
+                }
+            }
+            // The turn moved forward, so each limit may be retried again.
+            state.regenerated = false;
+            state.clipped = false;
+        }
         self.emit(
             id,
             EventMsg::AgentMessage {
@@ -1316,6 +1342,83 @@ impl Session {
             },
         );
         Ok(reply_msg)
+    }
+
+    /// Retry only the prepared model step. Never replay middleware or a tool batch.
+    /// A summary (`step_tools = None`) shares the turn's budget but streams no text to the user.
+    /// Its overflow can also drop an older exchange.
+    pub(crate) async fn stream_step(
+        &self,
+        id: &str,
+        messages: &mut Vec<Message>,
+        step_tools: Option<&[ToolSpec]>,
+        cancel: &CancellationToken,
+        mut recovery: Option<&mut TurnRecovery>,
+    ) -> Result<Reply, LlmError> {
+        if let Some(state) = recovery.as_deref() {
+            state.clip_tools(messages);
+        }
+        let client = self.client();
+        let tools = step_tools.unwrap_or_default();
+        loop {
+            let mut handler = EventEmitter {
+                id,
+                session: self,
+                summary: step_tools.is_none(),
+                retry_count: 0,
+                recover_limits: recovery.is_some(),
+                output_limit: false,
+                web_search: false,
+            };
+            let err = match client.stream(messages, tools, &mut handler, cancel).await {
+                Ok(reply) => {
+                    if let Some(usage) = reply.usage() {
+                        self.record_usage(usage);
+                    }
+                    return Ok(reply);
+                }
+                Err(err) => err,
+            };
+            let Some(state) = recovery.as_deref_mut() else {
+                return Err(err);
+            };
+            if cancel.is_cancelled()
+                || handler.web_search
+                || state.retries >= TurnRecovery::MAX_RETRIES
+            {
+                return Err(err);
+            }
+            let reason = if handler.output_limit && !state.regenerated {
+                state.regenerated = true;
+                messages.push(Message::user(if handler.summary {
+                    "The summary exceeded the output limit. Give a shorter, complete summary."
+                } else {
+                    "Your last response exceeded the output limit. None of its tools ran. \
+                     Give a shorter complete answer or issue one smaller, complete tool call. \
+                     Do not repeat work already completed."
+                }));
+                "Output limit reached. Requesting a shorter response."
+            } else if matches!(err, LlmError::ContextWindowExceeded(_)) && state.try_clip(messages)
+            {
+                "Context limit reached. Retrying with shorter tool results."
+            } else if step_tools.is_none()
+                && matches!(err, LlmError::ContextWindowExceeded(_))
+                && trim_oldest_exchange(messages, true)
+            {
+                "Context limit reached. Summarizing less history."
+            } else {
+                return Err(err);
+            };
+            state.retries += 1;
+            self.emit(
+                id,
+                EventMsg::StreamRetry {
+                    attempt: 1,
+                    max_attempts: Some(1),
+                    message: reason.to_owned(),
+                },
+            );
+        }
     }
 
     pub(crate) async fn call_tool(
@@ -1450,14 +1553,106 @@ impl Session {
     }
 }
 
+/// Kept across model steps but never persisted or shared between turns.
+#[derive(Default)]
+pub(crate) struct TurnRecovery {
+    /// Caps by tool call ID for the results a request carried when it overflowed.
+    clips: HashMap<String, usize>,
+    /// Whether each limit was retried since the last accepted reply.
+    regenerated: bool,
+    clipped: bool,
+    retries: usize,
+    call_ids: HashSet<String>,
+}
+
+impl TurnRecovery {
+    /// Each limit is retried once per accepted reply, and at most this often per turn.
+    pub(crate) const MAX_RETRIES: usize = 8;
+
+    fn tool_outputs(messages: &mut [Message]) -> impl Iterator<Item = (&str, &mut String)> {
+        messages
+            .iter_mut()
+            .filter(|m| m.role == "tool" && m.response_items.is_empty())
+            .filter_map(|m| {
+                Some((
+                    m.tool_call_id.as_deref().unwrap_or_default(),
+                    m.content.as_mut()?,
+                ))
+            })
+    }
+
+    /// Later results reach the model whole.
+    fn clip_tools(&self, messages: &mut [Message]) {
+        for (id, output) in Self::tool_outputs(messages) {
+            if let Some(&cap) = self.clips.get(id) {
+                cap_tool_output(output, cap);
+            }
+        }
+    }
+
+    /// The clipped results are no longer in the history.
+    pub(crate) fn compacted(&mut self) {
+        self.clips.clear();
+    }
+
+    fn try_clip(&mut self, messages: &mut [Message]) -> bool {
+        const CAP: usize = 8 * 1024;
+        if self.clipped {
+            return false;
+        }
+        let (mut total, mut largest) = (0, 0);
+        for (_, output) in Self::tool_outputs(messages) {
+            total += output.len();
+            largest = largest.max(output.len());
+        }
+        // A batch can exceed the window even when every result fits the usual cap.
+        let cap = if largest > CAP {
+            CAP
+        } else {
+            (largest / 2).max(1024)
+        };
+        if total <= CAP || largest <= cap {
+            return false;
+        }
+        for (id, output) in Self::tool_outputs(messages) {
+            if cap_tool_output(output, cap) {
+                let kept = self.clips.entry(id.to_owned()).or_insert(cap);
+                *kept = (*kept).min(cap);
+            }
+        }
+        self.clipped = true;
+        true
+    }
+}
+
 struct EventEmitter<'a> {
     id: &'a str,
     session: &'a Session,
+    summary: bool,
     retry_count: usize,
+    recover_limits: bool,
+    output_limit: bool,
+    web_search: bool,
 }
 
-impl<'a> LlmStreamHandler for EventEmitter<'a> {
+impl LlmStreamHandler for &mut EventEmitter<'_> {
+    fn on_response_incomplete(&mut self, response: &serde_json::Value) {
+        if !self.recover_limits {
+            return;
+        }
+        self.output_limit = response["incomplete_details"]["reason"] == "max_output_tokens";
+        self.web_search |= response["output"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["type"] == "web_search_call"));
+        if let Some(usage) = crate::client::sse_handler::response_usage(&response["usage"]) {
+            self.session.record_usage(&usage);
+        }
+    }
+
     fn on_message_delta(&mut self, content: &str) -> Result<(), anyhow::Error> {
+        if self.summary {
+            return Ok(());
+        }
         self.session.emit(
             self.id,
             EventMsg::AgentMessageDelta {
@@ -1472,6 +1667,9 @@ impl<'a> LlmStreamHandler for EventEmitter<'a> {
         summary_index: u32,
         delta: &str,
     ) -> Result<(), anyhow::Error> {
+        if self.summary {
+            return Ok(());
+        }
         self.session.emit(
             self.id,
             EventMsg::ReasoningSummaryDelta {
@@ -1489,6 +1687,10 @@ impl<'a> LlmStreamHandler for EventEmitter<'a> {
         status: &str,
         action: Option<&serde_json::Value>,
     ) -> Result<(), anyhow::Error> {
+        self.web_search = true;
+        if self.summary {
+            return Ok(());
+        }
         self.session.emit(
             self.id,
             EventMsg::WebSearchCall {
@@ -2974,6 +3176,21 @@ mod tests {
 
         session.unset_busy();
         assert!(!session.is_busy());
+    }
+
+    #[test]
+    fn compaction_clears_the_turn_clips() {
+        let large = "x".repeat(10_000);
+        let mut state = TurnRecovery::default();
+        let request = || vec![Message::tool_result("call", large.clone())];
+        assert!(state.try_clip(&mut request()));
+        let mut clipped = request();
+        state.clip_tools(&mut clipped);
+        assert_ne!(clipped[0].content.as_ref(), Some(&large));
+        state.compacted();
+        let mut later = request();
+        state.clip_tools(&mut later);
+        assert_eq!(later[0].content.as_ref(), Some(&large));
     }
 
     /// The summary folds turn calls and compaction calls alike, so a

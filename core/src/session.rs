@@ -313,6 +313,8 @@ impl Session {
         }
     }
 
+    /// Evict old tool images in batches to keep live history within the image budget.
+    ///
     /// On overflow, aim to free a quarter of the tool-image budget between
     /// prompt rewrites. Keep user files, labels and metadata.
     fn retain_tool_images_within_budget(&self, budget: usize) {

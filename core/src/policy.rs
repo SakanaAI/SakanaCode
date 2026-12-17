@@ -30,7 +30,7 @@ use crate::constants::policy::{
     ALWAYS_WRITABLE, PROTECTED_WRITE_SUBPATHS, SECRET_SUBPATHS, UNMOVABLE_DIR_SUBPATHS,
 };
 use crate::pathutils::{
-    anchor, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
+    anchor, name_folded, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
 };
 
 /// How much filesystem write access the agent's tools have.
@@ -477,25 +477,6 @@ fn trap_paths(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 fn within_protected_subpath(path: &Path, protected: &[PathBuf]) -> bool {
     let path = name_folded(&path.clean());
     protected.iter().any(|at| path.starts_with(name_folded(at)))
-}
-
-/// `path` with what a case-insensitive volume ignores in a name removed:
-/// case, and the invisible characters HFS+ skips. Upper then lower also
-/// folds `ſ` (U+017F), the Kelvin sign (U+212A) and ligatures such as `ﬁ`,
-/// which lowercasing alone leaves apart from `s`, `k` and `fi`.
-///
-/// A volume that keeps such spellings apart has `.Cargo` refused although
-/// it is not `.cargo` there: the accepted cost of deciding without asking
-/// the volume.
-pub(crate) fn name_folded(path: &Path) -> PathBuf {
-    let folded = path.to_string_lossy().to_uppercase().to_lowercase();
-    let skipped_by_hfs = |c| {
-        matches!(
-            c,
-            '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
-        )
-    };
-    PathBuf::from(folded.replace(skipped_by_hfs, ""))
 }
 
 /// Whether `path` is one of `protected` or lies beneath one, as the volume

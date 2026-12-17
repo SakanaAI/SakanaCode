@@ -23,6 +23,8 @@ use wasmtime_wasi::{
 use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
 use wasmtime_wasi_http::WasiHttpCtx;
 
+use crate::pathutils::resolve_relative;
+
 pub mod http_hooks;
 use http_hooks::NativeCertHooks;
 
@@ -145,18 +147,18 @@ pub trait WasmManifest {
         let Some(source_path) = self.source_path() else {
             return self.source().to_owned();
         };
-        if source_path.is_relative() {
-            if let Some(dir) = self_path.parent() {
-                dir.join(source_path).to_string_lossy().into_owned()
-            } else {
-                log::warn!(
-                    "failed to resolve relative path to wasm file (base={:?}, wasm={:?})",
-                    self_path,
-                    source_path
-                );
-                source_path.to_string_lossy().into_owned()
-            }
+        if source_path.is_absolute() {
+            source_path.to_string_lossy().into_owned()
+        } else if let Some(dir) = self_path.parent() {
+            resolve_relative(dir, &source_path)
+                .to_string_lossy()
+                .into_owned()
         } else {
+            log::warn!(
+                "failed to resolve relative path to wasm file (base={:?}, wasm={:?})",
+                self_path,
+                source_path
+            );
             source_path.to_string_lossy().into_owned()
         }
     }

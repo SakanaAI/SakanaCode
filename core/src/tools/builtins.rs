@@ -22,7 +22,6 @@ mod cont;
 mod fs;
 #[cfg(target_os = "windows")]
 mod powershell;
-mod process_output;
 #[cfg(not(target_os = "windows"))]
 mod shell;
 mod sub_agent;

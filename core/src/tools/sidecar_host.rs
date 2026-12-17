@@ -24,6 +24,7 @@ use serde_json::Value;
 
 use crate::constants::envkey::SIDECAR_DIR as ENV_SIDECAR_DIR;
 use crate::constants::sidecar::{DEFAULT_CALL_TIMEOUT, MAX_RESPONSE_BYTES};
+use crate::pathutils::is_bare_file_name;
 use crate::process_tree::ProcessTree;
 
 /// One running helper: the write half plus the reader thread's routing table.
@@ -57,7 +58,7 @@ pub struct SidecarSpec {
 /// separators or traversal are refused, so a `[[sidecar]]` can never exec an
 /// arbitrary path.
 pub(super) fn resolve_binary(name: &str) -> Result<PathBuf, String> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+    if !is_bare_file_name(name) {
         return Err(format!("sidecar binary must be a bare name, got {name:?}"));
     }
     let dir = match std::env::var_os(ENV_SIDECAR_DIR) {

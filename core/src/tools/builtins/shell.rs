@@ -10,10 +10,10 @@ use anyhow::Context;
 use path_clean::PathClean;
 use tokio::process::Command;
 
-use super::process_output::read_capped;
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
 use crate::constants::tool::CAPTURE_MAX_BYTES;
+use crate::ioutils::read_capped;
 use crate::policy::Policy;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;

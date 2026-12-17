@@ -49,7 +49,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::Warning;
 use crate::constants::tool::CONFINED_POWERSHELL;
-use crate::policy::{name_folded, Hidden, Policy};
+use crate::pathutils::name_folded;
+use crate::policy::{Hidden, Policy};
 use crate::providers;
 
 /// Why shell commands are refused here; `None` where every rule holds.

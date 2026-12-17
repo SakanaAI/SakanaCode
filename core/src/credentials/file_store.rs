@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 
 use super::KeyStore;
 use crate::constants::path::CREDENTIALS_FILE;
+use crate::ioutils::write_atomic_private;
 
 /// Envelope version; bump on layout changes.
 const FILE_VERSION: u64 = 1;
@@ -72,26 +73,9 @@ fn read(path: &Path) -> BTreeMap<String, String> {
 /// Atomic replace: a 0600 temp file in the same directory, then rename
 /// over the target, so a crash never leaves a torn vault on disk.
 fn write(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
-    use std::io::Write;
-    let dir = path
-        .parent()
-        .context("credentials file has no parent dir")?;
-    std::fs::create_dir_all(dir).context("create sakanacode home dir")?;
     let body = serde_json::json!({ "version": FILE_VERSION, "credentials": map }).to_string();
-    let tmp = dir.join(format!(".credentials.json.{}.tmp", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp).context("open credentials temp file")?;
-    file.write_all(body.as_bytes())
-        .context("write credentials file")?;
-    drop(file);
-    std::fs::rename(&tmp, path).context("replace credentials file")?;
-    Ok(())
+    write_atomic_private(path, body.as_bytes())
+        .with_context(|| format!("replace credentials file {}", path.display()))
 }
 
 #[cfg(test)]

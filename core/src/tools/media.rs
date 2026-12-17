@@ -32,6 +32,7 @@ use crate::constants::tool::image::preview::{
 use crate::constants::tool::image::{
     MAX_DECODED_BYTES, MAX_DIMENSION, MAX_ENCODED_BYTES, MAX_PIXELS, MAX_TOOL_IMAGES,
 };
+use crate::sliceutils::find_subslice;
 
 // The TypeScript binding for the wire form is generated from
 // `protocol/middleware-api.v0.json`; this internal type is not ts-exported so
@@ -403,7 +404,7 @@ fn exif_may_reorient(exif: &[u8]) -> bool {
         Some(b"MM\0*") => [0x01, 0x12],
         _ => return true,
     };
-    exif.windows(2).any(|pair| pair == tag)
+    find_subslice(exif, &tag).is_some()
 }
 
 fn preview_fits(bytes: usize, original_base64: usize) -> bool {
@@ -675,7 +676,7 @@ mod tests {
             );
 
             // Move the complete chunk, including its CRC, just before IEND.
-            let start = bytes.windows(4).position(|w| w == b"eXIf").unwrap() - 4;
+            let start = find_subslice(&bytes, b"eXIf").unwrap() - 4;
             let iend = bytes.len() - 12;
             bytes[start..iend].rotate_left(12 + exif.len());
             assert_eq!(

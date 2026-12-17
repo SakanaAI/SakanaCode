@@ -32,7 +32,7 @@ use crate::constants::tool::auth::MAX_CREDENTIAL_BYTES;
 use crate::constants::wasm_runtime::MAX_OUTPUT_BYTES as DEFAULT_MAX_OUTPUT_BYTES;
 use crate::constants::wasm_runtime::MEMORY_MB as DEFAULT_MEMORY_MB;
 use crate::constants::wasm_runtime::TIMEOUT_MS as DEFAULT_TIMEOUT_MS;
-use crate::pathutils::native_separators;
+use crate::pathutils::{is_bare_file_name, native_separators};
 use crate::policy::Policy;
 use crate::project_config::{
     global_config_dir, global_config_path, ToolServiceActivation, ToolServiceGrants,
@@ -341,10 +341,7 @@ impl WasmToolManifest {
         let Some(sidecar) = self.sidecar.first() else {
             return Ok(());
         };
-        if sidecar.binary.is_empty()
-            || sidecar.binary.contains('/')
-            || sidecar.binary.contains('\\')
-        {
+        if !is_bare_file_name(&sidecar.binary) {
             return Err(ManifestError::InvalidToolDef {
                 reason: format!(
                     "manifest [[sidecar]] binary must be a bare file name, found {:?}",

@@ -13,6 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::constants::login::{LOGIN_TIMEOUT, MAX_REQUEST_BYTES};
 use crate::error::CodedError;
 use crate::providers;
+use crate::sliceutils::find_subslice;
 
 /// Error returned when obtaining or storing an API key during login fails.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -292,10 +293,6 @@ async fn respond(stream: &mut TcpStream, status: &str, console: &str, body: &str
     // Best-effort: key already accepted/rejected; never abort login over a failed write.
     let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.shutdown().await;
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn random_state() -> String {

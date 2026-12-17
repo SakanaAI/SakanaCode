@@ -9,10 +9,10 @@ use anyhow::Context;
 use base64::Engine as _;
 use path_clean::PathClean;
 
-use super::process_output::{read_capped, CappedCapture};
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
 use crate::constants::tool::{CAPTURE_MAX_BYTES, CONFINED_POWERSHELL};
+use crate::ioutils::collect_process_outputs;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
@@ -91,7 +91,15 @@ define_tool!(
             let tree = ProcessTree::of(&child);
             let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
             let wait = async { Ok(child.wait().await?.code().unwrap_or(-1)) };
-            let ran = collect(stdout, stderr, wait, &cancel, timeout).await?;
+            let ran = collect_process_outputs(
+                stdout,
+                stderr,
+                Some(CAPTURE_MAX_BYTES),
+                wait,
+                &cancel,
+                timeout,
+            )
+            .await?;
             tree.release();
             ran
         } else {
@@ -101,7 +109,15 @@ define_tool!(
             let line = format!("{CONFINED_POWERSHELL} -EncodedCommand {encoded}");
             let mut child = sandbox::spawn(&policy, dirs::home_dir().as_deref(), &workdir, &line)?;
             let (stdout, stderr) = (child.take_stdout(), child.take_stderr());
-            collect(stdout, stderr, child.wait(), &cancel, timeout).await?
+            collect_process_outputs(
+                stdout,
+                stderr,
+                Some(CAPTURE_MAX_BYTES),
+                child.wait(),
+                &cancel,
+                timeout,
+            )
+            .await?
         };
         Ok(ToolOutput {
             // Keep the same transcript header as bash for replay and the UI.
@@ -117,40 +133,6 @@ define_tool!(
         })
     }
 );
-
-/// Both outputs, capped, and the exit code from `wait`; an error on cancel
-/// or timeout, leaving the caller to drop (and so kill) the process.
-async fn collect<O, E>(
-    stdout: Option<O>,
-    stderr: Option<E>,
-    wait: impl std::future::Future<Output = std::io::Result<i32>>,
-    cancel: &tokio_util::sync::CancellationToken,
-    timeout: std::time::Duration,
-) -> anyhow::Result<(CappedCapture, CappedCapture, i32)>
-where
-    O: tokio::io::AsyncRead + Unpin,
-    E: tokio::io::AsyncRead + Unpin,
-{
-    let run = async {
-        let (stdout, stderr, code) = tokio::join!(
-            read_capped(stdout, CAPTURE_MAX_BYTES),
-            read_capped(stderr, CAPTURE_MAX_BYTES),
-            wait,
-        );
-        anyhow::Ok((
-            stdout.context("read stdout")?,
-            stderr.context("read stderr")?,
-            code.context("powershell.exe")?,
-        ))
-    };
-    tokio::select! {
-        _ = cancel.cancelled() => anyhow::bail!("cancelled"),
-        res = tokio::time::timeout(timeout, run) => match res {
-            Ok(r) => r,
-            Err(_) => anyhow::bail!("command timed out after {}s", timeout.as_secs()),
-        },
-    }
-}
 
 #[cfg(test)]
 mod tests {

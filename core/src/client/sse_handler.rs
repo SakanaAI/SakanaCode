@@ -12,6 +12,7 @@ use super::protocol::{FunctionCall, ToolCall, Usage};
 pub struct StreamAccumulator<H> {
     handler: H,
     content: String,
+    refused: bool,
     tool_calls: BTreeMap<usize, ToolCallAccum>,
     output_items: BTreeMap<usize, Value>,
     response_id: Option<String>,
@@ -29,6 +30,7 @@ where
         Self {
             handler,
             content: String::new(),
+            refused: false,
             tool_calls: BTreeMap::new(),
             output_items: BTreeMap::new(),
             response_id: None,
@@ -63,7 +65,8 @@ where
         }
 
         match event.get("type").and_then(Value::as_str) {
-            Some("response.output_text.delta" | "response.refusal.delta") => {
+            Some(kind @ ("response.output_text.delta" | "response.refusal.delta")) => {
+                self.refused |= kind == "response.refusal.delta";
                 if let Some(text) = event.get("delta").and_then(Value::as_str) {
                     if !text.is_empty() {
                         self.content.push_str(text);
@@ -142,6 +145,7 @@ where
                 return true;
             }
             Some("response.incomplete") => {
+                self.handler.on_response_incomplete(&event["response"]);
                 self.error = Some(incomplete_error(&event));
                 return true;
             }
@@ -191,7 +195,10 @@ where
     /// Finish into the assembled reply (message + reported usage).
     pub fn into_reply(self) -> Reply {
         let usage = self.usage;
-        Reply::from_parts(self.into_message(), usage)
+        let refused = self.refused;
+        let mut reply = Reply::from_parts(self.into_message(), usage);
+        reply.refused = refused;
+        reply
     }
 
     pub fn into_message(self) -> Message {
@@ -238,7 +245,7 @@ fn event_index(event: &Value) -> usize {
         .unwrap_or(0) as usize
 }
 
-fn response_usage(value: &Value) -> Option<Usage> {
+pub fn response_usage(value: &Value) -> Option<Usage> {
     Some(Usage {
         prompt_tokens: value.get("input_tokens")?.as_u64()?,
         completion_tokens: value.get("output_tokens")?.as_u64()?,

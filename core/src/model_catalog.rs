@@ -9,7 +9,7 @@
 //! the context well past the point where the check last looked.
 
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Once, RwLock};
+use std::sync::{Once, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,11 +18,23 @@ use crate::constants::agent::{AUTO_COMPACT_WINDOW_PERCENT, FALLBACK_AUTO_COMPACT
 use crate::constants::path::MODELS_CACHE_FILE;
 use crate::providers;
 
-static MODELS: LazyLock<RwLock<Vec<ModelMetadata>>> = LazyLock::new(|| {
-    let cached =
-        cache_path().map_or_default(|path| CacheFile::read(&path).take(&providers::active().id));
-    RwLock::new(cached)
-});
+static MODELS: OnceLock<RwLock<Vec<ModelMetadata>>> = OnceLock::new();
+
+/// Start with fallback context limits without reading the process's model cache.
+/// Must run before the first catalog lookup. An explicit refresh still works.
+pub fn init_without_cache() -> anyhow::Result<()> {
+    MODELS
+        .set(RwLock::default())
+        .map_err(|_| anyhow::anyhow!("model catalog already initialized"))
+}
+
+fn models() -> &'static RwLock<Vec<ModelMetadata>> {
+    MODELS.get_or_init(|| {
+        let cached = cache_path()
+            .map_or_default(|path| CacheFile::read(&path).take(&providers::active().id));
+        RwLock::new(cached)
+    })
+}
 
 /// One model from `/models`, including local overrides, stored in `models.json`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -89,7 +101,7 @@ pub async fn refresh(api_key: &str) -> Result<Vec<String>, LlmError> {
 /// Replace the active provider's models with a fetched list. The write lock
 /// spans the cache update, so two refreshes can't interleave it.
 pub(crate) fn update(fetched: Vec<ModelMetadata>) {
-    let mut models = MODELS.write().unwrap();
+    let mut models = models().write().unwrap();
     if let Some(path) = cache_path() {
         save(&path, &providers::active().id, &fetched);
     }
@@ -98,7 +110,7 @@ pub(crate) fn update(fetched: Vec<ModelMetadata>) {
 
 /// The active provider's model ids, cached or fetched, in listing order.
 pub fn model_ids() -> Vec<String> {
-    MODELS
+    models()
         .read()
         .unwrap()
         .iter()
@@ -137,7 +149,7 @@ pub fn is_preferred(model_id: &str) -> bool {
 
 /// `model_id`'s entry, read under the lock; only what `f` returns escapes.
 fn read_model<T>(model_id: &str, f: impl FnOnce(&ModelMetadata) -> Option<T>) -> Option<T> {
-    MODELS
+    models()
         .read()
         .unwrap()
         .iter()

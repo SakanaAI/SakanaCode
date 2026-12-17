@@ -219,6 +219,7 @@ pub struct AgentState {
     policy: Policy,
     /// Builder for the engine (main loop)
     engine_builder: EngineBuilder,
+    pub(crate) recover_token_limits: bool,
     /// Middleware framework interface
     middleware_host: Arc<MiddlewareHost>,
     /// Messages waiting to be added to the conversation history.
@@ -261,6 +262,7 @@ impl AgentState {
             cwd: self.cwd.clone(),
             policy: self.policy.clone(),
             engine_builder: self.engine_builder.clone(),
+            recover_token_limits: false,
             middleware_host: Arc::new(self.middleware_host.fresh()),
             mailbox: Mutex::new(Mailbox::default()),
             tx_event: EventSender::Null,
@@ -277,13 +279,17 @@ impl AgentState {
     /// Create an agent with the default tool activation; see
     /// [`Self::with_tool_activation`] to choose another.
     pub fn new(client: LlmClient, cwd: &Path) -> Self {
+        Self::new_with_middleware(client, cwd, &middleware_config_from_cwd(cwd))
+    }
+
+    /// Use explicit middleware activation without reading project configuration.
+    pub fn new_with_middleware(
+        client: LlmClient,
+        cwd: &Path,
+        config: &MiddlewareActivation,
+    ) -> Self {
         let (tx_event, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let middleware_config = middleware_config_from_cwd(cwd);
-        let middleware_host = Arc::new(MiddlewareHost::from_config(
-            client.clone(),
-            cwd,
-            &middleware_config,
-        ));
+        let middleware_host = Arc::new(MiddlewareHost::from_config(client.clone(), cwd, config));
         Self {
             agent_id: generate_random_agent_id("root"),
             client,
@@ -293,6 +299,7 @@ impl AgentState {
             cwd: cwd.to_path_buf(),
             policy: Policy::strict(),
             engine_builder: EngineBuilder::builtin(),
+            recover_token_limits: false,
             middleware_host,
             mailbox: Mutex::new(Mailbox::default()),
             tx_event: tx_event.into(),
@@ -336,6 +343,7 @@ impl AgentState {
                 cwd,
                 policy: Policy::full_access(),
                 engine_builder: EngineBuilder::builtin(),
+                recover_token_limits: false,
                 middleware_host,
                 mailbox: Mutex::new(Mailbox::default()),
                 tx_event: tx_event.into(),
@@ -372,6 +380,7 @@ impl AgentState {
                 cwd: cwd.to_path_buf(),
                 policy: Policy::full_access(),
                 engine_builder: EngineBuilder::builtin(),
+                recover_token_limits: false,
                 middleware_host,
                 mailbox: Mutex::new(Mailbox::default()),
                 tx_event: tx_event.into(),
@@ -412,6 +421,12 @@ impl AgentState {
 
     pub fn with_ui_kind(mut self, ui_kind: &UiKind) -> Self {
         self.ui_kind = ui_kind.clone();
+        self
+    }
+
+    /// Allow the built-in engine to recover once per token limit in an unattended turn.
+    pub fn with_token_limit_recovery(mut self) -> Self {
+        self.recover_token_limits = true;
         self
     }
 

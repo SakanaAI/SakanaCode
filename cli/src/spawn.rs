@@ -19,6 +19,7 @@ use sakanacode_core::agent::{AgentState, UiKind};
 use sakanacode_core::client::LlmClient;
 use sakanacode_core::engine::EngineBuilder;
 use sakanacode_core::policy::Policy;
+use sakanacode_core::project_config::{global_config_path, MiddlewareActivation, ToolActivation};
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
@@ -217,6 +218,38 @@ pub fn spawn(
     Conversation::spawn_unchecked(agent_state(client, cwd, mode, allow_network, engine, store))
 }
 
+/// Headless only. This invocation owns the process-wide tool registry.
+pub fn bare_agent_state(
+    client: LlmClient,
+    cwd: &Path,
+    mode: PermissionMode,
+    allow_network: bool,
+    store: Arc<SessionStore>,
+) -> Result<AgentState> {
+    let tools = global_config_path()
+        .map(|path| ToolActivation::load(&path))
+        .transpose()?
+        .unwrap_or_default();
+    sakanacode_core::tools::registry::init_builtin_only_registry(&[
+        "@std/fs",
+        "@std/apply-patch",
+        "@std/edit-file",
+        "@std/shell",
+        "@std/powershell",
+    ])?;
+    sakanacode_core::middleware::init_embedded_middlewares(&[
+        "@std/base-system-prompt",
+        "@std/read-before-write",
+        "@std/output-limit",
+    ])?;
+    let state = AgentState::new_with_middleware(client, cwd, &MiddlewareActivation::default())
+        .with_ui_kind(&UiKind::Cli)
+        .with_policy(policy_for(mode, cwd, allow_network))
+        .with_tool_activation(&tools)
+        .with_session_store(store);
+    Ok(state)
+}
+
 /// Rebuild the conversation under a different `mode`, RESUMING `session_id` so
 /// the transcript carries the context across the change. Used when the user
 /// cycles the permission mode (policy binds at spawn, so a mode change is a
@@ -338,7 +371,7 @@ fn is_yes(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-fn agent_state(
+pub(crate) fn agent_state(
     client: LlmClient,
     cwd: &Path,
     mode: PermissionMode,

@@ -227,6 +227,10 @@ cat prompt.txt | sakana exec -
 
 In headless mode, progress and tool activity stream to `stderr` (when `stderr` is a terminal) and the final assistant response is printed to `stdout`.
 
+The built-in engine retries each token limit once, and again after each reply it accepts, up to 8 retries per turn. On context overflow, it caps the tool results in that request at 8 KiB each. If only their combined size exceeds 8 KiB, the cap is half the largest result, with a 1 KiB minimum. The engine retries only when this shortens the request. It keeps both ends of each shortened result and sends those results shortened until compaction replaces them. Later tool results are sent whole. If a compaction summary still overflows, the engine retries it without the oldest complete exchange, but never without the last one. The transcript stays intact.
+
+If the provider reports `max_output_tokens` on an incomplete response, the engine discards that response and asks for a shorter answer or a smaller tool call. No local tools from the incomplete response run. If recovery is unsafe or fails, the command exits with status 1.
+
 ### JSON Event Streams & Output Files
 
 - **Structured JSONL stream (`--json`):** Emits one JSON event per line to `stdout` covering session startup, tool invocations, streaming deltas, token usage, and turn completion:

@@ -162,7 +162,7 @@ impl Client {
         }
 
         // Omit `tools` when empty: some OpenAI-compatible endpoints reject
-        // `"tools": []`. Compaction streams with no tools.
+        // `"tools": []`.
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
         }

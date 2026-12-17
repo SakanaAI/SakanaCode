@@ -26,6 +26,10 @@ AIツールの使用を歓迎しますが、コントリビューションに対
 - サードパーティのコードやアセットを追加する場合は、そのライセンスがSakana Codeでの利用および再配布を許可している場合に限ります。各コンポーネントの出典、バージョン、ライセンス、および必要な著作権表示をPR内に明記してください。
 - マージコミット以外のすべてのコミットに署名（Sign-off）を行ってください（`git commit -s`）。
 
+## コントリビューターバッジ
+
+初回プルリクエストがマージされると、自動化によりGitHubプロフィールやプロジェクトのREADMEに貼れるSakana Codeコントリビューターバッジ（[SVG](assets/sakana-code-contributor.svg)、[2x PNG](assets/sakana-code-contributor@2x.png)）のスニペットがPRにコメントされます。Issueの作成だけではバッジは付与されません。Botアカウントは対象外であり、メンテナーはマージ前に `no-badge` ラベルを付けることで対象から除外できます。
+
 ## ライセンスおよびDCO（Developer Certificate of Origin）
 
 ご自身の成果物を提出することにより、お客様はその成果物が [Apache License, Version 2.0](LICENSE) の下でライセンスされること（サードパーティ製コンポーネントはそれぞれのライセンスを保持します）に同意し、マージコミット以外のすべてのコミットにコミット作成者と一致する `Signed-off-by: Your Name <you@example.com>` トレーラーを付与することで、[Developer Certificate of Origin, version 1.1](https://developercertificate.org/) の記載事項を証明したものとみなされます（これによりお客様の著作権がSakana AIに譲渡されることはありません）。雇用主が成果物の権利を保有する可能性がある場合は、PRを作成する前に提出の権限があることをご確認ください。

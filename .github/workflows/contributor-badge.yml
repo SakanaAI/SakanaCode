@@ -1,0 +1,47 @@
+name: Contributor badge
+
+# A badge is awarded only when a contributor's first pull request is merged.
+# Issues and unmerged pull requests earn nothing, so it cannot be farmed.
+#
+# Uses pull_request_target so the job has permission to comment on fork pull
+# requests. Safe only because the checkout is pinned to main and nothing from
+# the pull request head is checked out or executed.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: contributor-badge
+  cancel-in-progress: false
+
+jobs:
+  award:
+    if: >-
+      github.event.pull_request.merged == true &&
+      !contains(github.event.pull_request.labels.*.name, 'no-badge')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Comment contributor badge on first merged PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          body="${RUNNER_TEMP}/badge-comment.md"
+          python3 .github/scripts/contributor_badge.py > "$body"
+          if [ -s "$body" ]; then
+            gh pr comment "$PR_NUMBER" --body-file "$body"
+          fi

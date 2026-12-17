@@ -51,6 +51,16 @@ vulnerabilities in an issue (see [SECURITY.md](SECURITY.md)).
   license, and required notices in the PR.
 - Sign off every non-merge commit (`git commit -s`).
 
+## Contributor badge
+
+When a contributor's first pull request is merged, automation posts a comment
+on the pull request with a copy-ready Sakana Code contributor badge
+([SVG](assets/sakana-code-contributor.svg),
+[2x PNG](assets/sakana-code-contributor@2x.png)) for their GitHub profile or
+project README. Issues do not earn a badge. Bot accounts are skipped, and a
+maintainer can add the `no-badge` label before merging to opt a pull request
+out.
+
 ## License and DCO
 
 By submitting your own work, you agree that it is licensed under the

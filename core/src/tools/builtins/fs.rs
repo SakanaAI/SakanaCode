@@ -2,8 +2,6 @@
 //!
 //! [`Policy`]: crate::policy::Policy
 
-mod preview;
-
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -17,6 +15,7 @@ use crate::constants::tool::fs::{READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINE_BYT
 use crate::constants::tool::image::MAX_DECODED_BYTES as MAX_DECODED_IMAGE_BYTES;
 use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::tools::macros::define_tool;
+use crate::tools::media;
 use crate::tools::registry::ModuleSpec;
 use crate::tools::tooldefs::{ToolImpl, ToolOutput};
 use crate::tools::ToolCapability;
@@ -84,7 +83,7 @@ define_tool!(
             .with_context(|| format!("identify image {}", full.display()))?;
         let mut output = format!("Image: {}", full.display());
         if !matches!(args.detail, Some(ImageDetail::Original)) {
-            (bytes, output) = preview::prepare(bytes, format, output, &cancel).await?;
+            (bytes, output) = media::prepare(bytes, format, output, &cancel).await?;
         }
         let mime = format.to_mime_type();
         let data_url = format!(

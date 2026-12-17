@@ -1,21 +1,18 @@
-//! Kernel sandbox for the processes the agent spawns (`bash`): one backend per
-//! OS, each enforcing the OS-neutral path rules of [`Policy`]. Every OS choice
-//! lives in this file.
-#![cfg_attr(target_os = "windows", allow(dead_code))]
+//! Kernel sandbox for the processes the agent spawns (`bash`; `powershell` on
+//! Windows): one backend per OS, each enforcing the OS-neutral path rules of
+//! [`Policy`]. Every OS choice lives in this file.
 
 #[cfg(target_os = "linux")]
 mod linux;
 // Pure text, so Linux CI tests the profile too.
 #[cfg(any(target_os = "macos", test))]
 mod macos;
-// Not wired in yet: confined modes still refuse commands on Windows.
 #[cfg(target_os = "windows")]
 mod windows;
 
 use std::path::Path;
 use std::process::Stdio;
 
-use anyhow::Context as _;
 use tokio::process::Command;
 
 use crate::policy::Policy;
@@ -27,12 +24,27 @@ pub use linux::warning;
 use linux::{confine, name};
 #[cfg(target_os = "macos")]
 use macos::confine;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::spawn;
+#[cfg(target_os = "windows")]
+pub use windows::warning;
+#[cfg(target_os = "windows")]
+use windows::{confine, name};
 
-/// What confines `bash` under `policy` in `cwd`, proven by running
-/// `bash -c true` there the way a confined tool call does; the error is why
-/// such calls are refused.
+/// What confines the shell under `policy` in `cwd`, proven by running a no-op
+/// there the way a confined tool call does; the error is why such calls are
+/// refused.
 pub async fn backend(policy: &Policy, cwd: &Path) -> anyhow::Result<String> {
     let name = name(policy)?;
+    prove(policy, cwd).await?;
+    Ok(name)
+}
+
+/// `bash -c true` under `policy` in `cwd`.
+#[cfg(not(target_os = "windows"))]
+async fn prove(policy: &Policy, cwd: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     let out = command(policy, cwd, "bash")?
         .args(["-c", "true"])
         .stdin(Stdio::null())
@@ -48,8 +60,12 @@ pub async fn backend(policy: &Policy, cwd: &Path) -> anyhow::Result<String> {
         status.success(),
         "sandboxed `bash -c true` failed: {status} {said}"
     );
-    Ok(name)
+    Ok(())
 }
+
+/// MXC starts confined processes itself, so it proves itself too.
+#[cfg(target_os = "windows")]
+use windows::prove;
 
 /// What a policy asks for and this host's sandbox does not give, with the
 /// cause, for a host program to show.
@@ -75,7 +91,7 @@ impl std::fmt::Display for Warning {
 }
 
 /// Nothing here: the sandbox holds every rule or refuses.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn warning(_policy: &Policy) -> Option<Warning> {
     None
 }
@@ -137,13 +153,13 @@ fn detach_from_terminal(cmd: &mut Command) {
 }
 
 /// No backend, so confined modes refuse to run commands.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn name(_policy: &Policy) -> anyhow::Result<String> {
     anyhow::bail!("this OS has no kernel sandbox")
 }
 
 /// No backend: fail closed rather than silently run unconfined.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn confine(
     _policy: &Policy,
     _home: Option<&Path>,

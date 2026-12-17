@@ -364,6 +364,16 @@ pub(crate) mod tool {
     /// it to its whole result. Not every tool captures raw output this way.
     pub const CAPTURE_MAX_BYTES: usize = 1024 * 1024;
 
+    /// How the `powershell` tool starts a confined command on Windows, before
+    /// its script; `sandbox::backend` proves the sandbox with the same line.
+    ///
+    /// A container cannot read the execution policy from the registry, and
+    /// PowerShell then refuses every `.ps1` (`npm`, `pnpm`, project scripts),
+    /// so it gets Windows' usual one for developers.
+    #[cfg(windows)]
+    pub const CONFINED_POWERSHELL: &str = "powershell.exe -ExecutionPolicy RemoteSigned -NoLogo \
+         -NoProfile -NonInteractive -OutputFormat Text";
+
     /// Limits on images returned by tools, not images attached by users.
     pub mod image {
         /// Maximum number of images one tool result may carry into model history.

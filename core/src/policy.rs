@@ -377,7 +377,6 @@ impl Policy {
     // checks above: system paths stay readable so processes can start.
 
     /// Paths a confined process may write; `None`: anywhere.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn writable_paths(&self) -> Option<Vec<PathBuf>> {
         let always = ALWAYS_WRITABLE.iter().map(PathBuf::from);
         match self.write_mode {
@@ -402,6 +401,7 @@ impl Policy {
     /// Paths inside the workspace that are not allowed to be unlinked.
     ///
     /// This is to prevent a jailbreak attempt via renaming the protected directory.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn unlink_denied_paths(&self) -> Vec<PathBuf> {
         match self.write_mode {
             WriteMode::Workspace => self
@@ -414,7 +414,6 @@ impl Policy {
     }
 
     /// File contents a confined process may not read.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn hidden(&self, home: Option<&Path>) -> Option<Hidden> {
         match self.read_mode {
             ReadMode::Denied => Some(Hidden::Everything),
@@ -429,7 +428,6 @@ impl Policy {
     }
 
     /// Secrets a confined process may never read, overriding everything.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn secret_paths(&self, home: Option<&Path>) -> Vec<PathBuf> {
         let confines_home = matches!(
             self.read_mode,
@@ -442,7 +440,6 @@ impl Policy {
     }
 
     /// Whether a confined process may reach the network.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) const fn allows_network(&self) -> bool {
         self.allow_network
     }
@@ -451,7 +448,6 @@ impl Policy {
 /// File contents a confined process may not read; metadata stays visible so
 /// path lookup still works.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum Hidden {
     /// Every file.
     Everything,
@@ -579,6 +575,7 @@ where
 /// directory enclosing them, `root` included. Parent chains are resolved and
 /// the final component is kept, matching the path the kernel sees for an
 /// unlink, so callers can emit each path verbatim as a literal deny.
+#[cfg_attr(windows, allow(dead_code))]
 fn enumerate_unlink_policy_denied_paths<P>(root: P) -> impl Iterator<Item = PathBuf>
 where
     P: AsRef<Path>,

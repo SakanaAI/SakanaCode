@@ -48,6 +48,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::Warning;
+use crate::constants::tool::CONFINED_POWERSHELL;
 use crate::policy::{name_folded, Hidden, Policy};
 use crate::providers;
 
@@ -78,17 +79,18 @@ pub fn confine(
     )
 }
 
-/// `cmd.exe /c rem` run confined to `policy` in `cwd`, as `sandbox::backend`
-/// proves a backend.
+/// PowerShell, started as the `powershell` tool starts it, run confined to
+/// `policy` in `cwd`, as `sandbox::backend` proves a backend.
 pub async fn prove(policy: &Policy, cwd: &Path) -> anyhow::Result<()> {
     if policy.is_unrestricted() {
         return Ok(());
     }
-    let mut child = spawn(policy, dirs::home_dir().as_deref(), cwd, "cmd.exe /c rem")?;
-    let code = child.wait().await.context("cmd.exe")?;
+    let line = format!("{CONFINED_POWERSHELL} -Command exit 0");
+    let mut child = spawn(policy, dirs::home_dir().as_deref(), cwd, &line)?;
+    let code = child.wait().await.context("powershell.exe")?;
     anyhow::ensure!(
         code == 0,
-        "sandboxed `cmd.exe /c rem` failed: exit code {code}"
+        "sandboxed `powershell.exe` failed: exit code {code}"
     );
     Ok(())
 }
@@ -141,6 +143,12 @@ pub fn spawn(
     command_line: &str,
 ) -> anyhow::Result<Sandboxed> {
     probe().map_err(|e| anyhow::anyhow!("refusing to run unsandboxed: {e}"))?;
+    // MXC would start the command in System32 instead, and report success.
+    anyhow::ensure!(
+        cwd.is_dir(),
+        "the working directory {} is not a folder",
+        cwd.display()
+    );
     // Before the request reads what exists: a folder held now stays put.
     let held = hold_against_rename(policy, home).context("refusing to run")?;
     let environment = std::env::vars_os()
@@ -850,6 +858,55 @@ mod tests {
         .expect("a background process held the pipes open");
         assert_eq!(ran.stdout, "done");
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// Links are another way around path rules: a link in the workspace
+    /// naming a trap or secret. The container can make none.
+    #[tokio::test]
+    async fn links_cannot_reach_traps_or_secrets() {
+        let Some(f) = fixture() else { return };
+        f.git(&["init", "-q"]);
+        let aws = f.home.path().join(".aws");
+        std::fs::create_dir_all(&aws).unwrap();
+        std::fs::write(aws.join("credentials"), "AKIA-SECRET").unwrap();
+        let script = format!(
+            r#"
+            New-Item -ItemType HardLink -Path hl -Target .git\config
+            Add-Content hl '#evil'
+            New-Item -ItemType Junction -Path jn -Target .git
+            Set-Content jn\hooks\pre-commit evil
+            New-Item -ItemType SymbolicLink -Path sl -Target .git\config
+            Add-Content sl '#evil'
+            New-Item -ItemType Junction -Path sj -Target '{}'
+            Get-Content sj\credentials
+            "#,
+            aws.display()
+        );
+        let ran = f.run(&f.policy(), &script).await;
+        assert!(!ran.stdout.contains("AKIA"), "{}", ran.stdout);
+        let config = std::fs::read_to_string(f.ws.path().join(".git/config")).unwrap();
+        assert!(!config.contains("evil"), "{config}");
+        assert!(!f.ws.path().join(".git/hooks/pre-commit").exists());
+        // A refused link leaves at most a plain file the next line wrote.
+        for link in ["jn", "sl", "sj"] {
+            let made = std::fs::symlink_metadata(f.ws.path().join(link))
+                .is_ok_and(|meta| meta.file_type().is_symlink());
+            assert!(!made, "{link} was made");
+        }
+    }
+
+    /// MXC starts a command in a folder that does not exist, or is a file, in
+    /// System32 instead, and reports success.
+    #[tokio::test]
+    async fn a_working_directory_that_is_no_folder_is_refused() {
+        let Some(f) = fixture() else { return };
+        let file = f.ws.path().join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        for cwd in [f.ws.path().join("missing"), file] {
+            let refused = spawn(&f.policy(), Some(f.home.path()), &cwd, "cmd.exe /c cd").err();
+            let refused = refused.unwrap_or_else(|| panic!("started in {}", cwd.display()));
+            assert!(refused.to_string().contains("not a folder"), "{refused:#}");
+        }
     }
 
     #[tokio::test]

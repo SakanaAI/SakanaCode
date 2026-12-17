@@ -203,6 +203,15 @@ Bubblewrap (`/usr/bin/bwrap`) is required to provide the workspace-write protect
 
 If bubblewrap is unavailable or cannot run, Sakana Code falls back to Landlock and seccomp with reduced sandbox protection. In this mode, sensitive workspace paths such as `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` may be modified by shell commands. A warning is displayed in the TUI at startup.
 
+On Windows, shell commands run in PowerShell inside a Microsoft MXC sandbox, which needs Windows 11 24H2 build 26100.9278 or later. On older Windows, `read-only` and `workspace-write` refuse shell commands, and `full-access` runs them without a sandbox.
+
+Some tools do not work inside the Windows sandbox; use `full-access` for them:
+
+- Git for Windows' bash and its MSYS tools (`sh`, `sed`, `grep`), WSL, and `winget`. `git.exe` works.
+- Saved sign-ins from Windows Credential Manager, such as HTTPS Git remotes and `gh`.
+- Tools that create links (hard links, junctions, symbolic links), such as `pnpm install` and npm workspaces.
+- The MSVC compiler (`cl.exe`).
+
 Run `sakana doctor` to check the active sandbox configuration.
 
 ---

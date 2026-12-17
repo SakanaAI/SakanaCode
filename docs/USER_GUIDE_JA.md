@@ -210,7 +210,7 @@ bubblewrap がインストールされていない、または実行できない
 サンドボックス内では、上記の認証情報ファイルは意図的に読み取れません。読み取れない設定ファイルを致命的なエラーとして扱うツールは、認証情報なしで起動する代わりに権限エラーで失敗します。代表的な例は次の 2 つです：
 
 - `gh` は `~/.config/gh` を読み取ります。書き込み可能な一時ディレクトリを指定し、ご自身のシェルで取得したトークンを渡してください：`GH_CONFIG_DIR=/tmp/sakana-gh GH_TOKEN=$(gh auth token) gh pr create`。このトークンは実行中エージェントから見えるため、権限を絞ったものを使用してください。
-- `docker` は `~/.docker/config.json` を読み取り、さらに Docker ソケットは `workspace-write` ではサンドボックスの外にあります。これらのセッションは `--permission-mode full-access` で実行してください。
+- `docker` は `~/.docker/config.json` を読み取り、Docker デーモンと通信します。権限エラーで失敗する場合は、そのセッションを `--permission-mode full-access` で実行してください。
 
 ---
 

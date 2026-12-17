@@ -210,7 +210,7 @@ Run `sakana doctor` to check the active sandbox configuration.
 Inside the sandbox, the credential files above are unreadable on purpose. Tools that treat an unreadable configuration as fatal fail with a permission error instead of starting without credentials. Two common cases:
 
 - `gh` reads `~/.config/gh`. Point it at a writable scratch directory and pass a token obtained in your own shell: `GH_CONFIG_DIR=/tmp/sakana-gh GH_TOKEN=$(gh auth token) gh pr create`. The agent can see that token for the run, so use a narrowly scoped one.
-- `docker` reads `~/.docker/config.json`, and the Docker socket stays outside the sandbox in `workspace-write`. Run those sessions with `--permission-mode full-access`.
+- `docker` reads `~/.docker/config.json` and talks to the Docker daemon. If it fails with a permission error, run that session with `--permission-mode full-access`.
 
 ---
 

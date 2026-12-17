@@ -402,6 +402,7 @@ impl Policy {
     /// Paths inside the workspace that are not allowed to be unlinked.
     ///
     /// This is to prevent a jailbreak attempt via renaming the protected directory.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn unlink_denied_paths(&self) -> Vec<PathBuf> {
         match self.write_mode {
             WriteMode::Workspace => self
@@ -579,6 +580,7 @@ where
 /// directory enclosing them, `root` included. Parent chains are resolved and
 /// the final component is kept, matching the path the kernel sees for an
 /// unlink, so callers can emit each path verbatim as a literal deny.
+#[cfg_attr(windows, allow(dead_code))]
 fn enumerate_unlink_policy_denied_paths<P>(root: P) -> impl Iterator<Item = PathBuf>
 where
     P: AsRef<Path>,

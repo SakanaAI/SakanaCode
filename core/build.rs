@@ -130,22 +130,25 @@ fn add_modules(modules: &mut BTreeMap<String, Module>, dir: &Path) {
 
     for entry in entries {
         let entry = entry.expect("embedded module directory must be readable");
-        let wasm_path = entry.path();
-        if wasm_path.extension() != Some(OsStr::new("wasm")) {
+        let embedded = entry.path();
+        if embedded.extension() != Some(OsStr::new("wasm")) {
             continue;
         }
-        let id = wasm_path
+        let id = embedded
             .file_stem()
             .and_then(OsStr::to_str)
-            .unwrap_or_else(|| panic!("module file name must be UTF-8: {}", wasm_path.display()))
+            .unwrap_or_else(|| panic!("module file name must be UTF-8: {}", embedded.display()))
             .to_owned();
+        // Read the artifacts through the link, which a checkout may have
+        // written out as a stub instead.
+        let wasm_path = resolve_link(embedded.clone());
         assert!(
             !id.is_empty()
                 && id
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
             "module name may only contain ASCII letters, digits, `_`, and `-`: {}",
-            wasm_path.display()
+            embedded.display()
         );
         assert!(
             wasm_path.exists(),
@@ -154,11 +157,11 @@ fn add_modules(modules: &mut BTreeMap<String, Module>, dir: &Path) {
             wasm_path.display()
         );
 
-        let manifest_path = wasm_path.with_extension("toml");
+        let manifest_path = resolve_link(embedded.with_extension("toml"));
         assert!(
             manifest_path.is_file(),
             "module {} has no manifest beside it: {} is missing",
-            wasm_path.display(),
+            embedded.display(),
             manifest_path.display()
         );
 
@@ -177,6 +180,32 @@ fn add_modules(modules: &mut BTreeMap<String, Module>, dir: &Path) {
                 manifest: manifest_path,
             },
         );
+    }
+}
+
+/// The file an `<name>.wasm` or `<name>.toml` entry in the embedded set names.
+///
+/// Any other path is returned unchanged. A checkout that cannot create
+/// symlinks (Git's `core.symlinks=false`, the default on Windows) writes each
+/// link out as a regular file holding its target, so the artifact and the
+/// manifest are read through that stub. A stub is a single line naming a path,
+/// which no component in the set and no manifest beside one is.
+fn resolve_link(path: PathBuf) -> PathBuf {
+    // A real link resolves when opened, and a real component is binary.
+    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return path;
+    }
+    let Ok(stub) = fs::read_to_string(&path) else {
+        return path;
+    };
+    let target = stub.trim();
+    let names_a_path = !target.is_empty()
+        && !target.contains(['\r', '\n'])
+        && target.contains(['/', '\\'])
+        && !target.contains('=');
+    match path.parent() {
+        Some(parent) if names_a_path => parent.join(target),
+        _ => path,
     }
 }
 

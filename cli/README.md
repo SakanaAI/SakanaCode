@@ -162,3 +162,12 @@ cd cli
 cargo build --release
 cargo test
 ```
+
+A Windows checkout builds the same way with the stable MSVC toolchain; the
+`wasm32-wasip1` target and `cargo-component` are needed only to rebuild the
+bundled std modules.
+
+Windows has no kernel sandbox for child processes, so `read-only` and
+`workspace-write` refuse to run commands there, and the tool set carries
+`powershell` in place of `bash`. Run with `--permission-mode full-access`
+(`--yolo`) to execute commands on Windows; `sakana doctor` reports the state.

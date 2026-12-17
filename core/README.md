@@ -19,6 +19,11 @@ the API landing page.
 - macOS uses `/usr/bin/sandbox-exec` for sandboxed `bash`. Linux uses Landlock
   (kernel 6.2+) and, when available, bubblewrap for extra protection; older
   kernels cannot enforce the sandbox, so only Full Access works there.
+- Windows has no kernel sandbox for child processes, so the confined modes
+  refuse to run commands and the builtin shell tool is `powershell` instead of
+  `bash`, under Full Access. Windows builds from a plain checkout: the
+  components under `embedded_wasm/` are read through the links or through the
+  path stubs a checkout without symlink support writes in their place.
 
 ## Build and test
 
@@ -123,7 +128,11 @@ resolve from the `core/` crate root, and absolute paths are used as they are.
 `<name>.toml` as `std_modules::MIDDLEWARE` or `std_modules::TOOLS`; a missing
 pair or an unknown `kind` is a build error. The `*.wasm` entries are symlinks to
 components built in `std_modules/`, so the embedded set changes as soon as a
-module is rebuilt.
+module is rebuilt. A checkout that cannot create symlinks (Git's
+`core.symlinks=false`, the default on Windows) writes each link out as a text
+file holding its target, which `build.rs` follows; set the Git config
+`core.symlinks=true` before checking out to get real links.
+
 
 Build a module with `cargo component build --release` and copy
 `target/wasm32-wasip1/release/<name>.wasm` next to its `manifest.toml` (some

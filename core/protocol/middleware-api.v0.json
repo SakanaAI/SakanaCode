@@ -1,0 +1,1122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.sakana.dev/middleware/v0/plugin-api.json",
+  "description": "Self-contained DTO catalog for the sakanacode:middleware@0.1.0 WIT boundary.",
+  "$defs": {
+    "Message": {
+      "title": "Message",
+      "description": "A complete conversation message crossing a Sakana Code plugin JSON boundary.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "content": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attachments": {
+          "description": "Files the user attached to this message. The host sends the images among them to the model.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "default": []
+        },
+        "tool_calls": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ToolCall"
+          }
+        },
+        "tool_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "response_items": {
+          "type": "array",
+          "items": true,
+          "default": []
+        },
+        "is_cmd": {
+          "description": "The user sent this message as a slash command (a `/name` the session's middleware offers) rather than an instruction for the model.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "role"
+      ]
+    },
+    "Attachment": {
+      "title": "Attachment",
+      "description": "A file the user attached to an input, kept with the session.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "mime": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string",
+          "description": "The kept file, relative to the session's working directory."
+        }
+      },
+      "required": [
+        "name",
+        "mime",
+        "size",
+        "sha256"
+      ]
+    },
+    "FunctionCall": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "string",
+          "description": "JSON-encoded arguments as emitted by the model."
+        }
+      },
+      "required": [
+        "name",
+        "arguments"
+      ]
+    },
+    "ToolCall": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "function": {
+          "$ref": "#/$defs/FunctionCall"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "function"
+      ]
+    },
+    "MiddlewareEventEnvelope": {
+      "description": "The event JSON passed to sakanacode:middleware/middleware-module.handle.",
+      "type": "object",
+      "properties": {
+        "plugin_api": {
+          "enum": [
+            "sakanacode.middleware.v0"
+          ]
+        },
+        "invocation_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "point": {
+          "title": "MiddlewarePoint",
+          "enum": [
+            "turn.start",
+            "turn.end",
+            "turn.cancel",
+            "model.before_call",
+            "model.after_response",
+            "tool.before_execute",
+            "tool.after_execute"
+          ]
+        },
+        "module_id": {
+          "type": "string"
+        },
+        "timestamp_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "payload": {
+          "title": "MiddlewareEventPayload",
+          "description": "Per-hook payload, tagged by point so deserialization recovers the exact shape.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TurnStartPayload"
+            },
+            {
+              "$ref": "#/$defs/TurnEndPayload"
+            },
+            {
+              "$ref": "#/$defs/TurnCancelPayload"
+            },
+            {
+              "$ref": "#/$defs/ModelBeforeCallPayload"
+            },
+            {
+              "$ref": "#/$defs/ModelAfterResponsePayload"
+            },
+            {
+              "$ref": "#/$defs/ToolBeforeExecutePayload"
+            },
+            {
+              "$ref": "#/$defs/ToolAfterExecutePayload"
+            }
+          ]
+        },
+        "runtime": {
+          "$ref": "#/$defs/MiddlewareContext"
+        },
+        "limits": {
+          "$ref": "#/$defs/MiddlewareLimits"
+        },
+        "state": true
+      },
+      "required": [
+        "plugin_api",
+        "invocation_id",
+        "session_id",
+        "point",
+        "module_id",
+        "timestamp_ms",
+        "payload",
+        "runtime",
+        "limits",
+        "state"
+      ]
+    },
+    "MiddlewareContext": {
+      "description": "Middleware-context summary carried on every envelope. No secrets or environment variables: only the inert facts a module may legitimately read.",
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string"
+        },
+        "home": {
+          "type": "string",
+          "default": "",
+          "description": "The user's home directory. The host preopens `{home}/.sakana` read-only so a module can read user-level files (for example, `~/.sakana/skills`). Empty when unknown."
+        },
+        "active_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "is_subagent": {
+          "type": "boolean",
+          "default": false
+        },
+        "ui_kind": {
+          "type": "string",
+          "default": "",
+          "description": "The host UI kind for this invocation, such as `cli` or `gui`."
+        },
+        "compaction_count": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Compactions of any conversation sharing this module's state. A change means history the model had seen was replaced by a summary."
+        },
+        "session_title": {
+          "type": "string",
+          "default": "",
+          "description": "The title currently displayed for this session, including manual or generated names."
+        }
+      },
+      "required": [
+        "cwd"
+      ]
+    },
+    "MiddlewareLimits": {
+      "description": "Per-invocation limits enforced by the host.",
+      "type": "object",
+      "properties": {
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": [
+        "timeout_ms",
+        "max_output_bytes"
+      ]
+    },
+    "TurnStartPayload": {
+      "description": "Data supplied when a turn starts.",
+      "type": "object",
+      "properties": {
+        "point": {
+          "enum": [
+            "turn_start"
+          ]
+        },
+        "input": {
+          "type": "string"
+        },
+        "history_message_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "point",
+        "input",
+        "history_message_count"
+      ]
+    },
+    "TokenUsageSummary": {
+      "description": "Session-cumulative token spend, across turn calls and compaction calls. Complements `context_tokens`, which is context size rather than spend. Runtime-cumulative: totals reset when a session is resumed.",
+      "type": "object",
+      "properties": {
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "cached_input_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "total_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "total_tokens"
+      ]
+    },
+    "TurnEndPayload": {
+      "description": "Data supplied when a turn completes normally.",
+      "type": "object",
+      "properties": {
+        "point": {
+          "enum": [
+            "turn_end"
+          ]
+        },
+        "final_reply": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Message"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "history_message_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "context_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "cumulative_usage": {
+          "$ref": "#/$defs/TokenUsageSummary"
+        }
+      },
+      "required": [
+        "point",
+        "history_message_count",
+        "context_tokens"
+      ]
+    },
+    "TurnCancelPayload": {
+      "description": "Data supplied when a turn is cancelled.",
+      "type": "object",
+      "properties": {
+        "point": {
+          "enum": [
+            "turn_cancel"
+          ]
+        },
+        "last_reply": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Message"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "history_message_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "context_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "cumulative_usage": {
+          "$ref": "#/$defs/TokenUsageSummary"
+        }
+      },
+      "required": [
+        "point",
+        "history_message_count",
+        "context_tokens"
+      ]
+    },
+    "ToolDefinitionSummary": {
+      "description": "A redacted tool projection containing only its name.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "ModelBeforeCallPayload": {
+      "description": "The assembled request immediately before the model call.",
+      "type": "object",
+      "properties": {
+        "point": {
+          "enum": [
+            "model_before_call"
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Message"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolDefinitionSummary"
+          }
+        }
+      },
+      "required": [
+        "point",
+        "messages",
+        "tools"
+      ]
+    },
+    "ModelAfterResponsePayload": {
+      "description": "The assistant reply immediately after the model call.",
+      "type": "object",
+      "properties": {
+        "point": {
+          "enum": [
+            "model_after_response"
+          ]
+        },
+        "reply": {
+          "$ref": "#/$defs/Message"
+        }
+      },
+      "required": [
+        "point",
+        "reply"
+      ]
+    },
+    "ToolCapability": {
+      "description": "One gated capability a tool invocation can exercise on the host. Host-derived; the model never supplies it.",
+      "enum": [
+        "fs_read",
+        "fs_write",
+        "process_exec",
+        "network",
+        "screen_capture",
+        "host_input"
+      ]
+    },
+    "ToolBeforeExecutePayload": {
+      "description": "The tool call immediately before execution.",
+      "type": "object",
+      "properties": {
+        "point": {
+          "enum": [
+            "tool_before_execute"
+          ]
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "tool_input": {
+          "type": "string"
+        },
+        "capabilities": {
+          "description": "Capabilities this tool declared at registration — the set a call MAY exercise, not what this call will do. Per-call precision lives in tool_input (before) and the after payload's used list (after).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolCapability"
+          }
+        },
+        "call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "point",
+        "tool_name",
+        "tool_input"
+      ]
+    },
+    "ToolAfterExecutePayload": {
+      "description": "The tool call and its result immediately after execution.",
+      "type": "object",
+      "properties": {
+        "point": {
+          "enum": [
+            "tool_after_execute"
+          ]
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "tool_input": {
+          "type": "string"
+        },
+        "tool_result": {
+          "type": "string"
+        },
+        "success": {
+          "type": "boolean"
+        },
+        "media": {
+          "description": "Metadata for each image the call produced.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MediaMeta"
+          }
+        },
+        "call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "used": {
+          "description": "Capabilities this call actually exercised, as self-reported by the tool on its output.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolCapability"
+          }
+        },
+        "result_edit_log": {
+          "description": "Every change made to the result since the dispatched tool returned it, in order. Empty when tool_result and media are what the tool returned.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolResultEdit"
+          }
+        }
+      },
+      "required": [
+        "point",
+        "tool_name",
+        "tool_input",
+        "tool_result",
+        "success"
+      ]
+    },
+    "ToolResultEdit": {
+      "description": "One change made to a tool result after the tool returned it. The host writes the entry when a change takes effect; a module only names its kind.",
+      "type": "object",
+      "properties": {
+        "actor": {
+          "description": "Who made the change: a module id, or `host`.",
+          "type": "string"
+        },
+        "edit_kind_code": {
+          "description": "Stable code for the kind of change, for a consumer to translate. The host uses `truncated`, `attachment_dropped` and `media_redacted`; a rewrite carries the code its module names, or `rewritten`.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Plain-language fallback for a code the consumer does not know.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "actor",
+        "edit_kind_code"
+      ]
+    },
+    "MediaMeta": {
+      "description": "Auditable metadata for one image a tool produced, carrying no bytes.",
+      "type": "object",
+      "properties": {
+        "mime": {
+          "description": "Validated MIME type of the image.",
+          "type": "string"
+        },
+        "encodedBytes": {
+          "description": "Length of the base64 payload, in bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "decodedBytes": {
+          "description": "Length of the decoded image, in bytes.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "description": "Lowercase hex SHA-256 of the decoded bytes.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mime",
+        "encodedBytes",
+        "decodedBytes",
+        "width",
+        "height",
+        "sha256"
+      ]
+    },
+    "MiddlewareModuleResponse": {
+      "title": "MiddlewareModuleResponse",
+      "description": "The response JSON returned by sakanacode:middleware/middleware-module.handle.",
+      "type": "object",
+      "properties": {
+        "plugin_api": {
+          "enum": [
+            "sakanacode.middleware.v0"
+          ]
+        },
+        "invocation_id": {
+          "type": "string"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MiddlewareAction"
+          }
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MiddlewareDiagnostic"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "plugin_api",
+        "invocation_id",
+        "actions"
+      ]
+    },
+    "SlashCommandsResponse": {
+      "title": "SlashCommandsResponse",
+      "description": "The response JSON returned by sakanacode:middleware/middleware-module.slash-commands, which receives a serialized MiddlewareContext.",
+      "type": "object",
+      "properties": {
+        "commands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExtCmd"
+          }
+        }
+      },
+      "required": [
+        "commands"
+      ]
+    },
+    "ExtCmd": {
+      "title": "ExtCmd",
+      "description": "An extra slash command a middleware module offers to the user in addition to the host's own commands.",
+      "type": "object",
+      "properties": {
+        "module_id": {
+          "type": "string",
+          "default": "",
+          "description": "The middleware module that handles this command. Modules may omit it: the host always overwrites it with the id of the module that returned the command."
+        },
+        "name": {
+          "type": "string",
+          "description": "The command name the user types after the slash, without the slash."
+        },
+        "descriptions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Descriptions keyed by locale tag such as `ja`. The empty key holds the default description."
+        }
+      },
+      "required": [
+        "name",
+        "descriptions"
+      ]
+    },
+    "MiddlewareAction": {
+      "description": "A safe runtime action requested by middleware and applied by the host.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ModelSystemAppend"
+        },
+        {
+          "$ref": "#/$defs/ModelUserInject"
+        },
+        {
+          "$ref": "#/$defs/ModelSystemReplace"
+        },
+        {
+          "$ref": "#/$defs/ModelRequestRewrite"
+        },
+        {
+          "$ref": "#/$defs/ModelToolInject"
+        },
+        {
+          "$ref": "#/$defs/ModelResponseRewrite"
+        },
+        {
+          "$ref": "#/$defs/ModelShortCircuit"
+        },
+        {
+          "$ref": "#/$defs/ToolInputRewrite"
+        },
+        {
+          "$ref": "#/$defs/ToolShortCircuit"
+        },
+        {
+          "$ref": "#/$defs/ToolResultRewrite"
+        },
+        {
+          "$ref": "#/$defs/ToolDecisionAction"
+        },
+        {
+          "$ref": "#/$defs/SessionContinue"
+        },
+        {
+          "$ref": "#/$defs/SessionTitleSet"
+        },
+        {
+          "$ref": "#/$defs/ToolMediaRedact"
+        }
+      ]
+    },
+    "ModelSystemAppend": {
+      "description": "Append a new system message to the model request.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "model.system.append"
+          ]
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "content"
+      ]
+    },
+    "ModelUserInject": {
+      "description": "Append an ephemeral user message to the model request.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "model.user.inject"
+          ]
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "content"
+      ]
+    },
+    "ModelSystemReplace": {
+      "description": "Replace the leading system prompt while preserving other messages.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "model.system.replace"
+          ]
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "content"
+      ]
+    },
+    "ModelRequestRewrite": {
+      "description": "Replace the complete model request message list.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "model.request.rewrite"
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Message"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "messages"
+      ]
+    },
+    "ModelToolInject": {
+      "description": "Inject an ephemeral function tool declaration into the model request.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "model.tool.inject"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "parameters": {
+          "$ref": "#/$defs/ToolParameters"
+        }
+      },
+      "required": [
+        "type",
+        "name",
+        "description",
+        "parameters"
+      ]
+    },
+    "ToolParameters": {
+      "title": "ToolParameters",
+      "description": "JSON Schema object describing the parameters accepted by a function tool.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ToolParameterProperty"
+          },
+          "default": {}
+        },
+        "required": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "ToolParameterProperty": {
+      "title": "ToolParameterProperty",
+      "description": "JSON Schema descriptor for a single tool parameter.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "description": "The parameter type, or a list of types (e.g. [\"string\", \"null\"]).",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "description"
+      ]
+    },
+    "ModelResponseRewrite": {
+      "description": "Replace the assistant response seen downstream.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "model.response.rewrite"
+          ]
+        },
+        "message": {
+          "$ref": "#/$defs/Message"
+        }
+      },
+      "required": [
+        "type",
+        "message"
+      ]
+    },
+    "ModelShortCircuit": {
+      "description": "Answer this model call with the supplied assistant message instead of calling the model. Accepted at model.before_call only; among several proposals, the one from the highest-priority handler wins.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "model.short_circuit"
+          ]
+        },
+        "message": {
+          "$ref": "#/$defs/Message"
+        }
+      },
+      "required": [
+        "type",
+        "message"
+      ]
+    },
+    "ToolInputRewrite": {
+      "description": "Replace a tool call's raw JSON arguments before execution.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "tool.input.rewrite"
+          ]
+        },
+        "arguments": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "arguments"
+      ]
+    },
+    "ToolShortCircuit": {
+      "description": "Return a supplied result without executing the tool.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "tool.short_circuit"
+          ]
+        },
+        "result": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        }
+      },
+      "required": [
+        "type",
+        "result"
+      ]
+    },
+    "ToolResultRewrite": {
+      "description": "Replace a tool result after execution.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "tool.result.rewrite"
+          ]
+        },
+        "result": {
+          "type": "string"
+        },
+        "edit_kind_code": {
+          "description": "Kind of change this rewrite makes, recorded in result_edit_log; `rewritten` when absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "Plain-language fallback recorded with the code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "result"
+      ]
+    },
+    "ToolMediaRedact": {
+      "description": "Drop every image a tool call produced, leaving the text result intact.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "tool.media.redact"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "ToolDecisionAction": {
+      "description": "Propose an allow, ask, or deny decision for a tool call.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "tool.decision"
+          ]
+        },
+        "decision": {
+          "title": "ToolDecision",
+          "enum": [
+            "allow",
+            "ask",
+            "deny"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "decision"
+      ]
+    },
+    "SessionContinue": {
+      "description": "Start another turn after this one ends, with `content` as its input. Legal only at the `turn.end` point.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "session.continue"
+          ]
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "content"
+      ]
+    },
+    "SessionTitleSet": {
+      "description": "Set an automatically generated session title at turn.end, unless a person renamed it.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": ["session.title.set"]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": ["type", "title"]
+    },
+    "MiddlewareDiagnostic": {
+      "description": "A non-fatal diagnostic a module may attach to its response.",
+      "type": "object",
+      "properties": {
+        "level": {
+          "title": "NoticeLevel",
+          "enum": [
+            "info",
+            "warn",
+            "error"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "level",
+        "message"
+      ]
+    }
+  }
+}

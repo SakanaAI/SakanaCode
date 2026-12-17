@@ -2,7 +2,7 @@
 
 [English](USER_GUIDE.md) | [日本語](USER_GUIDE_JA.md)
 
-Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`sakana`)** for macOS and Linux. Both surfaces share the same Rust core (`sakanacode-core`), session store, credentials, skills, and WebAssembly plugin runtime.
+Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop App (GUI)** and a **Terminal CLI (`sakana`)** for macOS, Linux, and Windows. Both surfaces share the same Rust core (`sakanacode-core`), session store, credentials, skills, and WebAssembly plugin runtime.
 
 ---
 
@@ -125,6 +125,12 @@ Install the `sakana` CLI on macOS or Linux:
 curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh
 ```
 
+On Windows, build the CLI from source with `cargo install sakanacode` (see
+[cli/README.md](../cli/README.md#build)); official release binaries cover macOS
+and Linux only. Windows has no kernel sandbox for child processes, so `read-only`
+and `workspace-write` refuse to run commands and the `powershell` tool replaces
+`bash` under `full-access`.
+
 Sign in and verify your setup:
 
 ```sh
@@ -198,6 +204,8 @@ In the TUI, press `Shift+Tab` while idle to switch between `workspace-write` and
 - **`full-access` (or `--yolo`):** Disables OS sandboxing completely.
 
 On macOS, shell sandboxing uses `/usr/bin/sandbox-exec`. On Linux 6.2+, Landlock and seccomp are always enforced.
+
+Windows has no kernel sandbox for child processes, so `read-only` and `workspace-write` refuse to run commands there: the `powershell` tool (Windows builds carry it in place of `bash`) runs under `full-access` only, unconfined. File tools keep following the workspace policy on every platform.
 
 Bubblewrap (`/usr/bin/bwrap`) is required to provide the workspace-write protections. Sakana Code does not bundle bubblewrap, so users must install it separately.
 

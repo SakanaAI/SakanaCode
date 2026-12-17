@@ -287,3 +287,37 @@ jobs:
         command: clippy
         args: --tests -- -D warnings
         directory: ${{ matrix.dir }}
+
+  # A Windows checkout has no symlink support by default and no kernel sandbox,
+  # so the same crates must build and pass their tests there. Issue #23.
+  windows:
+    strategy:
+      matrix:
+        dir:
+          - core
+          - cli
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    # The components under `core/embedded_wasm/` are links; a Windows clone
+    # writes them out as text stubs holding their targets. Keep that shape so
+    # the build is exercised the way a Windows checkout has it.
+    - name: Write the embedded module links as a Windows clone does
+      shell: bash
+      run: |
+        set -eu
+        git config core.symlinks false
+        rm -rf core/embedded_wasm
+        git checkout -- core/embedded_wasm
+        test "$(cat core/embedded_wasm/apply_patch.wasm)" \
+          = "../../std_modules/apply_patch/apply_patch.wasm"
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: ${{ matrix.dir }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Run tests
+      run: cargo test --manifest-path ${{ matrix.dir }}/Cargo.toml

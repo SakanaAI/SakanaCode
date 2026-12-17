@@ -78,13 +78,14 @@ pub async fn run(
             println!("             and writable, including keys and credentials");
         }
     }
-    // Confined modes refuse every `bash` call on a host that cannot confine it.
+    // Confined modes refuse every shell call on a host that cannot confine it.
     if mode != PermissionMode::FullAccess {
         let policy = spawn::policy_for(mode, cwd, allow_network);
+        let shell = shell_tool();
         match sakanacode_core::sandbox::backend(&policy, cwd).await {
             Ok(backend) => println!("             enforced by {backend}"),
             Err(e) => println!(
-                "             UNAVAILABLE — {e:#}; `bash` is refused (--yolo runs it unconfined)"
+                "             UNAVAILABLE — {e:#}; `{shell}` is refused (--yolo runs it unconfined)"
             ),
         }
     }
@@ -101,4 +102,14 @@ pub async fn run(
 
     anyhow::ensure!(has_key, "no API key configured (run `sakana login`)");
     engine_check.map(drop)
+}
+
+/// The builtin tool that runs commands on this host: `core` ships `bash`, and
+/// `powershell` on Windows, where it cannot confine a shell.
+fn shell_tool() -> &'static str {
+    if cfg!(windows) {
+        "powershell"
+    } else {
+        "bash"
+    }
 }

@@ -54,6 +54,15 @@ for extra protection when available).
 cargo install sakanacode
 ```
 
+### CLI on Windows
+
+Build the CLI from source with `cargo install sakanacode` (or see
+[cli/README.md](cli/README.md)); official release binaries cover macOS and
+Linux only. Windows has no kernel sandbox for child processes, so `read-only`
+and `workspace-write` refuse to run commands there: shell work needs
+`--permission-mode full-access` (`--yolo`), and the `powershell` tool stands in
+for `bash`. `sakana doctor` reports both.
+
 ### Build CLI from source
 
 See [cli/README.md](cli/README.md).

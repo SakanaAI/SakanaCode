@@ -90,13 +90,15 @@ pub async fn run(
             report!("             and writable, including keys and credentials");
         }
     }
-    // Confined modes refuse every `bash` call on a host that cannot confine it.
+    // Confined modes refuse every shell call on a host that cannot confine it:
+    // `bash`, or `powershell` on Windows.
     if mode != PermissionMode::FullAccess {
+        let shell = if cfg!(windows) { "powershell" } else { "bash" };
         let policy = spawn::policy_for(mode, cwd, allow_network);
         match sakanacode_core::sandbox::backend(&policy, cwd).await {
             Ok(backend) => report!("             enforced by {backend}"),
             Err(e) => report!(
-                "             UNAVAILABLE — {e:#}; `bash` is refused (--yolo runs it unconfined)"
+                "             UNAVAILABLE — {e:#}; `{shell}` is refused (--yolo runs it unconfined)"
             ),
         }
     }

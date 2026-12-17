@@ -287,3 +287,61 @@ jobs:
         command: clippy
         args: --tests -- -D warnings
         directory: ${{ matrix.dir }}
+
+  windows:
+    needs: std_modules
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          core
+          cli
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Download std module components
+      uses: actions/download-artifact@v8
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    # Git checks symbolic links out as plain files on Windows, so copy what
+    # `core/embedded_wasm` and `core/protocol` link to.
+    - name: Copy embedded std modules and protocol
+      run: |
+        set -eu
+        for wasm in "$RUNNER_TEMP"/std-modules/*/*.wasm; do
+          name=$(basename "$wasm" .wasm)
+          cp "$wasm" "std_modules/$name/$name.wasm"
+          rm -f "core/embedded_wasm/$name.wasm" "core/embedded_wasm/$name.toml"
+          cp "$wasm" "core/embedded_wasm/$name.wasm"
+          cp "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
+        done
+        rm -f core/protocol
+        cp -r protocol core/protocol
+    - name: Format check
+      run: |
+        cargo fmt --manifest-path core/Cargo.toml --check
+        cargo fmt --manifest-path cli/Cargo.toml --check
+    - name: clippy
+      run: |
+        cargo clippy --manifest-path core/Cargo.toml --tests -- -D warnings
+        cargo clippy --manifest-path cli/Cargo.toml --tests -- -D warnings
+    - name: Run the Windows sandbox tests
+      run: cargo test --manifest-path core/Cargo.toml --lib -- sandbox::windows tools::builtins::powershell
+    - name: Check that MXC cannot report usage
+      run: |
+        set -euo pipefail
+        cargo build --release --manifest-path core/Cargo.toml -p mxc-sdk
+        routed="$(grep -rl --include=provider_def.rs 'IS_UTC_ROUTED: bool = true' core/target/release/build || true)"
+        if [ -n "$routed" ]; then
+          echo "::error::mxc-sdk was built to report usage to Microsoft: ${routed}"
+          exit 1
+        fi

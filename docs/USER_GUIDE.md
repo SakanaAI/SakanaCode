@@ -76,7 +76,7 @@ The bottom composer toolbar provides per-session controls:
 - **Model & Reasoning Effort:** Pick the active model (such as `Fugu Max`) and adjust its reasoning effort (`High`, `Extra High`).
 - **Permission Mode:** Controls what the agent's file and shell tools are allowed to do:
   - **Read Only:** Can inspect files inside the workspace; cannot modify files. Shell commands can still reach the network.
-  - **Workspace Write (Default):** Can read and edit files inside the active project directory (excluding `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana`) and run sandboxed shell commands, which can reach the network.
+  - **Workspace Write (Default):** Can read files in the project and your home directory, except credential files such as `~/.aws`, `~/.config/gh`, and `~/.docker/config.json`. Can edit files only inside the active project directory, protecting `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana`. Shell commands run sandboxed and can reach the network.
   - **Full Access:** Unrestricted file, shell, and network access across the machine.
 
 ### File Tree & Built-In Tools
@@ -193,7 +193,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 
 In the TUI, press `Shift+Tab` while idle to switch between `workspace-write` and `read-only`, or pass `--permission-mode` at startup:
 
-- **`workspace-write` (Default):** File writes and shell commands are confined to the workspace directory and temporary directories; `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` are protected from modification by file tools. Outbound network access is enabled by default (disable with `--deny-network`).
+- **`workspace-write` (Default):** Writes are confined to the workspace directory and temporary directories; `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` are protected from modification by file tools. Reads cover the workspace and your home directory, except for credential files such as `~/.aws`, `~/.config/gh`, `~/.docker/config.json`, `~/.kube`, and `~/.npmrc`. Outbound network access is enabled by default (disable with `--deny-network`).
 - **`read-only`:** Tools can read files but cannot write to disk; outbound network access in shell commands stays enabled (disable with `--deny-network`).
 - **`full-access` (or `--yolo`):** Disables OS sandboxing completely.
 
@@ -204,6 +204,13 @@ Bubblewrap (`/usr/bin/bwrap`) is required to provide the workspace-write protect
 If bubblewrap is unavailable or cannot run, Sakana Code falls back to Landlock and seccomp with reduced sandbox protection. In this mode, sensitive workspace paths such as `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` may be modified by shell commands. A warning is displayed in the TUI at startup.
 
 Run `sakana doctor` to check the active sandbox configuration.
+
+### Tools That Need Credentials
+
+Inside the sandbox, the credential files above are unreadable on purpose. Tools that treat an unreadable configuration as fatal fail with a permission error instead of starting without credentials. Two common cases:
+
+- `gh` reads `~/.config/gh`. Point it at a writable scratch directory and pass a token obtained in your own shell: `GH_CONFIG_DIR=/tmp/sakana-gh GH_TOKEN=$(gh auth token) gh pr create`. The agent can see that token for the run, so use a narrowly scoped one.
+- `docker` reads `~/.docker/config.json`, and the Docker socket stays outside the sandbox in `workspace-write`. Run those sessions with `--permission-mode full-access`.
 
 ---
 

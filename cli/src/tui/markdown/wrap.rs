@@ -13,22 +13,16 @@ pub(super) fn cw(s: &str) -> usize {
 /// Split `s` at the first point where terminal display width would exceed
 /// `max`, returning `(head, tail)`. Never splits a multibyte glyph. If the first
 /// glyph alone is wider than `max`, it is still taken to guarantee progress.
-fn split_at_cols(s: &str, max: usize) -> (String, String) {
-    let mut head = String::new();
+fn split_at_cols(s: &str, max: usize) -> (&str, &str) {
     let mut w = 0usize;
-    let mut chars = s.chars();
-    for ch in chars.by_ref() {
+    for (i, ch) in s.char_indices() {
         let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if w + cw > max && !head.is_empty() {
-            let mut tail = String::with_capacity(s.len());
-            tail.push(ch);
-            tail.extend(chars);
-            return (head, tail);
+        if w + cw > max && i != 0 {
+            return s.split_at(i);
         }
-        head.push(ch);
         w += cw;
     }
-    (head, String::new())
+    (s, "")
 }
 
 /// A leading indent fragment carried onto wrapped lines (already styled).
@@ -136,7 +130,9 @@ pub(super) fn wrap_inline(
             continue;
         }
         let mut word: &str = &tok.text;
-        let mut owned: String;
+        // Classify once: each printable ASCII byte uses one column. Non-ASCII
+        // text still needs UnicodeWidthStr, whose width need not be additive.
+        let ascii = word.bytes().all(|b| b.is_ascii_graphic());
         loop {
             if word.is_empty() {
                 break;
@@ -144,7 +140,7 @@ pub(super) fn wrap_inline(
             let max = avail(started);
             let space = usize::from(pending_space.is_some());
             let room = max.saturating_sub(cur_w + space);
-            let wlen = cw(word);
+            let wlen = if ascii { word.len() } else { cw(word) };
             if wlen <= room || (cur_w == 0 && wlen <= max) {
                 if let Some(gap) = pending_space {
                     cur.push(if gap.href.is_some() && gap.href == tok.href {
@@ -161,10 +157,13 @@ pub(super) fn wrap_inline(
             } else if cur_w == 0 {
                 // Word longer than an empty line — hard break it.
                 let take = max.max(1);
-                let (chunk, rest) = split_at_cols(word, take);
-                cur.push(tok.span(chunk));
-                owned = rest;
-                word = &owned;
+                let (chunk, rest) = if ascii {
+                    word.split_at(take)
+                } else {
+                    split_at_cols(word, take)
+                };
+                cur.push(tok.span(chunk.to_string()));
+                word = rest;
                 push_line!();
                 pending_space = None;
             } else {

@@ -2,43 +2,35 @@
 //!
 //! A wasm tool module cannot spawn a process or hold stdio pipes. This module
 //! supplies that one privileged primitive: it owns each declared helper as a
-//! stdio child and carries newline-delimited JSON-RPC between the two,
+//! stdio child ([`pipe`]) and carries JSON-RPC lines between the two,
 //! resolving only the bare binary name the manifest declares against the app's
 //! own directory.
 //!
 //! Everything here is deliberately synchronous: sidecar imports run on the
 //! tool's `spawn_blocking` worker thread, and blocking host calls are not
 //! interrupted by the wasm epoch deadline, so each call carries its own
-//! timeout. A child needs no reaping: it reads from a stdin pipe that closes
-//! when this process exits, and stops at EOF.
+//! timeout.
+
+mod pipe;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::constants::envkey::SIDECAR_DIR as ENV_SIDECAR_DIR;
-use crate::constants::sidecar::{DEFAULT_CALL_TIMEOUT, MAX_RESPONSE_BYTES};
+use crate::constants::sidecar::DEFAULT_CALL_TIMEOUT;
 use crate::pathutils::is_bare_file_name;
-use crate::process_tree::ProcessTree;
 
-/// One running helper: the write half plus the reader thread's routing table.
+/// One running helper: the link plus the calls waiting on it.
 struct RunningSidecar {
-    /// The helper and everything it started, killed when this drops.
-    tree: ProcessTree,
-    child: Child,
-    stdin: ChildStdin,
-    /// Waiting `call`s by JSON-RPC id. The reader thread takes the sender; a
-    /// dropped receiver (timed-out call) is harmless.
-    waiters: std::sync::Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
+    link: pipe::Pipe,
+    replies: Replies,
 }
 
-/// Running children keyed by manifest id, so no module can reach another's.
+/// Running helpers keyed by manifest id, so no module can reach another's.
 static CHILDREN: Mutex<Option<HashMap<String, RunningSidecar>>> = Mutex::new(None);
 
 fn with_children<R>(f: impl FnOnce(&mut HashMap<String, RunningSidecar>) -> R) -> R {
@@ -52,6 +44,46 @@ pub struct SidecarSpec {
     pub binary: String,
     pub args: Vec<String>,
     pub default_timeout_ms: Option<u32>,
+}
+
+/// A waiting call's end of its reply; `Err` is why none will come.
+type Waiter = mpsc::Sender<Result<String, String>>;
+
+/// The calls waiting for a reply, by JSON-RPC id. A dropped receiver
+/// (timed-out call) is harmless.
+#[derive(Clone, Default)]
+struct Replies(Arc<Mutex<HashMap<String, Waiter>>>);
+
+impl Replies {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, Waiter>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hand one line from the helper to the call waiting for its id.
+    /// Un-routable lines are logged, not fatal.
+    fn route(&self, line: &str) {
+        let id = serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v.get("id").map(ToString::to_string));
+        let Some(id) = id else {
+            log::debug!("sidecar notification/unparseable line dropped");
+            return;
+        };
+        let waiter = self.waiting().remove(&id);
+        match waiter {
+            // A send error means the caller timed out; drop the line.
+            Some(waiter) => drop(waiter.send(Ok(line.to_owned()))),
+            None => log::debug!("sidecar reply for unknown id {id} dropped"),
+        }
+    }
+
+    /// The link is over: fail every waiting call now instead of at its timeout.
+    fn close(&self, reason: &str) {
+        let waiters: Vec<Waiter> = self.waiting().drain().map(|(_, waiter)| waiter).collect();
+        for waiter in waiters {
+            drop(waiter.send(Err(reason.to_owned())));
+        }
+    }
 }
 
 /// Resolve the helper inside the sidecar directory. A bare file name only:
@@ -78,110 +110,21 @@ pub(super) fn resolve_binary(name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Ensure `module_id`'s helper is running; spawn it on first use. Drops an
-/// exited child so the next call respawns instead of writing to a dead pipe.
+/// Ensure `module_id`'s helper is running; start it on first use. Drops a dead
+/// link so the next call starts a new one instead of writing into it.
 pub fn start(module_id: &str, spec: &SidecarSpec) -> Result<(), String> {
     with_children(|children| {
         if let Some(running) = children.get_mut(module_id) {
-            match running.child.try_wait() {
-                Ok(None) => return Ok(()), // alive
-                _ => {
-                    children.remove(module_id);
-                }
+            if running.link.is_alive() {
+                return Ok(());
             }
+            children.remove(module_id);
         }
-        let path = resolve_binary(&spec.binary)?;
-        let mut cmd = Command::new(&path);
-        cmd.args(&spec.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            // stderr flows into the app's own log stream.
-            .stderr(Stdio::inherit());
-        // Its own process group, so the tree reaches what the helper starts.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("cannot start sidecar {}: {e}", path.display()))?;
-        let tree = ProcessTree::of_std(&child);
-        let stdin = child.stdin.take().ok_or("sidecar stdin unavailable")?;
-        let stdout = child.stdout.take().ok_or("sidecar stdout unavailable")?;
-
-        let waiters: std::sync::Arc<Mutex<HashMap<String, mpsc::Sender<String>>>> =
-            std::sync::Arc::default();
-        let reader_waiters = std::sync::Arc::clone(&waiters);
-        let owner = module_id.to_owned();
-        // One reader per child, demultiplexing stdout lines to waiting calls
-        // by id. Ends at EOF; un-routable lines are logged, not fatal.
-        std::thread::spawn(move || {
-            let mut lines = BufReader::new(stdout);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match read_bounded_line(&mut lines, &mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(e) => {
-                        log::warn!("sidecar[{owner}] stdout: {e}");
-                        break;
-                    }
-                }
-                let trimmed = line.trim_end();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let id = serde_json::from_str::<Value>(trimmed)
-                    .ok()
-                    .and_then(|v| v.get("id").map(ToString::to_string));
-                let Some(id) = id else {
-                    log::debug!("sidecar[{owner}] notification/unparseable line dropped");
-                    continue;
-                };
-                let waiter = {
-                    let mut map = reader_waiters
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    map.remove(&id)
-                };
-                match waiter {
-                    // A send error means the caller timed out; drop the line.
-                    Some(tx) => drop(tx.send(trimmed.to_owned())),
-                    None => log::debug!("sidecar[{owner}] reply for unknown id {id} dropped"),
-                }
-            }
-        });
-
-        children.insert(
-            module_id.to_owned(),
-            RunningSidecar {
-                tree,
-                child,
-                stdin,
-                waiters,
-            },
-        );
+        let replies = Replies::default();
+        let link = pipe::spawn(spec, replies.clone())?;
+        children.insert(module_id.to_owned(), RunningSidecar { link, replies });
         Ok(())
     })
-}
-
-/// `read_line` with a byte ceiling.
-fn read_bounded_line(reader: &mut impl BufRead, line: &mut String) -> Result<usize, String> {
-    let mut total = 0usize;
-    loop {
-        let read = reader
-            .read_line(line)
-            .map_err(|e| format!("read failed: {e}"))?;
-        if read == 0 {
-            return Ok(total);
-        }
-        total += read;
-        if total > MAX_RESPONSE_BYTES {
-            return Err(format!("response line exceeds {MAX_RESPONSE_BYTES} bytes"));
-        }
-        if line.ends_with('\n') {
-            return Ok(total);
-        }
-    }
 }
 
 /// Send one JSON-RPC request and wait for the id-matched response.
@@ -202,21 +145,14 @@ pub fn call(
     with_children(|children| -> Result<(), String> {
         let running = children.get_mut(module_id).ok_or("sidecar not running")?;
         {
-            let mut waiters = running
-                .waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if waiters.contains_key(&id) {
+            let mut waiting = running.replies.waiting();
+            if waiting.contains_key(&id) {
                 return Err(format!("a call with id {id} is already in flight"));
             }
-            waiters.insert(id.clone(), tx);
+            waiting.insert(id.clone(), tx);
         }
-        write_line(running, request).inspect_err(|_| {
-            let mut waiters = running
-                .waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            waiters.remove(&id);
+        running.link.send(request).inspect_err(|_| {
+            running.replies.waiting().remove(&id);
         })
     })?;
 
@@ -226,19 +162,18 @@ pub fn call(
     } else {
         Duration::from_millis(timeout_ms.into())
     };
-    rx.recv_timeout(timeout).map_err(|_| {
+    rx.recv_timeout(timeout).unwrap_or_else(|_| {
         // Give up our slot so a late reply is dropped instead of delivered to
         // a future call reusing the id.
         with_children(|children| {
             if let Some(running) = children.get(module_id) {
-                let mut waiters = running
-                    .waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                waiters.remove(&id);
+                running.replies.waiting().remove(&id);
             }
         });
-        format!("sidecar call timed out after {}ms", timeout.as_millis())
+        Err(format!(
+            "sidecar call timed out after {}ms",
+            timeout.as_millis()
+        ))
     })
 }
 
@@ -249,34 +184,17 @@ pub fn notify(module_id: &str, spec: &SidecarSpec, message: &str) -> Result<(), 
     start(module_id, spec)?;
     with_children(|children| {
         let running = children.get_mut(module_id).ok_or("sidecar not running")?;
-        write_line(running, message)
+        running.link.send(message)
     })
 }
 
-fn write_line(running: &mut RunningSidecar, body: &str) -> Result<(), String> {
-    if body.contains('\n') {
-        return Err("message must be a single line".to_owned());
-    }
-    running
-        .stdin
-        .write_all(body.as_bytes())
-        .and_then(|()| running.stdin.write_all(b"\n"))
-        .and_then(|()| running.stdin.flush())
-        .map_err(|e| format!("write to sidecar failed: {e}"))
-}
-
-/// Stop the module's helper; the next start/call spawns a fresh process.
+/// Stop the module's helper; the next start/call gets a fresh process.
 pub fn stop(module_id: &str) {
-    with_children(|children| {
-        if let Some(mut running) = children.remove(module_id) {
-            // Closing stdin is the polite shutdown; kill covers a child
-            // that ignores EOF, and the tree whatever it started.
-            drop(running.stdin);
-            drop(running.tree);
-            let _ = running.child.kill();
-            let _ = running.child.wait();
-        }
-    });
+    let running = with_children(|children| children.remove(module_id));
+    // Outside the lock: closing waits for the helper to exit.
+    if let Some(running) = running {
+        running.link.close();
+    }
 }
 
 /// `ENV_SIDECAR_DIR` is process-global: every test that sets it holds this lock.
@@ -341,6 +259,19 @@ mod tests {
         assert_eq!(reply, r#"{"id":3}"#);
         stop(module);
         std::env::remove_var(ENV_SIDECAR_DIR);
+    }
+
+    /// A helper that exits fails the waiting call at once, not at its timeout.
+    #[test]
+    #[cfg(unix)]
+    fn a_call_fails_when_the_helper_exits() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        std::env::set_var(ENV_SIDECAR_DIR, "/usr/bin");
+        let spec = spec("true");
+        let err = call("test-module/true", &spec, r#"{"id":1}"#, 0).unwrap_err();
+        stop("test-module/true");
+        std::env::remove_var(ENV_SIDECAR_DIR);
+        assert!(!err.contains("timed out"), "{err}");
     }
 
     /// Stopping a helper also kills what it started.

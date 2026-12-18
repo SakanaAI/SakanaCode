@@ -119,7 +119,8 @@ Include:
 - What remains to be done (clear next steps)
 - Any critical data, examples, or references needed to continue
 
-Be concise, structured, and focused on helping the next LLM seamlessly continue the work.";
+Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+Return only the text summary. Do not call tools or continue the task.";
 
     /// Prefix the compaction summary in the replacement history.
     ///

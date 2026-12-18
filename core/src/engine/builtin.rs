@@ -90,6 +90,7 @@ pub async fn run_turn(
     let mut is_err: bool = false;
     // Off once compaction can't get under the limit, so steps aren't all re-summarized.
     let mut compaction_helps = true;
+    let mut previous_request = None;
 
     loop {
         if cancel.is_cancelled() {
@@ -102,7 +103,15 @@ pub async fn run_turn(
 
         // Checked before every request; a failed compaction ends the turn rather than overflow.
         if compaction_helps && session.over_compact_limit() {
-            match run_compaction(session, id, CompactionReason::Tokens, cancel).await {
+            match run_compaction(
+                session,
+                id,
+                CompactionReason::Tokens,
+                previous_request,
+                cancel,
+            )
+            .await
+            {
                 Ok(_) => compaction_helps = !session.over_compact_limit(),
                 Err(e) => {
                     if !cancel.is_cancelled() {
@@ -113,9 +122,10 @@ pub async fn run_turn(
                 }
             }
         }
+        previous_request = None;
 
         // error is logged automatically, but ignored.
-        let Ok(reply) = session.call_llm(id, cancel).await else {
+        let Ok((reply, sent)) = session.call_llm_with_request(id, cancel).await else {
             is_err = true;
             break;
         };
@@ -132,6 +142,7 @@ pub async fn run_turn(
             // the next loop iteration.
             continue;
         }
+        previous_request = sent;
 
         // Note that there is no guarantee that an LLM will not emit multiple conflicting
         // tool calls at once. To prevent potential conflicts, the system prompt should
@@ -168,8 +179,10 @@ mod tests {
     use super::*;
     use crate::agent::AgentState;
     use crate::client::LlmClient;
+    use crate::constants::agent::{SUMMARIZATION_PROMPT, SUMMARY_PREFIX};
     use crate::protocol::{EventMsg, QueueMessageState};
     use crate::session::client::Submitter;
+    use serde_json::{json, Value};
 
     #[test]
     fn busy_input_prefers_steering_without_entering_queue() {
@@ -512,39 +525,74 @@ mod tests {
         drop(std::fs::remove_dir_all(&cwd));
     }
 
-    /// Tool results over the budget compact mid-turn, before the follow-up request.
-    #[tokio::test]
-    async fn tool_results_over_budget_compact_mid_turn() {
-        use crate::constants::agent::{SUMMARIZATION_PROMPT, SUMMARY_PREFIX};
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, Request};
-
-        let server = MockServer::start().await;
-        let cwd = temp_cwd("mid_turn_compact");
-        let (agent_state, mut event_rx) = AgentState::test_with_cwd_and_event_rx(
-            LlmClient::new_http(server.uri(), "test-key", "test-model"),
-            &cwd,
-        );
-        let session = Session::new("mid-turn".to_owned(), agent_state);
-        let limit = session.compact_limit();
-
-        // Just under the limit; the ~100-token tool result tips it over.
-        let call = serde_json::json!({
+    fn continue_call() -> Value {
+        json!({
             "type": "response.output_item.done",
             "output_index": 0,
             "item": {
                 "type": "function_call",
                 "call_id": "call_1",
                 "name": "continue",
-                "arguments": serde_json::json!({"reason": "x".repeat(400)}).to_string(),
+                "arguments": json!({"reason": "x".repeat(400)}).to_string(),
             },
-        });
+        })
+    }
+
+    // Return the new input between the original request and the summary instruction.
+    fn assert_summary_prefix(requests: &[wiremock::Request]) -> Vec<Value> {
+        let normal = requests[0].body_json::<Value>().unwrap();
+        let mut summary = requests[1].body_json::<Value>().unwrap();
+        for request in requests {
+            assert_eq!(
+                request.headers["x-session-id"],
+                requests[0].headers["x-session-id"]
+            );
+            assert_eq!(
+                request.headers["x-session-affinity"],
+                requests[0].headers["x-session-id"]
+            );
+        }
+        assert_eq!(normal["reasoning"]["effort"], "high");
+        let tools = normal["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["name"] == "read_skill"));
+        let input = summary["input"].as_array_mut().unwrap();
+        assert_eq!(
+            input.pop().unwrap(),
+            json!({"role": "user", "content": SUMMARIZATION_PROMPT})
+        );
+        let extra = input.split_off(normal["input"].as_array().unwrap().len());
+        assert_eq!(summary, normal);
+        extra
+    }
+
+    /// Tool results over the budget compact mid-turn, before the follow-up request.
+    #[tokio::test]
+    async fn tool_results_over_budget_compact_mid_turn() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request};
+
+        let server = MockServer::start().await;
+        let cwd = temp_cwd("mid_turn_compact");
+        let instructions = cwd.join("AGENTS.md");
+        std::fs::write(&instructions, "original project instructions").unwrap();
+        let (tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model")
+            .with_reasoning_effort("high");
+        let agent_state = AgentState::new(client, &cwd).with_event_sender(tx);
+        let session = Session::new("mid-turn", Arc::new(agent_state));
+        let limit = session.compact_limit();
+
+        // Just under the limit; the ~100-token tool result tips it over.
         Mock::given(method("POST"))
             .and(path("/responses"))
             .and(|r: &Request| {
                 !has_user_text(r, SUMMARIZATION_PROMPT) && !has_user_text(r, SUMMARY_PREFIX)
             })
-            .respond_with(sse(&[call], limit - 10))
+            .respond_with(move |_: &Request| {
+                // Running request middleware again would pick up the edit.
+                std::fs::write(&instructions, "updated project instructions").unwrap();
+                sse(&[continue_call()], limit - 10)
+            })
             .up_to_n_times(1)
             .expect(1)
             .mount(&server)
@@ -573,6 +621,24 @@ mod tests {
         .await;
         server.verify().await;
 
+        let requests = server.received_requests().await.unwrap();
+        let extra = assert_summary_prefix(&requests);
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra[0]["type"], "function_call");
+        assert_eq!(extra[1]["type"], "function_call_output");
+        assert!(crate::client::mock::request_has_message_containing(
+            &requests[0],
+            "system",
+            "original project instructions"
+        ));
+        assert!(crate::client::mock::request_has_message_containing(
+            &requests[2],
+            "system",
+            "updated project instructions"
+        ));
+        assert!(has_user_text(&requests[2], "the task is half done"));
+        assert!(!has_user_text(&requests[2], SUMMARIZATION_PROMPT));
+
         let mut events = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
             events.push(event.msg);
@@ -594,6 +660,438 @@ mod tests {
         );
 
         drop(std::fs::remove_dir_all(&cwd));
+    }
+
+    fn image_only_task(session: &Session, width: u32) -> Message {
+        let image = session.cwd().join("shot.png");
+        image::RgbImage::new(width, 1).save(&image).unwrap();
+        let mut task = Message::user("");
+        task.attachments = crate::attachments::keep(
+            session.cwd(),
+            session.id(),
+            vec![crate::attachments::inspect(&image).unwrap()],
+        )
+        .unwrap();
+        task
+    }
+
+    #[tokio::test]
+    async fn image_only_compaction_survives_an_unreadable_image() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/responses"))
+            .respond_with(text_reply("checkpoint"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let (agent, _rx) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let session = Session::new("images", agent);
+        let task = image_only_task(&session, 1);
+        let path =
+            crate::attachments::resolve(cwd.path(), session.id(), &task.attachments[0]).unwrap();
+        session.record(task);
+        // Requests leave the image out, but it is still the user's exchange.
+        std::fs::remove_file(path).unwrap();
+        assert!(run_compaction(
+            &session,
+            "compact",
+            CompactionReason::Tokens,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap());
+        server.verify().await;
+        assert_eq!(
+            session.messages().last().unwrap().content.as_deref(),
+            Some(format!("{SUMMARY_PREFIX}\ncheckpoint").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_retries_mixed_output_without_function_schemas() {
+        use wiremock::{Mock, MockServer, Request};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/responses"))
+            .respond_with(|request: &Request| {
+                if !has_user_text(request, SUMMARIZATION_PROMPT) {
+                    return text_reply("started");
+                }
+                if request.body_json::<Value>().unwrap().get("tools").is_none() {
+                    return text_reply("valid checkpoint");
+                }
+                sse(
+                    &[
+                        json!({"type": "response.output_text.delta", "delta": "not a summary"}),
+                        continue_call(),
+                    ],
+                    10,
+                )
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model")
+            .with_reasoning_effort("high")
+            .with_web_search(false)
+            .with_retry();
+        // A separate e2e test registers this stateful module process-wide.
+        let mut config = crate::project_config::MiddlewareActivation::default();
+        config.set_module_enabled("@test/counter".to_owned(), false);
+        let agent = AgentState::new(client, cwd.path())
+            .with_middleware_activation_config(config)
+            .with_event_sender(tx);
+        let session = Session::new("manual", Arc::new(agent));
+        let cancel = CancellationToken::new();
+        let task = image_only_task(&session, 1);
+        let url =
+            crate::attachments::data_url(cwd.path(), session.id(), &task.attachments[0]).unwrap();
+        session.record(task);
+        session.record(session.call_llm("turn", &cancel).await.unwrap());
+        assert!(
+            run_compaction(&session, "compact", CompactionReason::Manual, None, &cancel)
+                .await
+                .unwrap()
+        );
+        session.emit_turn_complete("compact");
+
+        let requests = server.received_requests().await.unwrap();
+        let extra = assert_summary_prefix(&requests);
+        assert_eq!(
+            session.context_tokens(),
+            crate::session::approx_history_tokens(&session.messages())
+        );
+        assert!(!session.over_compact_limit());
+        assert_eq!(extra, [json!({"role":"assistant", "content":"started"})]);
+        let summary = requests[1].body_json::<Value>().unwrap();
+        let retry = requests[2].body_json::<Value>().unwrap();
+        assert_eq!(
+            summary["input"][1]["content"],
+            json!([{"type":"input_image","image_url":url}])
+        );
+        assert!(retry.get("tools").is_none());
+        assert_eq!(retry["input"], summary["input"]);
+        assert_eq!(
+            session
+                .messages()
+                .iter()
+                .filter(|m| m.role == "user")
+                .count(),
+            1
+        );
+        assert_eq!(
+            session.messages().last().unwrap().content.as_ref().unwrap(),
+            &format!("{SUMMARY_PREFIX}\nvalid checkpoint")
+        );
+        let mut total = 0;
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(
+                event.msg,
+                EventMsg::ToolCallEnd { .. } | EventMsg::WebSearchCall { .. }
+            ));
+            if let EventMsg::TokenUsage {
+                total_input_tokens, ..
+            } = event.msg
+            {
+                total = total_input_tokens;
+            }
+        }
+        assert_eq!(total, 12);
+    }
+
+    #[tokio::test]
+    async fn invalid_compaction_keeps_the_last_exchange() {
+        use wiremock::ResponseTemplate;
+
+        let refusal = json!({"type":"response.refusal.delta", "delta":"declined"});
+        let search = json!({"type":"response.output_item.done", "item":{"type":"web_search_call"}});
+        let overflow = ResponseTemplate::new(400).set_body_string("context_length_exceeded");
+        let call = sse(&[continue_call()], 1);
+        for (response, retry, spend) in [
+            (text_reply("   "), None, (1, 1)),
+            (sse(&[refusal], 1), None, (1, 1)),
+            (sse(&[search], 1), None, (1, 1)),
+            (call.clone(), Some(call), (2, 2)),
+            (overflow.clone(), Some(overflow), (0, 0)),
+        ] {
+            assert_rejected_compaction(response, retry, spend).await;
+        }
+    }
+
+    async fn compact_before_skill(manual: bool) {
+        use wiremock::{Mock, MockServer, Request};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/responses"))
+            .respond_with(|r: &Request| {
+                if has_user_text(r, SUMMARIZATION_PROMPT) {
+                    text_reply("checkpoint")
+                } else {
+                    text_reply("done")
+                }
+            })
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let skill = cwd.path().join(".agents/skills/demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\nunique skill body",
+        )
+        .unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let session = Session::new("skill", Arc::new(AgentState::new(client, cwd.path())));
+        session.record(Message::user("old task"));
+        session.record(Message::assistant("work so far"));
+        session.set_context_tokens(session.compact_limit());
+        let input = UserInputPayload::new("/demo arg").with_is_cmd(true);
+        let cancel = CancellationToken::new();
+        if manual {
+            session.record(Message::user_from_input(&input));
+            assert!(
+                run_compaction(&session, "manual", CompactionReason::Manual, None, &cancel)
+                    .await
+                    .unwrap()
+            );
+            let pending = session.messages().pop().unwrap();
+            assert!(pending.is_cmd);
+            assert_eq!(pending.content.as_deref(), Some("/demo arg"));
+            // Resume the pending command without submitting a second copy.
+            let reply = session.call_llm("turn", &cancel).await.unwrap();
+            let call = reply.tool_calls.as_ref().unwrap()[0].clone();
+            assert_eq!(call.function.name, "read_skill");
+            session.record(reply);
+            session.call_tool("turn", call, &cancel).await.unwrap();
+            session.call_llm("turn", &cancel).await.unwrap();
+        } else {
+            run_turn(&session, "turn", &input, &cancel).await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(has_user_text(&requests[0], SUMMARIZATION_PROMPT));
+        assert!(!has_user_text(&requests[0], "/demo arg"));
+        assert!(!has_tool_result(&requests[0]));
+        assert!(has_user_text(&requests[1], "/demo arg"));
+        let body = requests[1].body_json::<Value>().unwrap();
+        let mut outputs = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output");
+        let output = outputs.next().unwrap()["output"].as_str().unwrap();
+        assert!(output.contains("unique skill body"), "{output}");
+        assert!(outputs.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn automatic_compaction_preserves_pending_skill() {
+        compact_before_skill(false).await;
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_preserves_pending_skill() {
+        compact_before_skill(true).await;
+    }
+
+    #[tokio::test]
+    async fn compaction_cannot_trim_to_an_injected_user() {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/responses"))
+            .respond_with(|r: &Request| {
+                if has_user_text(r, "real exchange") {
+                    ResponseTemplate::new(400).set_body_string("context_length_exceeded")
+                } else {
+                    text_reply("injection only")
+                }
+            })
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let (agent, _rx) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let session = Session::new("injected", agent);
+        session.record(Message::user("real exchange"));
+        session.record(Message::assistant("unfinished work"));
+        let mut carrier = Message::user("image from a tool");
+        carrier.tool_output_attachments.push(Default::default());
+        session.record(carrier);
+        let before = serde_json::to_value(session.messages()).unwrap();
+        let (mut request, _) = session
+            .prepare_model_request("turn", session.messages())
+            .await;
+        // Exactly the tail added by model.user.inject.
+        request.messages.push(Message::user("ephemeral hint"));
+        run_compaction(
+            &session,
+            "compact",
+            CompactionReason::Tokens,
+            Some(request),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(serde_json::to_value(session.messages()).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn compaction_summarizes_rewrites_and_trims_only_matching_exchanges() {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/responses"))
+            .respond_with(|r: &Request| {
+                if has_user_text(r, "real exchange") {
+                    ResponseTemplate::new(400).set_body_string("context_length_exceeded")
+                } else {
+                    text_reply("checkpoint")
+                }
+            })
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let (agent, _rx) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let session = Session::new("rewrite", agent);
+        session.record(Message::user("real exchange"));
+        session.record(Message::assistant("unfinished work"));
+        session.record(Message::user("later exchange"));
+        let before = serde_json::to_value(session.messages()).unwrap();
+        let compact = async |edit: &dyn Fn(&mut Vec<Message>)| {
+            let (mut request, _) = session
+                .prepare_model_request("turn", session.messages())
+                .await;
+            edit(&mut request.messages);
+            let result = run_compaction(
+                &session,
+                "compact",
+                CompactionReason::Tokens,
+                Some(request),
+                &CancellationToken::new(),
+            )
+            .await;
+            (result, server.received_requests().await.unwrap())
+        };
+        let rewrite = |from: &'static str, to: &'static str| {
+            move |messages: &mut Vec<Message>| {
+                let message = messages
+                    .iter_mut()
+                    .find(|m| m.content.as_deref() == Some(from));
+                message.unwrap().content = Some(to.to_owned());
+            }
+        };
+
+        // Middleware left no user exchange: nothing to fold, and raw history is not sent.
+        let hidden = Message::user("real exchange")
+            .with_response_items([json!({"role":"system","content":"system only"})]);
+        for messages in [vec![], vec![Message::system("system only")], vec![hidden]] {
+            let (result, requests) = compact(&|m| *m = messages.clone()).await;
+            assert!(!result.unwrap());
+            assert!(requests.is_empty());
+        }
+        // A rewritten exchange is no trim boundary, so the original one is kept.
+        let (result, requests) = compact(&rewrite("later exchange", "rewritten later")).await;
+        result.unwrap_err();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| has_user_text(r, "rewritten later")));
+        assert!(!requests.iter().any(|r| has_user_text(r, "later exchange")));
+        assert_eq!(serde_json::to_value(session.messages()).unwrap(), before);
+        // The model sees the rewrite; history keeps what the user wrote.
+        let (result, requests) = compact(&rewrite("real exchange", "rewritten first")).await;
+        assert!(result.unwrap());
+        assert!(has_user_text(&requests[2], "rewritten first"));
+        let kept: Vec<_> = session
+            .messages()
+            .into_iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content)
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "real exchange".to_owned(),
+                "later exchange".to_owned(),
+                format!("{SUMMARY_PREFIX}\ncheckpoint")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_compaction_charges_both_attempts_without_resetting_the_budget() {
+        let refusal = json!({"type":"response.refusal.delta", "delta":"declined"});
+        assert_rejected_compaction(
+            sse(&[continue_call()], 100_000),
+            Some(sse(&[refusal], 98_000)),
+            (198_000, 2),
+        )
+        .await;
+    }
+
+    async fn assert_rejected_compaction(
+        first: wiremock::ResponseTemplate,
+        retry: Option<wiremock::ResponseTemplate>,
+        spend: (u64, u64),
+    ) {
+        use wiremock::{Mock, MockServer, Request};
+
+        let server = MockServer::start().await;
+        let attempts = 1 + u64::from(retry.is_some());
+        Mock::given(wiremock::matchers::path("/responses"))
+            .respond_with(move |r: &Request| {
+                if r.body_json::<Value>().unwrap()["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|t| t["type"] == "function"))
+                {
+                    first.clone()
+                } else {
+                    retry.clone().expect("unexpected schema-free retry")
+                }
+            })
+            .expect(attempts)
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let (agent, mut rx) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let session = Session::new("rejected", agent);
+        session.record(Message::user("task"));
+        session.set_context_tokens(session.compact_limit());
+        session.record(Message::assistant("unmeasured reply"));
+        let history = serde_json::to_value(session.messages()).unwrap();
+        let before = session.compaction_tokens();
+        run_compaction(
+            &session,
+            "manual",
+            CompactionReason::Manual,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        session.emit_turn_complete("manual");
+        let EventMsg::TokenUsage {
+            context_tokens,
+            total_input_tokens,
+            total_output_tokens,
+            ..
+        } = rx.try_recv().unwrap().msg
+        else {
+            panic!("missing usage")
+        };
+        assert_eq!(serde_json::to_value(session.messages()).unwrap(), history);
+        assert_eq!((total_input_tokens, total_output_tokens), spend);
+        assert_eq!(context_tokens, session.compact_limit());
+        assert_eq!(session.compaction_tokens(), before);
+        session.record(Message::user("next"));
+        assert!(session.over_compact_limit());
     }
 
     /// An overflow marks the window full, so the next turn compacts first.

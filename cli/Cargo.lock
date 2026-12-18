@@ -2879,6 +2879,7 @@ dependencies = [
  "base64 0.22.1",
  "cap-fs-ext",
  "cap-std",
+ "clap",
  "dirs",
  "either",
  "file-format",

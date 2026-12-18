@@ -77,6 +77,7 @@ hyper = "1.11.1"
 jiff = { version = "1", features = ["serde"] }
 regex = "1"
 open = { version = "5", features = ["shellexecute-on-windows"] }
+clap = { version = "4", features = ["string"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

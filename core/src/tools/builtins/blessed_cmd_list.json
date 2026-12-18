@@ -1,0 +1,781 @@
+[
+  {
+    "cmd": "gh",
+    "rules": [
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "denied",
+          "network": true
+        },
+        "patterns": [
+          {
+            "cmd": "discussion",
+            "allowed_args": [
+              {
+                "cmd": "list",
+                "allowed_args": [
+                  {"id": "state", "long": "state", "short": "s"},
+                  {"id": "category", "long": "category", "short": "c"},
+                  {"id": "label", "long": "label", "short": "l"},
+                  {"id": "author", "long": "author", "short": "A"},
+                  {"id": "search", "long": "search", "short": "S"},
+                  {"id": "answered", "long": "answered", "flag": true},
+                  {"id": "sort", "long": "sort"},
+                  {"id": "order", "long": "order"},
+                  {"id": "limit", "long": "limit", "short": "L"},
+                  {"id": "after", "long": "after"},
+                  {"id": "json", "long": "json"}
+                ]
+              },
+              {
+                "cmd": "view",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "comments", "long": "comments", "short": "c", "flag": true},
+                  {"id": "limit", "long": "limit", "short": "L"},
+                  {"id": "order", "long": "order"},
+                  {"id": "after", "long": "after"},
+                  {"id": "json", "long": "json"}
+                ]
+              }
+            ]
+          },
+          {
+            "cmd": "gist",
+            "allowed_args": [
+              {
+                "cmd": "list",
+                "allowed_args": [
+                  {"id": "limit", "long": "limit", "short": "L"},
+                  {"id": "public", "long": "public", "flag": true},
+                  {"id": "secret", "long": "secret", "flag": true},
+                  {"id": "filter", "long": "filter"}
+                ]
+              },
+              {
+                "cmd": "view",
+                "allowed_args": [
+                  {"id": "gist"},
+                  {"id": "filename", "long": "filename", "short": "f"},
+                  {"id": "files", "long": "files", "flag": true},
+                  {"id": "raw", "long": "raw", "short": "r", "flag": true}
+                ]
+              }
+            ]
+          },
+          {
+            "cmd": "issue",
+            "allowed_args": [
+              {
+                "cmd": "list",
+                "allowed_args": [
+                  {"id": "state", "long": "state", "short": "s"},
+                  {"id": "assignee", "long": "assignee", "short": "a"},
+                  {"id": "author", "long": "author", "short": "A"},
+                  {"id": "app", "long": "app"},
+                  {"id": "label", "long": "label", "short": "l"},
+                  {"id": "milestone", "long": "milestone", "short": "m"},
+                  {"id": "mention", "long": "mention"},
+                  {"id": "search", "long": "search", "short": "S"},
+                  {"id": "type", "long": "type"},
+                  {"id": "limit", "long": "limit", "short": "L"},
+                  {"id": "json", "long": "json"}
+                ]
+              },
+              {"cmd": "status", "allowed_args": [{"id": "json", "long": "json"}]},
+              {
+                "cmd": "view",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "comments", "long": "comments", "short": "c", "flag": true},
+                  {"id": "json", "long": "json"}
+                ]
+              }
+            ]
+          },
+          {
+            "cmd": "pr",
+            "allowed_args": [
+              {
+                "cmd": "checks",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "required", "long": "required", "flag": true},
+                  {"id": "json", "long": "json"}
+                ]
+              },
+              {
+                "cmd": "diff",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "name-only", "long": "name-only", "flag": true},
+                  {"id": "patch", "long": "patch", "flag": true},
+                  {"id": "color", "long": "color"},
+                  {"id": "exclude", "long": "exclude", "short": "e"}
+                ]
+              },
+              {
+                "cmd": "list",
+                "allowed_args": [
+                  {"id": "state", "long": "state", "short": "s"},
+                  {"id": "assignee", "long": "assignee", "short": "a"},
+                  {"id": "author", "long": "author", "short": "A"},
+                  {"id": "app", "long": "app"},
+                  {"id": "base", "long": "base", "short": "B"},
+                  {"id": "head", "long": "head", "short": "H"},
+                  {"id": "draft", "long": "draft", "short": "d", "flag": true},
+                  {"id": "label", "long": "label", "short": "l"},
+                  {"id": "search", "long": "search", "short": "S"},
+                  {"id": "limit", "long": "limit", "short": "L"},
+                  {"id": "json", "long": "json"}
+                ]
+              },
+              {
+                "cmd": "status",
+                "allowed_args": [
+                  {"id": "conflict-status", "long": "conflict-status", "flag": true},
+                  {"id": "json", "long": "json"}
+                ]
+              },
+              {
+                "cmd": "view",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "comments", "long": "comments", "short": "c", "flag": true},
+                  {"id": "json", "long": "json"}
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "workspace",
+          "network": true
+        },
+        "patterns": [
+          {
+            "cmd": "discussion",
+            "allowed_args": [
+              {
+                "cmd": "comment",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "body", "long": "body", "short": "b", "required": true},
+                  {"id": "edit", "long": "edit", "flag": true},
+                  {"id": "delete", "long": "delete", "flag": true},
+                  {"id": "yes", "long": "yes", "flag": true}
+                ]
+              },
+              {
+                "cmd": "create",
+                "allowed_args": [
+                  {"id": "title", "long": "title", "short": "t"},
+                  {"id": "body", "long": "body", "short": "b"},
+                  {"id": "category", "long": "category", "short": "c"},
+                  {"id": "label", "long": "label", "short": "l"}
+                ]
+              },
+              {
+                "cmd": "edit",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "title", "long": "title", "short": "t"},
+                  {"id": "body", "long": "body", "short": "b"},
+                  {"id": "category", "long": "category", "short": "c"},
+                  {"id": "add-label", "long": "add-label"},
+                  {"id": "remove-label", "long": "remove-label"}
+                ]
+              }
+            ]
+          },
+          {
+            "cmd": "gist",
+            "allowed_args": [
+              {
+                "cmd": "clone",
+                "allowed_args": [{"id": "gist", "required": true}, {"id": "directory"}]
+              },
+              {
+                "cmd": "rename",
+                "allowed_args": [
+                  {"id": "gist", "required": true},
+                  {"id": "old", "required": true},
+                  {"id": "new", "required": true}
+                ]
+              }
+            ]
+          },
+          {
+            "cmd": "issue",
+            "allowed_args": [
+              {
+                "cmd": "close",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "comment", "long": "comment", "short": "c"},
+                  {"id": "reason", "long": "reason", "short": "r"},
+                  {"id": "duplicate-of", "long": "duplicate-of"}
+                ]
+              },
+              {
+                "cmd": "comment",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "body", "long": "body", "short": "b", "required": true},
+                  {"id": "edit-last", "long": "edit-last", "flag": true},
+                  {"id": "create-if-none", "long": "create-if-none", "flag": true},
+                  {"id": "delete-last", "long": "delete-last", "flag": true},
+                  {"id": "yes", "long": "yes", "flag": true}
+                ]
+              },
+              {
+                "cmd": "create",
+                "allowed_args": [
+                  {"id": "title", "long": "title", "short": "t"},
+                  {"id": "body", "long": "body", "short": "b"},
+                  {"id": "label", "long": "label", "short": "l"},
+                  {"id": "assignee", "long": "assignee", "short": "a"},
+                  {"id": "milestone", "long": "milestone", "short": "m"},
+                  {"id": "project", "long": "project", "short": "p"},
+                  {"id": "type", "long": "type"},
+                  {"id": "parent", "long": "parent"},
+                  {"id": "blocked-by", "long": "blocked-by"},
+                  {"id": "blocking", "long": "blocking"}
+                ]
+              },
+              {
+                "cmd": "develop",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "name", "long": "name", "short": "n"},
+                  {"id": "base", "long": "base", "short": "b"},
+                  {"id": "checkout", "long": "checkout", "short": "c", "flag": true}
+                ]
+              },
+              {
+                "cmd": "edit",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "title", "long": "title", "short": "t"},
+                  {"id": "body", "long": "body", "short": "b"},
+                  {"id": "add-label", "long": "add-label"},
+                  {"id": "remove-label", "long": "remove-label"},
+                  {"id": "add-assignee", "long": "add-assignee"},
+                  {"id": "remove-assignee", "long": "remove-assignee"},
+                  {"id": "milestone", "long": "milestone", "short": "m"},
+                  {"id": "remove-milestone", "long": "remove-milestone", "flag": true},
+                  {"id": "type", "long": "type"},
+                  {"id": "remove-type", "long": "remove-type", "flag": true},
+                  {"id": "parent", "long": "parent"},
+                  {"id": "remove-parent", "long": "remove-parent", "flag": true},
+                  {"id": "add-project", "long": "add-project"},
+                  {"id": "remove-project", "long": "remove-project"},
+                  {"id": "add-sub-issue", "long": "add-sub-issue"},
+                  {"id": "remove-sub-issue", "long": "remove-sub-issue"},
+                  {"id": "add-blocked-by", "long": "add-blocked-by"},
+                  {"id": "remove-blocked-by", "long": "remove-blocked-by"},
+                  {"id": "add-blocking", "long": "add-blocking"},
+                  {"id": "remove-blocking", "long": "remove-blocking"}
+                ]
+              },
+              {
+                "cmd": "lock",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "reason", "long": "reason", "short": "r"}
+                ]
+              },
+              {"cmd": "pin", "allowed_args": [{"id": "target", "required": true}]},
+              {
+                "cmd": "reopen",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "comment", "long": "comment", "short": "c"}
+                ]
+              },
+              {"cmd": "unlock", "allowed_args": [{"id": "target", "required": true}]},
+              {"cmd": "unpin", "allowed_args": [{"id": "target", "required": true}]}
+            ]
+          },
+          {
+            "cmd": "pr",
+            "allowed_args": [
+              {
+                "cmd": "checkout",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "branch", "long": "branch", "short": "b"},
+                  {"id": "detach", "long": "detach", "flag": true}
+                ]
+              },
+              {
+                "cmd": "close",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "comment", "long": "comment", "short": "c"}
+                ]
+              },
+              {
+                "cmd": "comment",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "body", "long": "body", "short": "b", "required": true},
+                  {"id": "edit-last", "long": "edit-last", "flag": true},
+                  {"id": "create-if-none", "long": "create-if-none", "flag": true},
+                  {"id": "delete-last", "long": "delete-last", "flag": true},
+                  {"id": "yes", "long": "yes", "flag": true}
+                ]
+              },
+              {
+                "cmd": "create",
+                "allowed_args": [
+                  {"id": "title", "long": "title", "short": "t"},
+                  {"id": "body", "long": "body", "short": "b"},
+                  {"id": "base", "long": "base", "short": "B"},
+                  {"id": "head", "long": "head", "short": "H"},
+                  {"id": "draft", "long": "draft", "short": "d", "flag": true},
+                  {"id": "fill", "long": "fill", "short": "f", "flag": true},
+                  {"id": "fill-first", "long": "fill-first", "flag": true},
+                  {"id": "fill-verbose", "long": "fill-verbose", "flag": true},
+                  {"id": "dry-run", "long": "dry-run", "flag": true},
+                  {"id": "label", "long": "label", "short": "l"},
+                  {"id": "assignee", "long": "assignee", "short": "a"},
+                  {"id": "reviewer", "long": "reviewer", "short": "r"},
+                  {"id": "milestone", "long": "milestone", "short": "m"},
+                  {"id": "project", "long": "project", "short": "p"},
+                  {"id": "no-maintainer-edit", "long": "no-maintainer-edit", "flag": true}
+                ]
+              },
+              {
+                "cmd": "edit",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "title", "long": "title", "short": "t"},
+                  {"id": "body", "long": "body", "short": "b"},
+                  {"id": "base", "long": "base", "short": "B"},
+                  {"id": "add-label", "long": "add-label"},
+                  {"id": "remove-label", "long": "remove-label"},
+                  {"id": "add-assignee", "long": "add-assignee"},
+                  {"id": "remove-assignee", "long": "remove-assignee"},
+                  {"id": "add-reviewer", "long": "add-reviewer"},
+                  {"id": "remove-reviewer", "long": "remove-reviewer"},
+                  {"id": "milestone", "long": "milestone", "short": "m"},
+                  {"id": "remove-milestone", "long": "remove-milestone", "flag": true},
+                  {"id": "add-project", "long": "add-project"},
+                  {"id": "remove-project", "long": "remove-project"}
+                ]
+              },
+              {
+                "cmd": "lock",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "reason", "long": "reason", "short": "r"}
+                ]
+              },
+              {
+                "cmd": "merge",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "squash", "long": "squash", "short": "s", "flag": true},
+                  {"id": "rebase", "long": "rebase", "short": "r", "flag": true},
+                  {"id": "merge", "long": "merge", "short": "m", "flag": true},
+                  {"id": "auto", "long": "auto", "flag": true},
+                  {"id": "disable-auto", "long": "disable-auto", "flag": true},
+                  {"id": "body", "long": "body", "short": "b"},
+                  {"id": "subject", "long": "subject", "short": "t"},
+                  {"id": "match-head-commit", "long": "match-head-commit"}
+                ]
+              },
+              {
+                "cmd": "ready",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "undo", "long": "undo", "flag": true}
+                ]
+              },
+              {
+                "cmd": "reopen",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "comment", "long": "comment", "short": "c"}
+                ]
+              },
+              {
+                "cmd": "review",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "approve", "long": "approve", "short": "a", "flag": true},
+                  {"id": "comment", "long": "comment", "short": "c", "flag": true},
+                  {"id": "request-changes", "long": "request-changes", "short": "r", "flag": true},
+                  {"id": "body", "long": "body", "short": "b"}
+                ]
+              },
+              {
+                "cmd": "revert",
+                "allowed_args": [
+                  {"id": "target", "required": true},
+                  {"id": "title", "long": "title", "short": "t"},
+                  {"id": "body", "long": "body", "short": "b"},
+                  {"id": "draft", "long": "draft", "short": "d", "flag": true}
+                ]
+              },
+              {"cmd": "unlock", "allowed_args": [{"id": "target", "required": true}]},
+              {
+                "cmd": "update-branch",
+                "allowed_args": [
+                  {"id": "target"},
+                  {"id": "rebase", "long": "rebase", "flag": true}
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "cmd": "docker",
+    "aliases": ["podman"],
+    "rules": [
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "denied",
+          "network": false
+        },
+        "patterns": [
+          {
+            "cmd": "compose",
+            "allowed_args": [
+              {
+                "cmd": "logs",
+                "allowed_args": [
+                  {"id": "service"},
+                  {"id": "no-color", "long": "no-color", "flag": true},
+                  {"id": "no-log-prefix", "long": "no-log-prefix", "flag": true},
+                  {"id": "since", "long": "since"},
+                  {"id": "tail", "long": "tail", "short": "n"},
+                  {"id": "timestamps", "long": "timestamps", "short": "t", "flag": true},
+                  {"id": "until", "long": "until"}
+                ]
+              },
+              {
+                "cmd": "ps",
+                "allowed_args": [
+                  {"id": "service"},
+                  {"id": "all", "long": "all", "short": "a", "flag": true},
+                  {"id": "format", "long": "format"},
+                  {"id": "status", "long": "status"},
+                  {"id": "quiet", "long": "quiet", "short": "q", "flag": true}
+                ]
+              }
+            ]
+          },
+          {
+            "cmd": "container",
+            "allowed_args": [
+              {
+                "cmd": "logs",
+                "allowed_args": [
+                  {"id": "container", "required": true},
+                  {"id": "details", "long": "details", "flag": true},
+                  {"id": "since", "long": "since"},
+                  {"id": "tail", "long": "tail", "short": "n"},
+                  {"id": "timestamps", "long": "timestamps", "short": "t", "flag": true},
+                  {"id": "until", "long": "until"}
+                ]
+              },
+              {
+                "cmd": "ls",
+                "allowed_args": [
+                  {"id": "all", "long": "all", "short": "a", "flag": true},
+                  {"id": "filter", "long": "filter", "short": "f"},
+                  {"id": "format", "long": "format"},
+                  {"id": "last", "long": "last", "short": "n"},
+                  {"id": "latest", "long": "latest", "short": "l", "flag": true},
+                  {"id": "no-trunc", "long": "no-trunc", "flag": true},
+                  {"id": "quiet", "long": "quiet", "short": "q", "flag": true},
+                  {"id": "size", "long": "size", "short": "s", "flag": true}
+                ]
+              }
+            ]
+          },
+          {"cmd": "diff", "allowed_args": [{"id": "container", "required": true}]},
+          {
+            "cmd": "history",
+            "allowed_args": [
+              {"id": "image", "required": true},
+              {"id": "format", "long": "format"},
+              {"id": "no-trunc", "long": "no-trunc", "flag": true},
+              {"id": "quiet", "long": "quiet", "short": "q", "flag": true}
+            ]
+          },
+          {
+            "cmd": "image",
+            "allowed_args": [
+              {
+                "cmd": "ls",
+                "allowed_args": [
+                  {"id": "repository"},
+                  {"id": "all", "long": "all", "short": "a", "flag": true},
+                  {"id": "digests", "long": "digests", "flag": true},
+                  {"id": "filter", "long": "filter", "short": "f"},
+                  {"id": "format", "long": "format"},
+                  {"id": "no-trunc", "long": "no-trunc", "flag": true},
+                  {"id": "quiet", "long": "quiet", "short": "q", "flag": true}
+                ]
+              }
+            ]
+          },
+          {
+            "cmd": "images",
+            "allowed_args": [
+              {"id": "repository"},
+              {"id": "all", "long": "all", "short": "a", "flag": true},
+              {"id": "digests", "long": "digests", "flag": true},
+              {"id": "filter", "long": "filter", "short": "f"},
+              {"id": "format", "long": "format"},
+              {"id": "no-trunc", "long": "no-trunc", "flag": true},
+              {"id": "quiet", "long": "quiet", "short": "q", "flag": true}
+            ]
+          },
+          {"cmd": "info", "allowed_args": [{"id": "format", "long": "format", "short": "f"}]},
+          {
+            "cmd": "logs",
+            "allowed_args": [
+              {"id": "container", "required": true},
+              {"id": "details", "long": "details", "flag": true},
+              {"id": "since", "long": "since"},
+              {"id": "tail", "long": "tail", "short": "n"},
+              {"id": "timestamps", "long": "timestamps", "short": "t", "flag": true},
+              {"id": "until", "long": "until"}
+            ]
+          },
+          {
+            "cmd": "network",
+            "allowed_args": [
+              {
+                "cmd": "ls",
+                "allowed_args": [
+                  {"id": "filter", "long": "filter", "short": "f"},
+                  {"id": "format", "long": "format"},
+                  {"id": "no-trunc", "long": "no-trunc", "flag": true},
+                  {"id": "quiet", "long": "quiet", "short": "q", "flag": true}
+                ]
+              }
+            ]
+          },
+          {
+            "cmd": "port",
+            "allowed_args": [
+              {"id": "container", "required": true},
+              {"id": "port"}
+            ]
+          },
+          {
+            "cmd": "ps",
+            "allowed_args": [
+              {"id": "all", "long": "all", "short": "a", "flag": true},
+              {"id": "filter", "long": "filter", "short": "f"},
+              {"id": "format", "long": "format"},
+              {"id": "last", "long": "last", "short": "n"},
+              {"id": "latest", "long": "latest", "short": "l", "flag": true},
+              {"id": "no-trunc", "long": "no-trunc", "flag": true},
+              {"id": "quiet", "long": "quiet", "short": "q", "flag": true},
+              {"id": "size", "long": "size", "short": "s", "flag": true}
+            ]
+          },
+          {
+            "cmd": "stats",
+            "allowed_args": [
+              {"id": "container"},
+              {"id": "all", "long": "all", "short": "a", "flag": true},
+              {"id": "format", "long": "format"},
+              {"id": "no-stream", "long": "no-stream", "flag": true, "required": true},
+              {"id": "no-trunc", "long": "no-trunc", "flag": true}
+            ]
+          },
+          {
+            "cmd": "system",
+            "allowed_args": [
+              {
+                "cmd": "df",
+                "allowed_args": [
+                  {"id": "format", "long": "format"},
+                  {"id": "verbose", "long": "verbose", "short": "v", "flag": true}
+                ]
+              }
+            ]
+          },
+          {"cmd": "top", "allowed_args": [{"id": "container", "required": true}]},
+          {"cmd": "version", "allowed_args": [{"id": "format", "long": "format", "short": "f"}]},
+          {
+            "cmd": "volume",
+            "allowed_args": [
+              {
+                "cmd": "ls",
+                "allowed_args": [
+                  {"id": "filter", "long": "filter", "short": "f"},
+                  {"id": "format", "long": "format"},
+                  {"id": "quiet", "long": "quiet", "short": "q", "flag": true}
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "denied",
+          "network": true
+        },
+        "patterns": [
+          {
+            "cmd": "search",
+            "allowed_args": [
+              {"id": "term", "required": true},
+              {"id": "filter", "long": "filter", "short": "f"},
+              {"id": "format", "long": "format"},
+              {"id": "limit", "long": "limit"},
+              {"id": "no-trunc", "long": "no-trunc", "flag": true}
+            ]
+          }
+        ]
+      },
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "workspace",
+          "network": false
+        },
+        "patterns": [
+          {"cmd": "kill", "allowed_args": [
+            {"id": "container", "required": true},
+            {"id": "signal", "long": "signal", "short": "s"}
+          ]},
+          {"cmd": "pause", "allowed_args": [{"id": "container", "required": true}]},
+          {"cmd": "restart", "allowed_args": [
+            {"id": "container", "required": true},
+            {"id": "signal", "long": "signal", "short": "s"},
+            {"id": "timeout", "long": "timeout", "short": "t"}
+          ]},
+          {"cmd": "start", "allowed_args": [{"id": "container", "required": true}]},
+          {"cmd": "stop", "allowed_args": [
+            {"id": "container", "required": true},
+            {"id": "signal", "long": "signal", "short": "s"},
+            {"id": "timeout", "long": "timeout", "short": "t"}
+          ]},
+          {"cmd": "tag", "allowed_args": [
+            {"id": "source", "required": true},
+            {"id": "target", "required": true}
+          ]},
+          {"cmd": "unpause", "allowed_args": [{"id": "container", "required": true}]}
+        ]
+      },
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "workspace",
+          "network": true
+        },
+        "patterns": [
+          {
+            "cmd": "pull",
+            "allowed_args": [
+              {"id": "image", "required": true},
+              {"id": "all-tags", "long": "all-tags", "short": "a", "flag": true},
+              {"id": "platform", "long": "platform"},
+              {"id": "quiet", "long": "quiet", "short": "q", "flag": true}
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "cmd": "git",
+    "rules": [
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "denied",
+          "network": true
+        },
+        "patterns": [
+          {
+            "cmd": "ls-remote",
+            "allowed_args": [
+              {"id": "remote", "required": true},
+              {"id": "heads", "long": "heads", "flag": true},
+              {"id": "tags", "long": "tags", "flag": true},
+              {"id": "refs", "long": "refs", "flag": true}
+            ]
+          }
+        ]
+      },
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "workspace",
+          "network": true
+        },
+        "patterns": [
+          {"cmd": "fetch"},
+          {"cmd": "push"}
+        ]
+      }
+    ]
+  },
+  {
+    "cmd": "ssh",
+    "rules": [
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "denied",
+          "network": false
+        },
+        "patterns": [
+          {
+            "allowed_args": [
+              {"id": "print-config", "short": "G", "flag": true, "required": true},
+              {"id": "host", "required": true}
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "cmd": "ssh-keygen",
+    "rules": [
+      {
+        "capability": {
+          "read": "workspace",
+          "write": "denied",
+          "network": false
+        },
+        "patterns": [
+          {
+            "allowed_args": [
+              {"id": "fingerprint", "short": "l", "flag": true, "required": true},
+              {"id": "file", "short": "f", "required": true},
+              {"id": "hash", "short": "E"}
+            ]
+          },
+          {
+            "allowed_args": [
+              {"id": "find-host", "short": "F", "required": true},
+              {"id": "file", "short": "f"}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]

@@ -615,6 +615,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wrap_inline_long_ascii_preserves_every_column() {
+        let word = "abcdefgh".repeat(3_200);
+        let lines = render_markdown(&word, 80);
+        assert_eq!(lines.len(), 320);
+        assert_fits(&lines, 80);
+        assert_eq!(lines_plain(&lines).concat(), word);
+    }
+
+    #[test]
+    fn wrap_inline_long_link_keeps_indents_and_metadata() {
+        let href = "https://example.com";
+        let spans = parse_inline(&format!("[abcdefghij]({href})"));
+        let first = Indent {
+            spans: vec![Span::raw("> ")],
+            width: 2,
+        };
+        let cont = Indent {
+            spans: vec![Span::raw(" ")],
+            width: 1,
+        };
+        let lines = wrap_inline(&spans, 6, &first, &cont);
+        assert_eq!(lines_plain(&lines), vec!["> abcd", " efghi", " j"]);
+        for line in &lines {
+            let link = &line.spans[1];
+            assert_eq!(split_link(link).1, Some(href));
+            assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
+        }
+    }
+
+    #[test]
+    fn wrap_inline_preserves_nonadditive_unicode_and_overwide_first_glyph() {
+        assert_eq!(lines_plain(&render_markdown("a👩‍💻", 3)), vec!["a👩‍💻"]);
+        assert_eq!(lines_plain(&render_markdown("界á", 1)), vec!["界", "á"]);
+    }
+
     // ── coverage extras ─────────────────────────────────────────────────────
     #[test]
     fn task_list_checkboxes() {

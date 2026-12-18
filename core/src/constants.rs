@@ -561,3 +561,9 @@ pub(crate) mod policy {
     /// excessively long chain.
     pub const MAX_SYMLINK_HOPS: usize = 40;
 }
+
+/// Constants related to platform-dependent sandbox environment
+pub(crate) mod sandbox {
+    #[cfg(target_os = "linux")]
+    pub const DEFAULT_BWRAP_PATH: &str = "/usr/bin/bwrap";
+}

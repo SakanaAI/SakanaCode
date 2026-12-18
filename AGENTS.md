@@ -93,6 +93,13 @@ to understand its broader context. If needed, implementation details can be
 included in the function body. In the function body, focus on the motivation
 and trade-offs rather than explaining how the implementation works.
 
+## Centralize Adjustable Constants and Reuse Utilities
+
+Before implementing something, check `constants.rs` to see whether any 
+constants you plan to add should be defined there.
+Also, check `*utils.rs` to see whether any utility functions you can reuse are
+already defined.
+
 ## Miscellaneous Rust Conventions
 
 - Derive `Clone` and `Debug` whenever practical; deriving them is generally

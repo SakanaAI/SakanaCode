@@ -233,7 +233,7 @@ mod tests {
     async fn workdir_resolves_relative_to_session() {
         let directory = tempfile::tempdir().unwrap();
         let child = directory.path().join("subdir");
-        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
         let args = serde_json::json!({ "command": "(Get-Location).Path", "workdir": "subdir" })
             .to_string();
         let output = powershell(tool_args(

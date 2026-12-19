@@ -203,6 +203,15 @@ macOS では、シェルのサンドボックス化に `/usr/bin/sandbox-exec` �
 
 bubblewrap がインストールされていない、または実行できない場合、Sakana Code は Landlock と seccomp のみにフォールバックし、サンドボックスの保護が弱まります。このモードでは、`.git/hooks`、`.git/config`、`.cargo/config.toml`、`.sakana` などの重要なワークスペース内パスがシェルコマンドによって変更される可能性があります。TUI の起動時に警告が表示されます。
 
+Windows では、シェルコマンドは PowerShell で実行され、Microsoft MXC のサンドボックス内で動作します。Windows 11 24H2 ビルド 26100.9278 以降が必要です。それより古い Windows では、`read-only` と `workspace-write` ではシェルコマンドを実行せず、`full-access` ではサンドボックスなしで実行します。
+
+次のツールは Windows のサンドボックス内では動作しないため、`full-access` で使用してください：
+
+- Git for Windows の bash と MSYS のツール（`sh`、`sed`、`grep`）、WSL、`winget`。`git.exe` は使えます。
+- Windows 資格情報マネージャーに保存されたサインイン（HTTPS の Git リモートや `gh` など）。
+- リンク（ハードリンク、ジャンクション、シンボリックリンク）を作成するツール（`pnpm install` や npm workspaces など）。
+- MSVC コンパイラ（`cl.exe`）。
+
 現在のサンドボックス構成は `sakana doctor` で確認できます。
 
 ---

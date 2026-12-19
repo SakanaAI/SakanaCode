@@ -183,6 +183,9 @@ pub(crate) mod path {
     /// Extension of the `<id>.files` directory that holds a session's attachments.
     pub const SESSION_FILES_SUFFIX: &str = "files";
 
+    /// Subdirectory of [`SAKANA_DIR`] holding completed session relocation records.
+    pub const RELOCATION_SUBDIR: &str = "relocation";
+
     /// File name of the SQLite session index.
     ///
     /// This file lives in the global configuration directory (`$SAKANA_HOME`,
@@ -204,6 +207,12 @@ pub(crate) mod path {
     /// The credentials file; only builds without the `keychain` feature use it.
     #[cfg(not(feature = "keychain"))]
     pub const CREDENTIALS_FILE: &str = "credentials.json";
+
+    /// Subdirectory of the app data directory holding in-progress relocations.
+    pub const RELOCATIONS_SUBDIR: &str = "relocations";
+
+    /// Subdirectory of [`RELOCATIONS_SUBDIR`] holding per-session relocation locks.
+    pub const RELOCATION_LOCKS_SUBDIR: &str = "locks";
 }
 
 /// Limits for the session index and in-memory history.

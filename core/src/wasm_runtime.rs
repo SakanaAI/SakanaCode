@@ -17,11 +17,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
-use wasmtime_wasi::{
-    DirPerms, FilePerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView,
-};
-use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
-use wasmtime_wasi_http::WasiHttpCtx;
+use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use crate::pathutils::resolve_relative;
 
@@ -372,10 +369,10 @@ impl WasiResources {
             let roots: Vec<PathBuf> = preopens.iter().map(|p| p.path.clone()).collect();
             for dir in mountable(&roots) {
                 let writable = preopens.iter().any(|p| p.path == dir && p.writable);
-                let (dir_perms, file_perms) = if writable {
-                    (DirPerms::all(), FilePerms::all())
+                let perms = if writable {
+                    FsPerms::ReadWrite
                 } else {
-                    (DirPerms::READ, FilePerms::READ)
+                    FsPerms::ReadOnly
                 };
                 let guest = dir.to_string_lossy();
 
@@ -387,7 +384,7 @@ impl WasiResources {
                     .filter(|path| !path.is_empty() && *path != guest);
 
                 for guest in std::iter::once(guest.as_ref()).chain(aliases.as_deref()) {
-                    if let Err(error) = builder.preopened_dir(dir, guest, dir_perms, file_perms) {
+                    if let Err(error) = builder.preopened_dir(dir, guest, perms) {
                         log::warn!("module preopen {} failed: {error}", dir.display());
                     }
                 }
@@ -444,7 +441,7 @@ impl WasmLinkConfig {
         linker: &mut Linker<T>,
     ) -> Result<(), wasmtime::Error>
     where
-        T: wasmtime_wasi_http::p2::WasiHttpView + wasmtime_wasi::WasiView,
+        T: WasiHttpView + WasiView,
     {
         if self.wasi {
             wasmtime_wasi::p2::add_to_linker_sync(linker)?;
@@ -460,7 +457,7 @@ impl WasmLinkConfig {
         linker: &mut Linker<T>,
     ) -> Result<(), wasmtime::Error>
     where
-        T: wasmtime_wasi_http::p2::WasiHttpView + wasmtime_wasi::WasiView,
+        T: WasiHttpView + WasiView,
     {
         if self.wasi {
             wasmtime_wasi::p2::add_to_linker_async(linker)?;

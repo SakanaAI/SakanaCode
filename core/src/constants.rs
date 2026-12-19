@@ -233,6 +233,8 @@ pub(crate) mod session_store {
 ///
 /// Each value applies when the module manifest omits the corresponding limit.
 pub(crate) mod wasm_runtime {
+    use std::time::Duration;
+
     /// Default memory limit of one Wasm instance, in MiB.
     pub const MEMORY_MB: u64 = 32;
 
@@ -241,6 +243,12 @@ pub(crate) mod wasm_runtime {
 
     /// Default time limit of one Wasm call, in milliseconds.
     pub const TIMEOUT_MS: u64 = 5000;
+
+    /// Default for each `wasi:http` timeout (connect, first byte, between
+    /// bytes) that a module's request leaves unset.
+    ///
+    /// Matches Wasmtime's own default.
+    pub const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 }
 
 /// Names of environment variables read by Sakana Code.

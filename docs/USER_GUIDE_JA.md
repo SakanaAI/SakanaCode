@@ -321,6 +321,10 @@ Sakana Code は、ユーザー共通およびプロジェクト個別で、手�
 | `[runtime.middleware_activation]` | `enabled` | boolean | `true` | プロジェクト | ワークスペース内の全ミドルウェアのマスター切り替え。`false` に設定するとこのプロジェクトでのすべてのミドルウェアの実行を停止します。 |
 | `[runtime.middleware_activation.modules]` | `"<module-id>"` | boolean | `true`（オプトアウト） | プロジェクト | プロジェクト内でのミドルウェアモジュールごとの有効化。未指定のモジュールは有効なまま維持され、特定のモジュールを `false` で無効化できます。 |
 
+### 任意のペルソナ／永続メモリプラグイン
+
+このリポジトリには、独立したユーザーミドルウェア [`plugins/persona_memory`](../plugins/persona_memory/README_JA.md) を追加しています。ビルドしてインストールすると、`/persona`・`/remember`・`/forget` で `<workspace>/PERSONA.md` のプロジェクト情報を管理できます。ユーザー共通プロファイル `~/.sakana/persona.md` も読み込み、付属の `persona-memory-manage` ヘルパーから編集できます。会話から自動で記憶を作ることはなく、プロジェクトファイルの編集には現在の権限モードが適用されます。保存内容はモデルリクエストに含まれるため、秘密情報や機微な個人情報を保存しないでください。ビルド・インストール方法はプラグインの README を参照してください。
+
 ### 設定例
 
 #### グローバル設定例（`~/.sakana/config.toml`）

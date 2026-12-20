@@ -203,6 +203,8 @@ Bubblewrap (`/usr/bin/bwrap`) is required to provide the workspace-write protect
 
 If bubblewrap is unavailable or cannot run, Sakana Code falls back to Landlock and seccomp with reduced sandbox protection. In this mode, sensitive workspace paths such as `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` may be modified by shell commands. A warning is displayed in the TUI at startup.
 
+On WSL, a Linux command can start Windows programs, which run outside the sandbox. Sakana Code therefore uses bubblewrap in every mode except `full-access` to hide WSL's interop sockets (`/run/WSL`) from shell commands, so they cannot start Windows programs such as `cmd.exe`. There is no fallback on WSL: if bubblewrap is unavailable or cannot run, shell commands are refused outside `full-access`.
+
 Run `sakana doctor` to check the active sandbox configuration.
 
 ---

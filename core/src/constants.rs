@@ -574,4 +574,12 @@ pub(crate) mod policy {
 pub(crate) mod sandbox {
     #[cfg(target_os = "linux")]
     pub const DEFAULT_BWRAP_PATH: &str = "/usr/bin/bwrap";
+
+    /// Where WSL keeps the sockets that start Windows programs.
+    #[cfg(target_os = "linux")]
+    pub const WSL_INTEROP_DIR: &str = "/run/WSL";
+
+    /// Variables WSL sets for starting Windows programs.
+    #[cfg(target_os = "linux")]
+    pub const WSL_INTEROP_ENVS: &[&str] = &["WSL_INTEROP", "WSLENV"];
 }

@@ -30,12 +30,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::process::Command;
 
 use super::{seccomp, ENTERS, INNER_STEP};
-use crate::constants::sandbox::DEFAULT_BWRAP_PATH;
+use crate::constants::sandbox::{DEFAULT_BWRAP_PATH, WSL_INTEROP_DIR, WSL_INTEROP_ENVS};
 use crate::policy::Policy;
 use crate::providers;
 
 /// Probe whether bwrap works; return the reason if it is unusable here.
-///
 ///
 /// # Returns
 ///
@@ -169,6 +168,7 @@ fn unusable(version: &[u8], help: &[u8]) -> Option<String> {
 pub fn confine(
     policy: &Policy,
     cwd: &Path,
+    interop: Option<&Path>,
     ruleset: OwnedFd,
     program: &str,
 ) -> io::Result<Command> {
@@ -185,14 +185,8 @@ pub fn confine(
     launch.args(["--unshare-user", "--cap-drop", "ALL", "--die-with-parent"]);
     launch.arg("--chdir").arg(cwd);
 
-    let (mounts, mut held) = mounts(policy)?;
+    let (mounts, mut held) = mounts(policy, interop)?;
     launch.args(mounts);
-
-    // WSL exposes Windows process interop through a socket under /run/WSL.
-    // Mount a dummy temp dir on it to hide it from the shell.
-    if Path::new("/run/WSL").is_dir() {
-        launch.args(["--tmpfs", "/run/WSL"]);
-    }
 
     if !policy.allows_network() {
         let filter = seccomp::network_filter().map_err(|err| io::Error::other(err.to_string()))?;
@@ -204,7 +198,7 @@ pub fn confine(
     // can be replaced (an update, or the agent when a writable root holds
     // it), and the step runs before Landlock confines anything.
     let image = File::open("/proc/self/exe")?;
-    let environment = inherited(remove_env_for_wsl_interop(std::env::vars_os()))?;
+    let environment = inherited(std::env::vars_os())?;
     launch
         .arg(format!("/proc/self/fd/{}", image.as_raw_fd()))
         .arg(INNER_STEP)
@@ -232,8 +226,9 @@ pub fn confine(
 /// Serialize environment variables for the inner process.
 ///
 /// `variables` as the inner step reads them: `NAME=value` entries, each ended
-/// by a NUL, without the API keys `sandbox::command` withholds. In a file that
-/// exists in memory only: on the command line any user could read them.
+/// by a NUL, without the API keys `sandbox::command` withholds and without
+/// WSL's interop variables. In a file that exists in memory only: on the
+/// command line any user could read them.
 fn inherited<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> io::Result<File> {
     // SAFETY: the name is a C string, and nothing else owns the descriptor.
     let fd = unsafe { libc::memfd_create(c"environment".as_ptr(), libc::MFD_CLOEXEC) };
@@ -242,10 +237,12 @@ fn inherited<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> io::Resu
     }
     // SAFETY: as above.
     let mut file = unsafe { File::from_raw_fd(fd) };
-    let withheld = providers::api_key_envs();
+    let api_keys = providers::api_key_envs();
     let mut entries = Vec::new();
     for (name, value) in variables {
-        if !withheld.iter().any(|key| name == key.as_str()) {
+        let withheld = api_keys.iter().any(|key| name == key.as_str())
+            || WSL_INTEROP_ENVS.iter().any(|key| name == *key);
+        if !withheld {
             entries.extend([name.as_bytes(), b"=", value.as_bytes(), &[0]].concat());
         }
     }
@@ -253,15 +250,24 @@ fn inherited<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> io::Resu
     Ok(file)
 }
 
-/// Remove WSL variables that expose Windows process interop.
-fn remove_env_for_wsl_interop<I>(variables: I) -> impl Iterator<Item = (OsString, OsString)>
-where
-    I: Iterator<Item = (OsString, OsString)>,
-{
-    variables.filter(|(name, _)| {
-        name.as_os_str() != std::ffi::OsStr::new("WSL_INTEROP")
-            && name.as_os_str() != std::ffi::OsStr::new("WSLENV")
-    })
+/// The folder of WSL's interop sockets, or `None` on a host without one.
+///
+/// # Errors
+///
+/// The folder could not be looked up, which is no answer.
+pub(super) fn interop_dir() -> io::Result<Option<PathBuf>> {
+    // Tests name the folder here, or nothing for a host that is not WSL.
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("SAKANACODE_TEST_WSL_INTEROP") {
+        return Ok((!dir.is_empty()).then(|| PathBuf::from(dir)));
+    }
+    let dir = Path::new(WSL_INTEROP_DIR);
+    // Not `is_dir`: it reads a failed lookup as a host that is not WSL.
+    match std::fs::metadata(dir) {
+        Ok(found) => Ok(found.is_dir().then(|| dir.to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", dir.display()))),
+    }
 }
 
 /// One mount: `args` act on `at`. Mounts are emitted by `at`, parent first,
@@ -315,7 +321,12 @@ impl Mount {
 /// The mount arguments enforcing `policy`'s write rules, and the descriptors
 /// they name. An open that fails stops the command: a trap file under a
 /// folder the agent made unsearchable must not go unmounted.
-pub(super) fn mounts(policy: &Policy) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
+///
+/// `interop`, WSL's folder of interop sockets, is covered by an empty folder.
+pub(super) fn mounts(
+    policy: &Policy,
+    interop: Option<&Path>,
+) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
     let everywhere = [PathBuf::from("/")];
     let writable = policy.writable_paths();
     let writable = held(writable.as_deref().unwrap_or(&everywhere))?;
@@ -366,6 +377,11 @@ pub(super) fn mounts(policy: &Policy) -> io::Result<(Vec<OsString>, Vec<OwnedFd>
     for mount in mounts {
         args.extend(mount.args);
         sources.extend(mount.source);
+    }
+    // Last, so no root at or above it (`/` under full access) brings the
+    // sockets back.
+    if let Some(interop) = interop {
+        args.extend(["--tmpfs".into(), interop.into()]);
     }
     Ok((args, sources))
 }
@@ -419,6 +435,7 @@ fn piped(filter: &[seccompiler::sock_filter]) -> io::Result<PipeReader> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::io::{Read as _, Seek as _};
     use std::os::unix::fs::symlink;
 
@@ -437,7 +454,7 @@ mod tests {
     /// The arguments as one line, each descriptor number as `FD`. Whatever
     /// the layout, nothing writable lies inside what a trap name leads to.
     fn line(policy: &Policy) -> String {
-        let (args, _sources) = mounts(policy).unwrap();
+        let (args, _sources) = mounts(policy, None).unwrap();
         let mut words: Vec<String> = args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -525,7 +542,7 @@ mod tests {
         let (_dir, ws, _outside) = tree();
         let closed = std::fs::Permissions::from_mode(0o000);
         std::fs::set_permissions(ws.join(".git"), closed).unwrap();
-        let planned = mounts(&Policy::workspace_write([ws.clone()]));
+        let planned = mounts(&Policy::workspace_write([ws.clone()]), None);
         let open = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(ws.join(".git"), open).unwrap();
         // Root opens the folder all the same, and plans the trap.
@@ -617,6 +634,26 @@ mod tests {
         }
     }
 
+    /// Whatever the policy mounts, and a root can be the folder itself.
+    #[test]
+    fn the_wsl_interop_folder_is_covered_last_under_every_policy() {
+        let (_dir, ws, interop) = tree();
+        let nothing = Policy::full_access().allow_network(false);
+        for policy in [
+            Policy::read_only([ws.clone()]),
+            Policy::workspace_write([ws.clone()]),
+            Policy::workspace_write([ws, interop.clone()]),
+            nothing,
+        ] {
+            let (args, _sources) = mounts(&policy, Some(&interop)).unwrap();
+            let last = &args[args.len() - 2..];
+            assert_eq!(last, [OsStr::new("--tmpfs"), interop.as_os_str()]);
+            let (without, _sources) = mounts(&policy, None).unwrap();
+            assert_eq!(without.len(), args.len() - 2);
+            assert!(!without.contains(&"--tmpfs".into()), "{without:?}");
+        }
+    }
+
     #[test]
     fn wsl_interop_variables_are_not_inherited() {
         let variables = [
@@ -627,7 +664,7 @@ mod tests {
             (OsString::from("WSLENV"), OsString::from("FOO/p")),
             (OsString::from("KEEP"), OsString::from("value")),
         ];
-        let mut environment = inherited(remove_env_for_wsl_interop(variables.into_iter())).unwrap();
+        let mut environment = inherited(variables.into_iter()).unwrap();
         environment.rewind().unwrap();
         let mut entries = Vec::new();
         environment.read_to_end(&mut entries).unwrap();

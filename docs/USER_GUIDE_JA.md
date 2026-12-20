@@ -203,6 +203,8 @@ macOS では、シェルのサンドボックス化に `/usr/bin/sandbox-exec` �
 
 bubblewrap がインストールされていない、または実行できない場合、Sakana Code は Landlock と seccomp のみにフォールバックし、サンドボックスの保護が弱まります。このモードでは、`.git/hooks`、`.git/config`、`.cargo/config.toml`、`.sakana` などの重要なワークスペース内パスがシェルコマンドによって変更される可能性があります。TUI の起動時に警告が表示されます。
 
+WSL では、Linux のコマンドから Windows プログラムを起動でき、起動されたプログラムはサンドボックスの外で動作します。そのため Sakana Code は、`full-access` 以外のすべてのモードで bubblewrap を使用して WSL の相互運用ソケット（`/run/WSL`）をシェルコマンドから隠し、`cmd.exe` などの Windows プログラムを起動できないようにします。WSL ではフォールバックはありません。bubblewrap がインストールされていない、または実行できない場合、`full-access` 以外ではシェルコマンドの実行が拒否されます。
+
 現在のサンドボックス構成は `sakana doctor` で確認できます。
 
 ---

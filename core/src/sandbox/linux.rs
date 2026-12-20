@@ -1,12 +1,18 @@
 //! Linux backend: the policy's path rules as Landlock filesystem rules plus a
-//! seccomp network filter. Where the policy has trap files, the mounts of
-//! `bwrap` go around both.
+//! seccomp network filter. Where the policy has trap files, or the host is
+//! WSL, the mounts of `bwrap` go around both.
 //!
 //! Landlock cannot subtract from a grant, so it cannot keep
 //! `Policy::protected_paths` (the trap files inside writable roots) read-only.
 //! A mount can: `bwrap` binds each one read-only inside a private mount
 //! namespace. Where the host's `bwrap` cannot do that, the command runs on
 //! Landlock alone and can write the trap files: [`warning`] says so.
+//!
+//! On WSL a command starts Windows programs through the interop sockets
+//! under `/run/WSL`, and a Windows program runs outside every rule of the
+//! policy. Landlock does not govern connecting to a socket, so only a mount
+//! over the folder takes them out of reach: every confined command runs under
+//! `bwrap` there, and none runs where `bwrap` cannot.
 //!
 //! Landlock is installed by the process it confines, and bars that process
 //! from mounting. So it comes after `bwrap`: `bwrap` starts this program again
@@ -32,7 +38,7 @@ use std::io::{self, Read as _, Seek as _};
 use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
@@ -51,17 +57,48 @@ const INNER_STEP: &str = "--sandbox-inner-step";
 /// would run its own `main` there instead.
 static ENTERS: AtomicBool = AtomicBool::new(false);
 
-/// Why the trap files of `policy` go without the mounts of `bwrap` in this
-/// launch, where it has some and they do.
-fn exposed(policy: &Policy) -> io::Result<Option<String>> {
-    if policy.protected_paths().is_empty() {
-        return Ok(None);
-    }
-    bwrap::unusable_here()
+/// What confines a command on this host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Backend {
+    /// Landlock and seccomp, which hold every rule of the policy.
+    Landlock,
+    /// The mounts of `bwrap` around both, covering WSL's interop folder.
+    Bwrap(Option<PathBuf>),
+    /// Landlock and seccomp with writable trap files, and why not `bwrap`.
+    Exposed(String),
+    /// No command runs, and why.
+    Refused(String),
 }
 
-/// What `policy` asks for and this host's sandbox does not give: no shell at
-/// all without Landlock, and writable trap files without `bwrap`.
+/// Choose what confines a command under `policy` in this launch.
+///
+/// # Errors
+///
+/// The lookup of WSL's interop folder or the probe of `bwrap` failed.
+fn backend(policy: &Policy) -> io::Result<Backend> {
+    // An unrestricted policy runs unconfined, Windows programs included.
+    let interop = if policy.is_unrestricted() {
+        None
+    } else {
+        bwrap::interop_dir()?
+    };
+    if policy.protected_paths().is_empty() && interop.is_none() {
+        return Ok(Backend::Landlock);
+    }
+    Ok(match bwrap::unusable_here()? {
+        None => Backend::Bwrap(interop),
+        // Landlock alone would leave the interop sockets in reach.
+        Some(why) if interop.is_some() => Backend::Refused(format!(
+            "{why}, and on WSL only its mounts keep Windows programs out of reach"
+        )),
+        Some(why) => Backend::Exposed(why),
+    })
+}
+
+/// What `policy` asks for and this host's sandbox does not give.
+///
+/// No shell at all without Landlock, or on WSL without `bwrap`; elsewhere,
+/// writable trap files without `bwrap`.
 pub fn warning(policy: &Policy) -> Option<Warning> {
     if policy.is_unrestricted() {
         return None;
@@ -69,8 +106,10 @@ pub fn warning(policy: &Policy) -> Option<Warning> {
     if let Err(e) = landlock::check() {
         return Some(Warning::NoShell(format!("{e:#}")));
     }
-    match exposed(policy) {
-        Ok(why) => why.map(Warning::Weak),
+    match backend(policy) {
+        Ok(Backend::Landlock | Backend::Bwrap(_)) => None,
+        Ok(Backend::Exposed(why)) => Some(Warning::Weak(why)),
+        Ok(Backend::Refused(why)) => Some(Warning::NoShell(why)),
         Err(e) => Some(Warning::NoShell(format!("cannot check the sandbox: {e}"))),
     }
 }
@@ -78,15 +117,14 @@ pub fn warning(policy: &Policy) -> Option<Warning> {
 /// The backend confining `policy` on this kernel, or why it cannot.
 pub fn name(policy: &Policy) -> anyhow::Result<String> {
     let release = landlock::check()?;
-    Ok(match exposed(policy).context("cannot check the sandbox")? {
-        Some(why) => format!(
+    Ok(match backend(policy).context("cannot check the sandbox")? {
+        Backend::Landlock => format!("Landlock + seccomp (kernel {release})"),
+        Backend::Bwrap(_) => format!("bubblewrap + Landlock + seccomp (kernel {release})"),
+        Backend::Exposed(why) => format!(
             "Landlock + seccomp (kernel {release}); {}",
             Warning::Weak(why)
         ),
-        None if policy.protected_paths().is_empty() => {
-            format!("Landlock + seccomp (kernel {release})")
-        }
-        None => format!("bubblewrap + Landlock + seccomp (kernel {release})"),
+        Backend::Refused(why) => anyhow::bail!(why),
     })
 }
 
@@ -98,14 +136,20 @@ pub fn confine(
     program: &str,
 ) -> anyhow::Result<Command> {
     let ruleset = landlock::ruleset(policy, home)?;
-    let exposed = exposed(policy).context("refusing to run: cannot check the sandbox")?;
-    if policy.protected_paths().is_empty() || exposed.is_some() {
-        return landlocked(policy, ruleset, program);
+    match backend(policy).context("refusing to run: cannot check the sandbox")? {
+        Backend::Landlock | Backend::Exposed(_) => landlocked(policy, ruleset, program),
+        Backend::Bwrap(interop) => {
+            // No descriptor: this kernel has no Landlock, and nothing would
+            // be enforced.
+            let ruleset =
+                Option::<OwnedFd>::from(ruleset).context("no Landlock ruleset was made")?;
+            bwrap::confine(policy, cwd, interop.as_deref(), ruleset, program)
+                .context("refusing to run: cannot build the sandbox")
+        }
+        Backend::Refused(why) => {
+            anyhow::bail!("refusing to run unsandboxed: {why} (use Full Access to run unconfined)")
+        }
     }
-    // No descriptor: this kernel has no Landlock, and nothing would be enforced.
-    let ruleset = Option::<OwnedFd>::from(ruleset).context("no Landlock ruleset was made")?;
-    bwrap::confine(policy, cwd, ruleset, program)
-        .context("refusing to run: cannot build the sandbox")
 }
 
 /// `program` under `ruleset`, applied by the child right before `exec`.

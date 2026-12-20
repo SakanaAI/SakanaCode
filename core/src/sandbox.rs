@@ -180,6 +180,14 @@ mod tests {
 
     use super::*;
 
+    /// Set to test a host without `bwrap`.
+    #[cfg(target_os = "linux")]
+    const NO_BWRAP: &str = "SAKANACODE_TEST_NO_BWRAP";
+
+    /// Names the folder standing in for WSL's interop sockets; empty for none.
+    #[cfg(target_os = "linux")]
+    const WSL_INTEROP: &str = "SAKANACODE_TEST_WSL_INTEROP";
+
     /// A workspace under home, since temp is always writable.
     pub(super) fn workspace() -> tempfile::TempDir {
         tempfile::Builder::new()
@@ -756,10 +764,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_host_without_bwrap_runs_on_landlock_alone_and_warns() {
-        const NO_BWRAP: &str = "SAKANACODE_TEST_NO_BWRAP";
         let ws = workspace();
         std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        // As a host that is not WSL: WSL has no such fallback.
+        if std::env::var_os(WSL_INTEROP).is_none() {
+            return again_with(&[(WSL_INTEROP, "")]).await;
+        }
         // A host that has `bwrap`: once more, as one that has none.
         let Some(warning) = warning(&policy) else {
             assert_eq!(std::env::var_os(NO_BWRAP), None);
@@ -783,6 +794,81 @@ mod tests {
         // Nothing to warn of where the policy has no trap files.
         let read_only = Policy::read_only([ws.path().to_owned()]);
         assert_eq!(super::warning(&read_only), None);
+    }
+
+    /// The policies that confine a command, with and without trap files.
+    #[cfg(target_os = "linux")]
+    fn confining(ws: &Path) -> [Policy; 3] {
+        [
+            Policy::read_only([ws.to_owned()]),
+            Policy::workspace_write([ws.to_owned()]),
+            Policy::full_access().allow_network(false),
+        ]
+    }
+
+    /// The sockets that start Windows programs are hidden under every policy.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn on_wsl_no_confined_command_reaches_the_interop_sockets() {
+        let ws = workspace();
+        let Some(interop) = std::env::var_os(WSL_INTEROP) else {
+            // Without a usable `bwrap` the host refuses instead: the next test.
+            if warning(&Policy::workspace_write([ws.path().to_owned()])).is_some() {
+                return;
+            }
+            let interop = workspace();
+            std::fs::write(interop.path().join("1_interop"), "").unwrap();
+            let interop = interop.path().to_str().unwrap();
+            let socket = format!("{interop}/1_interop");
+            return again_with(&[(WSL_INTEROP, interop), ("WSL_INTEROP", &socket)]).await;
+        };
+        let interop = Path::new(&interop);
+        let script = format!(
+            "ls -A {} && echo \"${{WSL_INTEROP-unset}}\"",
+            interop.display()
+        );
+        for policy in confining(ws.path()) {
+            assert_eq!(warning(&policy), None);
+            let backend = backend(&policy, ws.path()).await.unwrap();
+            assert!(backend.starts_with("bubblewrap + Landlock"), "{backend}");
+            let out = run(&policy, ws.path(), &script).await;
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "unset\n", "{out:?}");
+        }
+        // Full access confines nothing, and keeps Windows programs.
+        let backend = backend(&Policy::full_access(), ws.path()).await.unwrap();
+        assert!(!backend.contains("bubblewrap"), "{backend}");
+        let out = run(&Policy::full_access(), ws.path(), &script).await;
+        let socket = interop.join("1_interop");
+        let reached = format!("1_interop\n{}\n", socket.display());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), reached, "{out:?}");
+    }
+
+    /// Landlock alone leaves the sockets in reach, so WSL has no fallback.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn on_wsl_a_host_without_bwrap_refuses_confined_commands() {
+        let ws = workspace();
+        if std::env::var_os(NO_BWRAP).is_none() {
+            let interop = ws.path().to_str().unwrap();
+            return again_with(&[(NO_BWRAP, "1"), (WSL_INTEROP, interop)]).await;
+        }
+        for policy in confining(ws.path()) {
+            let Some(Warning::NoShell(why)) = warning(&policy) else {
+                panic!("{:?}", warning(&policy));
+            };
+            assert!(why.starts_with("/usr/bin/bwrap "), "{why}");
+            assert!(why.contains("WSL"), "{why}");
+            let refused = command(&policy, ws.path(), "bash").unwrap_err();
+            assert!(format!("{refused:#}").contains(&why), "{refused:#}");
+            let unavailable = backend(&policy, ws.path()).await.unwrap_err();
+            assert!(format!("{unavailable:#}").contains(&why), "{unavailable:#}");
+        }
+        // Full access needs no `bwrap`, here as on any host.
+        assert_eq!(warning(&Policy::full_access()), None);
+        let backend = backend(&Policy::full_access(), ws.path()).await.unwrap();
+        assert!(!backend.contains("bubblewrap"), "{backend}");
+        let out = run(&Policy::full_access(), ws.path(), "true").await;
+        assert!(out.status.success(), "{out:?}");
     }
 
     /// A host program can replace a trap file while a command runs (Git

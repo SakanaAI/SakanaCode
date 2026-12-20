@@ -225,23 +225,27 @@ pub fn spawn_bare(
     allow_network: bool,
     store: Arc<SessionStore>,
 ) -> Result<Conversation> {
-    let tools = global_config_path()
+    let mut tools = global_config_path()
         .map(|path| ToolActivation::load(&path))
         .transpose()?
         .unwrap_or_default();
-    let modules = &[
+    let allowed = [
         "@std/fs",
         "@std/apply-patch",
         "@std/edit-file",
         "@std/shell",
         "@std/powershell",
     ];
+    for module in sakanacode_core::tools::catalog::tool_modules(&tools) {
+        if module.source.is_some() || !allowed.contains(&module.id.as_str()) {
+            tools.set_module_enabled(module.id, false);
+        }
+    }
     let state = AgentState::new(client, cwd)
         .with_middleware_activation_config(MiddlewareActivation {
             enabled: false,
             ..Default::default()
         })
-        .with_bundled_tools(modules)
         .with_ui_kind(&UiKind::Cli)
         .with_policy(policy_for(mode, cwd, allow_network))
         .with_tool_activation(&tools)

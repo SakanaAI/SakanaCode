@@ -85,16 +85,6 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
-    pub(crate) fn bundled(module_ids: &[&str]) -> Self {
-        let mut reg = Self::default();
-        register_builtin_tools(&mut reg);
-        super::wasm::register_embedded_tools(&mut reg);
-        for entries in reg.all_tools.values_mut() {
-            entries.retain(|entry| module_ids.contains(&entry.module.id()));
-        }
-        reg
-    }
-
     /// Specs of the tools `activation` and `services` enable, in name order.
     pub fn specs<'a>(
         &'a self,

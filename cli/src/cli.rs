@@ -58,7 +58,7 @@ pub struct Cli {
     pub no_web_search: bool,
 
     /// Run exec or -p with a minimal prompt and only shell and file tools.
-    /// Skip all middleware, external plugins, repository instructions and web search.
+    /// Disable middleware, external tools, repository instructions and web search.
     #[arg(long, global = true)]
     pub bare: bool,
 

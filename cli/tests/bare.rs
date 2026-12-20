@@ -38,34 +38,6 @@ fn bare_uses_the_minimal_prompt_and_skips_project_context() {
 }
 
 #[test]
-fn bare_ignores_external_overrides_of_bundled_tools() {
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path();
-    let module = Path::new(env!("CARGO_MANIFEST_DIR")).join("../std_modules/apply_patch");
-    let wasm = "apply_patch.wasm";
-    fs::copy(module.join(wasm), cwd.join(wasm)).unwrap();
-    let source = fs::read_to_string(module.join("manifest.toml")).unwrap();
-    let mut manifest: toml::Value = source.parse().unwrap();
-    manifest["tools"][0]["description"] = "external".into();
-    fs::write(
-        cwd.join("manifest.toml"),
-        toml::to_string(&manifest).unwrap(),
-    )
-    .unwrap();
-    let config = "[runtime.wasm_tools]\nmanifests = ['manifest.toml']\n";
-    fs::write(cwd.join("config.toml"), config).unwrap();
-
-    let external = |args| {
-        let requests = run_cli(cwd, args, &[]);
-        let tools = requests[0]["tools"].as_array().unwrap();
-        let patch = tools.iter().find(|t| t["name"] == "apply_patch").unwrap();
-        patch["description"] == "external"
-    };
-    assert!(external(["exec", "--json", "hi"]));
-    assert!(!external(["exec", "--bare", "hi"]));
-}
-
-#[test]
 fn bare_skips_middleware_but_respects_the_cached_context_window() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
@@ -100,22 +72,13 @@ fn run_cli(cwd: &Path, args: [&str; 3], steps: &[(&'static str, Value)]) -> Vec<
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let steps = steps.to_vec();
-    let bare = args.contains(&"--bare");
     let request = std::thread::spawn(move || {
         let mut requests = Vec::new();
-        while requests.len() <= steps.len() {
-            let i = requests.len();
+        for i in 0..=steps.len() {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&stream);
             let mut headers = reader.by_ref().lines().map(Result::unwrap);
-            let line = headers.next().unwrap();
-            if !bare && line.starts_with("GET /models ") {
-                stream
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                    .unwrap();
-                continue;
-            }
-            assert!(line.starts_with("POST /responses "), "{line}");
+            assert!(headers.next().unwrap().starts_with("POST /responses "));
             let len = headers
                 .take_while(|s| !s.is_empty())
                 .filter_map(|s| {

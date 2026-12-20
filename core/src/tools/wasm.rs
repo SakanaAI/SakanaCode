@@ -1010,15 +1010,6 @@ pub fn discover_wasm_tool_modules() -> Vec<DiscoveredWasmToolModule> {
     found
 }
 
-pub(super) fn register_embedded_tools(r: &mut ToolRegistry) {
-    for embedded in crate::std_modules::TOOLS {
-        match WasmTool::load_embedded(embedded) {
-            Ok(tool) => register_module_tools(r, Arc::new(tool)),
-            Err(e) => log::warn!("skipping embedded wasm tool module: {e:#}"),
-        }
-    }
-}
-
 /// Register every embedded and discovered wasm tool module, enabled or not.
 ///
 /// A wasm module's id is its manifest `name`; the user toggles it by id under
@@ -1026,7 +1017,12 @@ pub(super) fn register_embedded_tools(r: &mut ToolRegistry) {
 /// module whose manifest fails to load or whose component fails to compile is
 /// skipped with a warning; the catalog still lists it with the error.
 pub fn register_wasm_tools(r: &mut ToolRegistry) {
-    register_embedded_tools(r);
+    for embedded in crate::std_modules::TOOLS {
+        match WasmTool::load_embedded(embedded) {
+            Ok(tool) => register_module_tools(r, Arc::new(tool)),
+            Err(e) => log::warn!("skipping embedded wasm tool module: {e:#}"),
+        }
+    }
     for discovered in discover_wasm_tool_modules() {
         let manifest = match discovered.manifest {
             Ok(manifest) => manifest,

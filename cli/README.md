@@ -91,11 +91,12 @@ only shell and file tools, including `apply_patch` and `edit_file`. All middlewa
 is disabled. Tools can overwrite files without reading them first, and tool
 results use the host's context window limit without the additional 40 KB cap.
 
-Bare mode skips external plugins, repository instructions, skills, subagents,
+Bare mode disables external tools and skips repository instructions, skills, subagents,
 web search, saved model preferences and network model discovery. It uses the
 built-in engine and reads the selected model's context window from the local
 catalog when available. Authentication, sandbox and network settings, tool
-restrictions and session logging still apply.
+restrictions and session logging still apply. The shared registry still discovers
+and compiles installed tool modules at startup.
 
 ```sh
 # Direct prompt

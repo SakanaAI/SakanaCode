@@ -43,7 +43,7 @@ use schema::{outcome_word, turn_failed};
 
 /// Headless run options.
 pub struct Options {
-    /// Use the bundled base prompt, shell and file tools only.
+    /// Use a minimal prompt and only shell and file tools, without middleware.
     pub bare: bool,
     /// Emit codex-aligned JSON Lines instead of human text.
     pub json: bool,

@@ -3,7 +3,6 @@
 use super::errors::{ModuleLoadError, ModuleLoadReport};
 use super::MiddlewareImpl;
 use crate::project_config::{wasm_middleware_dir, ComponentParametersConfig};
-use crate::wasm_runtime::WasmManifest;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
@@ -174,34 +173,11 @@ impl Default for MiddlewareRegistry {
     }
 }
 
-static REGISTRY: OnceLock<RwLock<MiddlewareRegistry>> = OnceLock::new();
-
-/// Install only the requested bundled middleware, with manifest defaults.
-pub fn init_embedded_middlewares(ids: &[&str]) -> anyhow::Result<()> {
-    let mut registry = MiddlewareRegistry::new();
-    for embedded in crate::std_modules::MIDDLEWARE {
-        let manifest = embedded.manifest().map_err(anyhow::Error::msg)?;
-        if ids.contains(&manifest.name()) {
-            let imp = super::wasm::Impl::embedded(manifest, embedded.wasm())
-                .map_err(anyhow::Error::msg)?;
-            registry.entries.push(imp.into());
-        }
-    }
-    for id in ids {
-        anyhow::ensure!(
-            registry.contains_id(id),
-            "unknown embedded middleware: {id}"
-        );
-    }
-    REGISTRY
-        .set(RwLock::new(registry))
-        .map_err(|_| anyhow::anyhow!("middleware registry already initialized"))
-}
-
 /// Compilation is process-wide because a component is independent of project
 /// activation. Per-project switches and per-session state stay in
 /// [`super::runtime::MiddlewareHost`].
 pub(super) fn shared() -> &'static RwLock<MiddlewareRegistry> {
+    static REGISTRY: OnceLock<RwLock<MiddlewareRegistry>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(MiddlewareRegistry::default()))
 }
 

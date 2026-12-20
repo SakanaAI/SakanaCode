@@ -86,9 +86,11 @@ them on code you trust. For untrusted code, use an isolated CI runner without
 access to sensitive credentials and with restricted network access.
 `--deny-network` limits shell commands, not Sakana Code's own model connection.
 
-`sakana exec --bare "…"` and `sakana --bare -p` use the bundled base prompt and
-shell and file tools, including `apply_patch` and `edit_file`. They keep the
-bundled read-before-write guard and tool output limit at their default settings.
+`sakana exec --bare "…"` and `sakana --bare -p` use a minimal prompt and
+only shell and file tools, including `apply_patch` and `edit_file`. All middleware
+is disabled. Tools can overwrite files without reading them first, and tool
+results use the host's context window limit without the additional 40 KB cap.
+
 Bare mode skips external plugins, repository instructions, skills, subagents,
 web search, saved model preferences and network model discovery. It uses the
 built-in engine and reads the selected model's context window from the local
@@ -112,7 +114,7 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
 | Flag | Description |
 | --- | --- |
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (shorthand for `exec`) |
-| `--bare` | Run `exec` or `-p` with the bundled base prompt, shell and file tools only |
+| `--bare` | Run `exec` or `-p` with a minimal prompt, shell and file tools only, and no middleware |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Working directory for the session |
 | `--model <NAME>` | Override the model for this run (over `SAKANA_MODEL`) |
 | `--effort <NAME>` | Override reasoning effort (`high`, `xhigh`; over `SAKANA_REASONING_EFFORT`) |

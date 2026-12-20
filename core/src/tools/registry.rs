@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use super::builtins::register_builtin_tools;
 use super::tooldefs::ToolImpl;
@@ -85,6 +85,16 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    pub(crate) fn bundled(module_ids: &[&str]) -> Self {
+        let mut reg = Self::default();
+        register_builtin_tools(&mut reg);
+        super::wasm::register_embedded_tools(&mut reg);
+        for entries in reg.all_tools.values_mut() {
+            entries.retain(|entry| module_ids.contains(&entry.module.id()));
+        }
+        reg
+    }
+
     /// Specs of the tools `activation` and `services` enable, in name order.
     pub fn specs<'a>(
         &'a self,
@@ -173,37 +183,27 @@ fn enabled_entry<'a>(
         .find(|entry| entry.is_enabled(activation, services))
 }
 
-/// Built once per process. Each agent filters it by its own activation.
-static ROOT_REGISTRY: OnceLock<Mutex<ToolRegistry>> = OnceLock::new();
-
-/// Register only the named bundled modules without discovering external tools.
-pub fn init_builtin_only_registry(module_ids: &[&str]) -> anyhow::Result<()> {
+/// The process-wide registry: every builtin and wasm tool module.
+///
+/// Built once, on first use. Toggling a module or service never rebuilds it;
+/// each agent filters it by its own activation instead. Wasm modules
+/// installed on disk after the first use are therefore not picked up until
+/// the process restarts.
+static ROOT_REGISTRY: LazyLock<Mutex<ToolRegistry>> = LazyLock::new(|| {
     let mut reg = ToolRegistry::default();
     register_builtin_tools(&mut reg);
-    super::wasm::register_embedded_tools(&mut reg);
-    for entries in reg.all_tools.values_mut() {
-        entries.retain(|entry| module_ids.contains(&entry.module.id()));
-    }
-    ROOT_REGISTRY
-        .set(Mutex::new(reg))
-        .map_err(|_| anyhow::anyhow!("tool registry already initialized"))
-}
+    // Skips a broken wasm module with a warning; the catalog shows the error.
+    register_wasm_tools(&mut reg);
+    Mutex::new(reg)
+});
 
-/// Lock the process-wide registry, defaulting to all builtin and Wasm modules.
+/// Lock the process-wide registry of every tool module.
 ///
 /// Hold the guard only briefly: never across an `.await`.
 pub(crate) fn root_registry() -> MutexGuard<'static, ToolRegistry> {
     // The registry is only mutated by plain inserts, so a panic elsewhere
     // while holding the lock cannot leave it half-updated in a harmful way.
-    ROOT_REGISTRY
-        .get_or_init(|| {
-            let mut reg = ToolRegistry::default();
-            register_builtin_tools(&mut reg);
-            register_wasm_tools(&mut reg);
-            Mutex::new(reg)
-        })
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    ROOT_REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -341,7 +341,6 @@ mod tests {
         continue_off.set_module_enabled("@std/continue".to_owned(), false);
 
         let reg = root_registry();
-        assert!(init_builtin_only_registry(&[]).is_err());
         assert!(names(&reg, &ToolActivation::default()).contains(&"continue".to_owned()));
         assert!(!names(&reg, &continue_off).contains(&"continue".to_owned()));
     }

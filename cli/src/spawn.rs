@@ -218,7 +218,6 @@ pub fn spawn(
     Conversation::spawn_unchecked(agent_state(client, cwd, mode, allow_network, engine, store))
 }
 
-/// Headless only. This invocation owns the process-wide tool registry.
 pub fn spawn_bare(
     client: LlmClient,
     cwd: &Path,
@@ -230,19 +229,19 @@ pub fn spawn_bare(
         .map(|path| ToolActivation::load(&path))
         .transpose()?
         .unwrap_or_default();
-    sakanacode_core::tools::registry::init_builtin_only_registry(&[
+    let modules = &[
         "@std/fs",
         "@std/apply-patch",
         "@std/edit-file",
         "@std/shell",
         "@std/powershell",
-    ])?;
-    sakanacode_core::middleware::init_embedded_middlewares(&[
-        "@std/base-system-prompt",
-        "@std/read-before-write",
-        "@std/output-limit",
-    ])?;
-    let state = AgentState::new_with_middleware(client, cwd, &MiddlewareActivation::default())
+    ];
+    let state = AgentState::new(client, cwd)
+        .with_middleware_activation_config(MiddlewareActivation {
+            enabled: false,
+            ..Default::default()
+        })
+        .with_bundled_tools(modules)
         .with_ui_kind(&UiKind::Cli)
         .with_policy(policy_for(mode, cwd, allow_network))
         .with_tool_activation(&tools)

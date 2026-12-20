@@ -37,7 +37,7 @@ name = "edit_file"
 description = """
 Choosing among the file tools: use `edit_file` to change part of an existing file in place. Use `write_file` only for a new file or a full rewrite, never to change part of one. If another in-place editing tool is offered beside this one, they are equivalent — use whichever you prefer.
 
-Read the relevant code before editing it. This tool verifies the old text and normally does not require a registered `read_file` call. Replacing an existing file in full is refused unless this session has read or written it: read it with `read_file` first.
+Read the relevant code before editing it. This tool verifies the old text and normally does not require a registered `read_file` call. Before replacing an existing file in full, read it with `read_file` first.
 
 Performs exact string replacement in a file.
 

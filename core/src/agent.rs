@@ -30,7 +30,7 @@ use crate::protocol::{Event, EventMsg, UserInputPayload};
 use crate::session::store::SessionStore;
 use crate::session::Session;
 use crate::tools::capability::ToolCapability;
-use crate::tools::registry::root_registry;
+use crate::tools::registry::{root_registry, ToolRegistry};
 use crate::tools::tooldefs::{ToolArgs, ToolOutput};
 
 /// Identify the source of a message waiting in an agent's mailbox.
@@ -209,7 +209,9 @@ pub struct AgentState {
     client: LlmClient,
     /// System prompts
     system_prompts: Arc<[Message]>,
-    /// Which tool modules of the shared registry this agent may see and call.
+    /// When set, use these tools instead of the shared registry.
+    bundled_tools: Option<Arc<ToolRegistry>>,
+    /// Which tool modules this agent may see and call.
     tool_activation: ToolActivation,
     /// Which services of those modules are on.
     tool_services: ToolServiceActivation,
@@ -256,6 +258,7 @@ impl AgentState {
             agent_id: generate_random_agent_id(basename),
             client: self.client.clone(),
             system_prompts: Arc::clone(&self.system_prompts),
+            bundled_tools: self.bundled_tools.clone(),
             tool_activation: self.tool_activation.clone(),
             tool_services: self.tool_services.clone(),
             cwd: self.cwd.clone(),
@@ -277,21 +280,18 @@ impl AgentState {
     /// Create an agent with the default tool activation; see
     /// [`Self::with_tool_activation`] to choose another.
     pub fn new(client: LlmClient, cwd: &Path) -> Self {
-        Self::new_with_middleware(client, cwd, &middleware_config_from_cwd(cwd))
-    }
-
-    /// Use explicit middleware activation without reading project configuration.
-    pub fn new_with_middleware(
-        client: LlmClient,
-        cwd: &Path,
-        config: &MiddlewareActivation,
-    ) -> Self {
         let (tx_event, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let middleware_host = Arc::new(MiddlewareHost::from_config(client.clone(), cwd, config));
+        let middleware_config = middleware_config_from_cwd(cwd);
+        let middleware_host = Arc::new(MiddlewareHost::from_config(
+            client.clone(),
+            cwd,
+            &middleware_config,
+        ));
         Self {
             agent_id: generate_random_agent_id("root"),
             client,
             system_prompts: Arc::from([Message::system(DEFAULT_SYSTEM_PROMPT)]),
+            bundled_tools: None,
             tool_activation: ToolActivation::default(),
             tool_services: ToolServiceActivation::default(),
             cwd: cwd.to_path_buf(),
@@ -335,6 +335,7 @@ impl AgentState {
                 agent_id: generate_random_agent_id("test"),
                 client,
                 system_prompts: Arc::from(vec![Message::system(DEFAULT_SYSTEM_PROMPT)]),
+                bundled_tools: None,
                 tool_activation: ToolActivation::default(),
                 tool_services: ToolServiceActivation::default(),
                 cwd,
@@ -371,6 +372,7 @@ impl AgentState {
                 agent_id: generate_random_agent_id("test"),
                 client,
                 system_prompts: Arc::from(vec![Message::system(DEFAULT_SYSTEM_PROMPT)]),
+                bundled_tools: None,
                 tool_activation: ToolActivation::default(),
                 tool_services: ToolServiceActivation::default(),
                 cwd: cwd.to_path_buf(),
@@ -435,6 +437,12 @@ impl AgentState {
 
     pub fn with_policy(mut self, policy: Policy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Limit this agent to the named bundled modules without discovering external tools.
+    pub fn with_bundled_tools(mut self, module_ids: &[&str]) -> Self {
+        self.bundled_tools = Some(Arc::new(ToolRegistry::bundled(module_ids)));
         self
     }
 
@@ -582,20 +590,27 @@ impl AgentState {
         Ok(())
     }
 
+    fn with_registry<T>(&self, f: impl FnOnce(&ToolRegistry) -> T) -> T {
+        match &self.bundled_tools {
+            Some(registry) => f(registry),
+            None => f(&root_registry()),
+        }
+    }
+
     /// Specs of the tools this agent's activation enables.
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        // this needs copy because root_registry is a mutex and can be invalidated.
-        root_registry()
-            .specs(&self.tool_activation, &self.tool_services)
-            .cloned()
-            .collect()
+        self.with_registry(|reg| {
+            reg.specs(&self.tool_activation, &self.tool_services)
+                .cloned()
+                .collect()
+        })
     }
 
     /// Returns what kind of ops does this tool with `name` may perform.
     ///
     /// Empty for a tool this agent cannot call.
     pub fn declared_tool_capabilities(&self, name: &str) -> Vec<ToolCapability> {
-        root_registry().declared_for(name, &self.tool_activation, &self.tool_services)
+        self.with_registry(|reg| reg.declared_for(name, &self.tool_activation, &self.tool_services))
     }
 
     pub const fn policy(&self) -> &Policy {
@@ -620,7 +635,8 @@ impl AgentState {
         // Checked here, not only when listing specs: the model may still name
         // a tool that is off (from older history, or by guessing), and a
         // default-off module must stay uncallable.
-        let tool = root_registry().get_impl(name, &self.tool_activation, &self.tool_services);
+        let tool = self
+            .with_registry(|reg| reg.get_impl(name, &self.tool_activation, &self.tool_services));
         let Some(tool) = tool else {
             anyhow::bail!("unknown tool: {name}")
         };
@@ -1038,6 +1054,14 @@ mod tests {
             .dispatch_tool("continue", "{}", &CancellationToken::new(), "s")
             .await
             .expect_err("a disabled tool must not run");
+        assert!(format!("{err:#}").contains("unknown tool"), "{err:#}");
+
+        let bundled =
+            AgentState::new(LlmClient::new_null(), Path::new("")).with_bundled_tools(&["@std/fs"]);
+        let err = Arc::new(bundled)
+            .dispatch_tool("continue", "{}", &CancellationToken::new(), "s")
+            .await
+            .expect_err("a tool outside the selected modules must not run");
         assert!(format!("{err:#}").contains("unknown tool"), "{err:#}");
 
         let other = AgentState::test_default(LlmClient::new_null());

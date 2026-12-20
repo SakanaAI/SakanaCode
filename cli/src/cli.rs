@@ -57,9 +57,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_web_search: bool,
 
-    /// Run exec or -p with the bundled base prompt, shell and file tools only.
-    /// Keep the read-before-write guard and output limit. Skip external plugins,
-    /// repository instructions, skills and web search.
+    /// Run exec or -p with a minimal prompt and only shell and file tools.
+    /// Skip all middleware, external plugins, repository instructions and web search.
     #[arg(long, global = true)]
     pub bare: bool,
 

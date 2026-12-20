@@ -78,7 +78,7 @@ async fn run(args: Cli) -> Result<()> {
             .and_then(|config| config.web_search)
             .unwrap_or(true);
     let (saved, listed) = if args.bare {
-        model_catalog::init_without_cache()?;
+        // Use the catalog for context limits only.
         (prefs::ModelPrefs::default(), Vec::new())
     } else {
         (prefs::load(), model_catalog::model_ids())

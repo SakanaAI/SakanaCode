@@ -38,7 +38,7 @@ fn bare_keeps_the_base_prompt_and_editors_but_skips_project_context() {
 }
 
 #[test]
-fn bare_guards_overwrites_and_limits_output_independently_of_the_model_cache() {
+fn bare_guards_overwrites_and_respects_the_cached_context_window() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path();
     let file = cwd.join("example.txt");
@@ -63,14 +63,14 @@ fn bare_guards_overwrites_and_limits_output_independently_of_the_model_cache() {
         assert!(read.contains("start\n") && read.contains("end\n"));
         assert!(read.len() <= 40_000);
         assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
-        read.to_owned()
+        read.len()
     };
-    let uncached = run();
-    // A smaller cached context window would truncate the result a second time.
+    assert!(run() > 32_768);
+    // A smaller cached context window further limits the tool result.
     let model = json!({"id": sakanacode_core::client::DEFAULT_MODEL, "context_window": 32768});
     let cache = json!({"providers": [{"id": "sakana", "models": [model]}]});
     fs::write(cwd.join("models.json"), cache.to_string()).unwrap();
-    assert!(run() == uncached);
+    assert!(run() <= 32_768);
 }
 
 fn run_bare(cwd: &Path, args: [&str; 3], steps: &[(&'static str, Value)]) -> Vec<Value> {

@@ -90,9 +90,10 @@ access to sensitive credentials and with restricted network access.
 shell and file tools, including `apply_patch` and `edit_file`. They keep the
 bundled read-before-write guard and tool output limit at their default settings.
 Bare mode skips external plugins, repository instructions, skills, subagents,
-web search, saved model preferences, model discovery and the local model cache.
-It uses the built-in engine and fallback context limits. Authentication, sandbox
-and network settings, tool restrictions and session logging still apply.
+web search, saved model preferences and network model discovery. It uses the
+built-in engine and reads the selected model's context window from the local
+catalog when available. Authentication, sandbox and network settings, tool
+restrictions and session logging still apply.
 
 ```sh
 # Direct prompt

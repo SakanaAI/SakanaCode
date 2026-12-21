@@ -262,6 +262,11 @@ impl sakanacode::engine::host::Host for HostState {
                 }
             }
         }
+        // An engine records its opening input with the turn's first call, so
+        // the queued inputs that join the turn can only follow it from here.
+        if !cancel.is_cancelled() {
+            self.session.steer_queued_inputs(&submission_id);
+        }
         let result = self.session.call_llm(&submission_id, &cancel).await;
         if cancel.is_cancelled() {
             return r#"{"type": "cancelled"}"#.to_owned();

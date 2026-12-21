@@ -747,6 +747,84 @@ enabled = true
     }
 
     #[tokio::test]
+    async fn one_interrupt_delivers_every_steered_follow_up() {
+        init_test_logger();
+        let server = MockServer::start().await;
+        // Interrupted before it answers.
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(|request: &Request| request_has_exact_user_messages(request, &["initial"]))
+            .respond_with(completion_response("first").set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(|request: &Request| {
+                request_has_exact_user_messages(request, &["initial", "follow one", "follow two"])
+            })
+            .respond_with(completion_response("second"))
+            .expect(1)
+            .named("one request carrying both follow-ups")
+            .mount(&server)
+            .await;
+
+        let cwd_guard = tempfile::tempdir().unwrap();
+        let agent_state = AgentState::default_with_client(LlmClient::new_http(
+            server.uri(),
+            "test-key",
+            "test-model",
+        ))
+        .with_cwd(cwd_guard.path());
+        let mut conversation = Conversation::spawn_unchecked(agent_state);
+        let submitter = conversation.submitter();
+        submitter.user_input("initial");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for (client_message_id, text) in [("follow-1", "follow one"), ("follow-2", "follow two")] {
+            submitter.user_input_with_options(
+                text,
+                UserInputOptions {
+                    client_message_id: client_message_id.to_owned(),
+                    try_steering: true,
+                    ..Default::default()
+                },
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        submitter.interrupt();
+
+        let mut queue_states = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = conversation.next_event().await.unwrap();
+                if let EventMsg::QueueMessageState {
+                    client_message_id,
+                    state,
+                } = event.msg
+                {
+                    queue_states.push((client_message_id, state));
+                } else if matches!(event.msg, EventMsg::TurnComplete) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the follow-up turn should complete");
+
+        assert_eq!(
+            queue_states,
+            vec![
+                ("follow-1".to_owned(), QueueMessageState::Steering),
+                ("follow-2".to_owned(), QueueMessageState::Steering),
+                ("follow-1".to_owned(), QueueMessageState::Queued),
+                ("follow-2".to_owned(), QueueMessageState::Queued),
+                ("follow-1".to_owned(), QueueMessageState::Submitted),
+                ("follow-2".to_owned(), QueueMessageState::Steering),
+                ("follow-2".to_owned(), QueueMessageState::Steered),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn promoted_steering_input_is_injected_into_next_model_call() {
         init_test_logger();
         let server = MockServer::start().await;

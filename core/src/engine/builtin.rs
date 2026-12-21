@@ -86,6 +86,10 @@ pub async fn run_turn(
 ) {
     session.begin_turn(id, input.text()).await;
     session.record(Message::user_from_input(input));
+    // Ahead of the first compaction check, so the budget counts them.
+    if !cancel.is_cancelled() {
+        session.steer_queued_inputs(id);
+    }
 
     let mut is_err: bool = false;
     // Off once compaction can't get under the limit, so steps aren't all re-summarized.

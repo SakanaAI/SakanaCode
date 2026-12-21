@@ -26,6 +26,8 @@ pub struct UserInputOptions {
     /// Caller-owned message id used to correlate queued/steering state changes.
     pub client_message_id: String,
     /// Try steering into the active turn; queue if its mailbox has closed.
+    /// An input queued that way, or left unread by that turn, is read by the
+    /// next turn that starts while it leads the queue.
     /// Has no effect when idle (older queued input still takes priority).
     pub try_steering: bool,
     /// Is special command

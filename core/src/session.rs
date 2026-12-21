@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -164,6 +164,9 @@ pub struct Session {
     queue: Mutex<Vec<Submission>>,
     /// `client_message_id`s already accepted, so a resent input runs once.
     accepted: Mutex<VecDeque<String>>,
+    /// Whether the running turn has yet to read the queued inputs that prefer
+    /// steering; set when it starts and cleared once it has read them.
+    steer_queue_pending: AtomicBool,
     /// Middleware-driven autonomy: the accepted continuation slot, the
     /// consecutive-turn ceiling, and the running turn's provenance.
     autonomy: Autonomy,
@@ -192,6 +195,7 @@ impl Session {
             submitter: None,
             queue: Mutex::new(Vec::new()),
             accepted: Mutex::new(VecDeque::new()),
+            steer_queue_pending: AtomicBool::new(false),
             autonomy: Autonomy::new(),
             agent_state,
         };
@@ -263,6 +267,7 @@ impl Session {
             submitter: None,
             queue: Mutex::new(Vec::new()),
             accepted: Mutex::new(VecDeque::new()),
+            steer_queue_pending: AtomicBool::new(false),
             autonomy: Autonomy::new(),
             agent_state,
         };
@@ -492,6 +497,9 @@ impl Session {
             if self.is_busy() || self.queue.lock().unwrap().is_empty() {
                 return Some(submission);
             }
+            // The preference is for the turn active at submission; idle, the
+            // input waits behind the older ones for a turn of its own.
+            *input = input.clone().with_try_steering(false);
             self.enqueue_submission(submission);
             return self.pop_queue();
         }
@@ -598,7 +606,8 @@ impl Session {
             .try_push_mail(
                 MailType::Steering {
                     submission_id: queue[index].id.clone(),
-                    input: input.clone(),
+                    // Still steered if this turn ends before reading it.
+                    input: input.clone().with_try_steering(true),
                 },
                 Message::user_from_input(input),
             )
@@ -627,7 +636,11 @@ impl Session {
         let Some((submission_id, input)) = self.agent_state.take_steering(client_message_id) else {
             return;
         };
-        queue.push(Submission::new(submission_id, input));
+        // Deferred by the user: a starting turn must not steer it.
+        queue.push(Submission::new(
+            submission_id,
+            input.with_try_steering(false),
+        ));
         self.persist_queue(&queue);
         drop(queue);
         self.emit(
@@ -637,6 +650,69 @@ impl Session {
                 state: QueueMessageState::Queued,
             },
         );
+    }
+
+    /// Read the leading queued inputs that prefer steering into this turn.
+    ///
+    /// Call it once the turn's opening input is recorded; only the first call
+    /// of a turn reads the queue. It stops at the first input without that
+    /// preference, and at a command, which opens a turn of its own.
+    pub(crate) fn steer_queued_inputs(&self, event_id: &str) {
+        if !self.steer_queue_pending.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        // A command is expanded only while it is the last message.
+        if self
+            .history
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|message| message.role == "user" && message.is_cmd)
+        {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        let count = queue
+            .iter()
+            .take_while(|submission| {
+                matches!(
+                    &submission.op,
+                    Op::UserInput(input) if input.try_steering() && !input.is_cmd()
+                )
+            })
+            .count();
+        if count == 0 {
+            return;
+        }
+        let mut steered = Vec::new();
+        for submission in queue.drain(..count) {
+            if let Op::UserInput(input) = submission.op {
+                self.record(Message::user_from_input(&input));
+                if !input.client_message_id().is_empty() {
+                    steered.push((submission.id, input.client_message_id().to_owned()));
+                }
+            }
+        }
+        // Recorded before the queue shrinks on disk: a crash in between
+        // repeats an input on resume instead of losing it.
+        self.persist_queue(&queue);
+        drop(queue);
+        for (submission_id, client_message_id) in steered {
+            self.emit(
+                &submission_id,
+                EventMsg::QueueMessageState {
+                    client_message_id: client_message_id.clone(),
+                    state: QueueMessageState::Steering,
+                },
+            );
+            self.emit(
+                event_id,
+                EventMsg::QueueMessageState {
+                    client_message_id,
+                    state: QueueMessageState::Steered,
+                },
+            );
+        }
     }
 
     /// Drain all agent mail into the conversation history.
@@ -1016,6 +1092,7 @@ impl Session {
     /// Open the mailbox and notify middleware that a turn is starting.
     pub(crate) async fn begin_turn(&self, id: &str, input: &str) {
         self.agent_state.open_mailbox();
+        self.steer_queue_pending.store(true, Ordering::Relaxed);
         if let Some(audit) = self
             .middleware_host()
             .notify_turn_started(&self.middleware_turn_context(id), input, &self.messages())
@@ -1616,6 +1693,10 @@ impl Drop for TurnEndGuard {
         // Also runs when a cancelled task is forcibly aborted or the session
         // closes before the engine can drain its mailbox.
         self.session.requeue_unread_steering();
+        // A turn that ended before reading its queued inputs leaves them queued.
+        self.session
+            .steer_queue_pending
+            .store(false, Ordering::Relaxed);
         self.session.transcript.sync();
         self.session.submit_internal(Op::TurnEnd);
     }
@@ -2870,6 +2951,121 @@ mod tests {
         );
     }
 
+    /// Start a turn as an engine does, up to reading the queued inputs.
+    async fn start_turn(session: &Session, id: &str, text: &str) {
+        session.begin_turn(id, text).await;
+        session.record(Message::user(text));
+        session.steer_queued_inputs(id);
+    }
+
+    fn user_texts(session: &Session) -> Vec<String> {
+        session
+            .messages()
+            .into_iter()
+            .filter(|message| message.role == "user")
+            .filter_map(|message| message.content)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_reads_the_queued_inputs_that_prefer_steering() {
+        let (agent_state, mut events) =
+            AgentState::test_default_with_event_rx(LlmClient::new_null());
+        let session = Session::new("s".to_owned(), agent_state);
+        for (text, steer) in [("a", true), ("b", true), ("c", false), ("d", true)] {
+            session.enqueue_submission(Submission::new(
+                text,
+                UserInputPayload::new(text)
+                    .with_client_message_id(text)
+                    .with_try_steering(steer),
+            ));
+        }
+
+        // Nothing moves before the engine has recorded its opening input.
+        session.begin_turn("turn", "first").await;
+        assert_eq!(queued_texts(&session), vec!["a", "b", "c", "d"]);
+        session.record(Message::user("first"));
+        session.steer_queued_inputs("turn");
+
+        // "d" keeps its place behind "c".
+        assert_eq!(queued_texts(&session), vec!["c", "d"]);
+        assert_eq!(user_texts(&session), vec!["first", "a", "b"]);
+        let states = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| {
+                let EventMsg::QueueMessageState {
+                    client_message_id,
+                    state,
+                } = event.msg
+                else {
+                    return None;
+                };
+                (state != QueueMessageState::Queued).then_some((client_message_id, state))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            vec![
+                ("a".to_owned(), QueueMessageState::Steering),
+                ("a".to_owned(), QueueMessageState::Steered),
+                ("b".to_owned(), QueueMessageState::Steering),
+                ("b".to_owned(), QueueMessageState::Steered),
+            ]
+        );
+
+        // A turn reads the queue once.
+        assert_eq!(session.pop_queue().unwrap().id, "c");
+        session.steer_queued_inputs("turn");
+        assert_eq!(queued_texts(&session), vec!["d"]);
+    }
+
+    #[tokio::test]
+    async fn a_queued_command_waits_for_a_turn_of_its_own() {
+        let (agent_state, _events) = AgentState::test_default_with_event_rx(LlmClient::new_null());
+        let session = Session::new("s".to_owned(), agent_state);
+        for (text, is_cmd) in [("a", false), ("/demo", true), ("b", false)] {
+            session.enqueue_submission(Submission::new(
+                text,
+                UserInputPayload::new(text)
+                    .with_try_steering(true)
+                    .with_is_cmd(is_cmd),
+            ));
+        }
+
+        start_turn(&session, "turn", "first").await;
+
+        assert_eq!(user_texts(&session), vec!["first", "a"]);
+        assert_eq!(queued_texts(&session), vec!["/demo", "b"]);
+    }
+
+    #[tokio::test]
+    async fn deferring_and_promoting_set_the_steering_preference() {
+        let (agent_state, _events) = AgentState::test_default_with_event_rx(LlmClient::new_null());
+        let session = Session::new("s".to_owned(), agent_state);
+        session.agent_state.open_mailbox();
+        let deferred = UserInputPayload::new("deferred")
+            .with_client_message_id("m1")
+            .with_try_steering(true);
+        assert!(session.steer_user_input("sub-1", &deferred));
+        session.stop_steering("sub-2", "m1");
+        session.enqueue_submission(Submission::new(
+            "sub-3",
+            UserInputPayload::new("promoted").with_client_message_id("m2"),
+        ));
+        session.start_steering("sub-4", "m2");
+        session.requeue_unread_steering();
+        assert_eq!(queued_texts(&session), vec!["deferred", "promoted"]);
+
+        // A starting turn leaves the deferred head queued.
+        start_turn(&session, "turn-1", "first").await;
+        assert_eq!(queued_texts(&session), vec!["deferred", "promoted"]);
+
+        // Its own turn also reads the promoted one.
+        assert_eq!(session.pop_queue().unwrap().id, "sub-1");
+        start_turn(&session, "turn-2", "deferred").await;
+        assert!(queued_texts(&session).is_empty());
+        assert_eq!(user_texts(&session), vec!["first", "deferred", "promoted"]);
+    }
+
     #[tokio::test]
     async fn interrupt_requeues_unread_steering_before_turn_end() {
         let cwd_guard = tempfile::tempdir().unwrap();
@@ -4066,6 +4262,158 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
+    #[tokio::test]
+    async fn wasm_engine_reads_queued_follow_ups_after_its_opening_input() {
+        let cwd = tempfile::tempdir().unwrap();
+        let client =
+            LlmClient::new_flaky_mock(0, LlmError::Other("unreachable".to_owned()), "done");
+        let (agent_state, mut events) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Arc::new(
+            Session::new("s", agent_state).with_submitter(client::Submitter::new(tx.clone())),
+        );
+        session.record(Message::user("initial"));
+        assert!(!session.set_busy());
+        session.agent_state.open_mailbox();
+        for text in ["first", "second"] {
+            session.enqueue_submission(user_submission(text, text, text));
+            session.start_steering("promote", text);
+        }
+        session.requeue_unread_steering();
+        assert_eq!(queued_texts(&session), ["first", "second"]);
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../test_modules/std_engine/manifest.toml");
+        let engine = crate::engine::EngineBuilder::wasm(&path).build().unwrap();
+        let task = tokio::spawn(engine.main_loop(Arc::clone(&session), rx));
+        tx.send(Submission::new("end-of-initial", Op::TurnEnd))
+            .unwrap();
+        // Wait for both messages, whether delivered in one turn or two.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event.msg, EventMsg::TurnComplete)
+                    && session
+                        .messages()
+                        .iter()
+                        .filter(|m| m.role == "user")
+                        .count()
+                        == 3
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tx.send(Submission::new("end", Op::End)).unwrap();
+        task.await.unwrap();
+        let messages: Vec<_> = session
+            .messages()
+            .into_iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content)
+            .collect();
+        assert_eq!(messages, ["initial", "first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn queued_follow_up_survives_a_crash_before_the_first_model_call() {
+        let cwd = tempfile::tempdir().unwrap();
+        let next = || {
+            Submission::new(
+                "next",
+                UserInputPayload::new("next")
+                    .with_client_message_id("next")
+                    .with_try_steering(true),
+            )
+        };
+        {
+            let session = fresh_session(cwd.path(), "crash");
+            session.record(Message::user("initial"));
+            assert!(!session.set_busy());
+            session.enqueue_submission(session.intake(next()).unwrap());
+            session.begin_turn("turn", "first").await;
+            // Simulate a process exit before the engine drains its mailbox.
+        }
+        let resumed = resume_session(cwd.path(), "crash");
+        assert!(resumed.intake(next()).is_none(), "already accepted");
+        let mut retained: Vec<_> = resumed
+            .messages()
+            .into_iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content)
+            .collect();
+        retained.extend(queued_texts(&resumed));
+        assert_eq!(retained, ["initial", "next"]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_the_first_model_call_keeps_the_queue_order() {
+        let cwd = tempfile::tempdir().unwrap();
+        let session = fresh_session(cwd.path(), "order");
+        for (text, steer) in [("first", true), ("second", true), ("third", false)] {
+            session.enqueue_submission(Submission::new(
+                text,
+                UserInputPayload::new(text)
+                    .with_client_message_id(text)
+                    .with_try_steering(steer),
+            ));
+        }
+        assert!(!session.set_busy());
+        let first = session.pop_queue().unwrap();
+        let Op::UserInput(input) = first.op else {
+            unreachable!()
+        };
+        // The interrupt reaches the engine before the spawned task starts.
+        session.interrupt_turn();
+        crate::engine::builtin::run_turn(
+            &session,
+            &first.id,
+            &input,
+            &session.active_cancel_token().unwrap(),
+        )
+        .await;
+        session.requeue_unread_steering();
+        assert_eq!(queued_texts(&session), ["second", "third"]);
+    }
+
+    #[tokio::test]
+    async fn a_queued_follow_up_does_not_join_a_command_turn() {
+        let cwd = tempfile::tempdir().unwrap();
+        let skill_dir = cwd.path().join(".agents/skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: A demo skill.\n---\nbody",
+        )
+        .unwrap();
+        let llm = LlmClient::new_flaky_mock(0, LlmError::Other("unused".into()), "ok");
+        let agent = AgentState::new(llm, cwd.path())
+            .with_system_prompts([Message::system(DEFAULT_SYSTEM_PROMPT)]);
+        let session = Session::new("cmd", Arc::new(agent));
+        session.agent_state.open_mailbox();
+        for (text, cmd) in [("/demo", true), ("only tests", false)] {
+            let input = UserInputPayload::new(text)
+                .with_try_steering(true)
+                .with_client_message_id(text)
+                .with_is_cmd(cmd);
+            assert!(session.steer_user_input(text, &input));
+        }
+        session.requeue_unread_steering();
+        let first = session.pop_queue().unwrap();
+        let Op::UserInput(input) = first.op else {
+            unreachable!()
+        };
+        crate::engine::builtin::run_turn(&session, &first.id, &input, &CancellationToken::new())
+            .await;
+        let messages = session.messages();
+        let invoked = messages
+            .iter()
+            .filter_map(|m| m.tool_calls.as_ref())
+            .flatten()
+            .any(|call| call.function.name == "read_skill");
+        assert!(invoked, "the follow-up suppressed /demo");
+    }
+
     fn fresh_session(cwd: &Path, id: &str) -> Session {
         let (agent_state, _events) =
             AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd);
@@ -4076,6 +4424,75 @@ mod tests {
         let (agent_state, _events) =
             AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd);
         Session::resume(id.to_owned(), agent_state)
+    }
+
+    #[tokio::test]
+    async fn queued_follow_ups_count_toward_auto_compaction() {
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_flaky_mock(0, LlmError::Other("unused".into()), "done");
+        let (state, mut events) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let mut session = Session::new("compact", state);
+        session.record(Message::user("original question"));
+        session.record(Message::assistant("previous answer"));
+        session.record_usage(&Usage {
+            prompt_tokens: 990,
+            ..Usage::default()
+        });
+        session.compact_override = Some(1_000);
+        assert!(!session.over_compact_limit());
+
+        for (id, text) in [("a", "first".to_owned()), ("b", "x".repeat(400))] {
+            session.enqueue_submission(Submission::new(
+                id,
+                UserInputPayload::new(text).with_try_steering(true),
+            ));
+        }
+        while let Some(sub) = session.pop_queue() {
+            let Op::UserInput(input) = sub.op else {
+                unreachable!()
+            };
+            crate::engine::builtin::run_turn(&session, &sub.id, &input, &CancellationToken::new())
+                .await;
+        }
+        let compacted = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event.msg, EventMsg::Compacted { .. }));
+        assert!(
+            compacted,
+            "no compaction, estimate {} with a limit of {}",
+            session.compaction_tokens(),
+            session.compact_limit()
+        );
+    }
+
+    #[tokio::test]
+    async fn steering_preference_has_no_effect_when_idle() {
+        let cwd = tempfile::tempdir().unwrap();
+        {
+            let session = fresh_session(cwd.path(), "idle");
+            session.enqueue_submission(user_submission("old", "restored", "old"));
+        }
+        let client = LlmClient::new_flaky_mock(0, LlmError::Other("unused".into()), "done");
+        let (state, _events) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let session = Session::resume("idle".to_owned(), state);
+        assert!(!session.is_busy());
+        let submitted = session
+            .intake(Submission::new(
+                "fresh",
+                UserInputPayload::new("new").with_try_steering(true),
+            ))
+            .unwrap();
+        let Op::UserInput(input) = submitted.op else {
+            unreachable!()
+        };
+        assert_eq!(input.text(), "restored");
+        crate::engine::builtin::run_turn(
+            &session,
+            &submitted.id,
+            &input,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(queued_texts(&session), ["new"]);
     }
 
     fn system_record_count(cwd: &Path, id: &str) -> usize {

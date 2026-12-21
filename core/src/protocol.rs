@@ -110,7 +110,8 @@ pub struct UserInputPayload {
     #[serde(default)]
     client_message_id: String,
     // Delivery preference, not a message state: try the active turn's mailbox
-    // when busy. If it has closed, keep the input queued for the next turn.
+    // when busy. If it has closed, keep the input queued; a turn that starts
+    // while it leads the queue reads it along with its own input.
     // Older clients omit this field and retain their previous behavior.
     #[serde(default, skip_serializing_if = "is_false")]
     try_steering: bool,

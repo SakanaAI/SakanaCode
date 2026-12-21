@@ -55,10 +55,6 @@ For CLI development, `SAKANA_API_KEY` skips `sakana login`, and `SAKANA_HOME`
 - Follow `CONTRIBUTING.md` / `CONTRIBUTING_JA.md`: confirm scope in an issue
   first, keep PRs focused, and `git commit -s`. Report security issues via
   `SECURITY.md`.
-- AI assistance is welcome, but do not present unreviewed generated output as
-  ready for review. Inspect the complete diff, run relevant checks, and
-  accurately report what was and was not tested. The human contributor must be
-  able to explain the change. See `CONTRIBUTING.md` / `CONTRIBUTING_JA.md`.
 - Add features as standalone modules/plugins, not by changing `core` or
   `cli`. Don't add general features to `std_modules/`; use `test_modules/`
   only for test fixtures.

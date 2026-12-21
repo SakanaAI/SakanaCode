@@ -11,6 +11,26 @@ data in an issue or PR.
 Before starting work, open an issue and wait for a maintainer to confirm it is
 in scope.
 
+## AI-assisted contributions and self-review
+
+AI tools are welcome, but responsibility for a contribution remains with the
+person submitting it. Before opening a PR or requesting review:
+
+- Read and self-review the complete diff, including commit messages and
+  documentation.
+- Understand and be able to explain the change, its motivation, and its
+  limitations. Do not submit code you cannot explain.
+- Ensure that the code and documentation follow this repository's conventions.
+  Accurately describe the tests you ran and anything that remains untested.
+- For bug reports and fixes, describe the observed impact and the affected
+  users or workflows. Distinguish observed behavior from hypotheses.
+- Write or carefully curate the PR summary. Explain concisely why the change
+  is worthwhile.
+- Mark incomplete or unreviewed AI-generated work as a draft. Do not request
+  maintainer review until it is ready.
+
+Contributions that do not meet these expectations may be closed without review.
+
 ## Issues and triage
 
 Bug reports and feature requests use the issue forms in this repository. New

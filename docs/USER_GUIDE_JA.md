@@ -146,7 +146,7 @@ sakana resume "auth refactor" # /rename で付けた名前や短縮セッショ�
 sakana resume --last --fork   # セッション（名前・ID・--last で指定）のコピーで続行。元のセッションはそのまま
 ```
 
-プロジェクトディレクトリ内で作成されたセッションは共有セッションストア（`~/.sakana/sessions/`）に保存され、CLI とデスクトップアプリの間で相互に再開できます。
+プロジェクトディレクトリ内で作成されたセッションの会話ログは、そのプロジェクト配下（`<project>/.sakana/sessions/`）に保存され、CLI とデスクトップアプリの間で相互に再開できます。
 
 ### スラッシュコマンド
 
@@ -225,7 +225,7 @@ echo "現在の git diff に潜むバグをレビューして" | sakana -p
 cat prompt.txt | sakana exec -
 ```
 
-ヘッドレスモードでは、処理状況やツールの実行経過は `stderr`（ターミナル接続時）に出力され、AI の最終回答本文のみが `stdout` に出力されます。
+ヘッドレスモードでは、処理状況やツールの実行経過は、`stderr` がターミナルかどうかによらず `stderr` に出力され、AI の最終回答本文のみが `stdout` に出力されます。
 
 ### JSON イベントストリームと出力ファイル保存
 
@@ -277,7 +277,7 @@ cat prompt.txt | sakana exec -
 | --- | --- |
 | `~/.sakana/config.toml` | ユーザー設定（デフォルトモデル、`[runtime.client] web_search`、Wasm ツール登録など） |
 | `~/.sakana/credentials.json` | Linux および未署名ビルドでの認証情報ファイル（`0600` 権限。署名済み macOS ビルドはキーチェーンを使用） |
-| `~/.sakana/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
+| `<project>/.sakana/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
 | `~/.sakana/skills/<name>/SKILL.md` | 全ワークスペースで読み込まれるユーザー共通スキル |
 | `~/.agents/skills/<name>/SKILL.md` | 他のエージェントとも共有できるユーザー共通スキル |
 | `<project>/.sakana/skills/<name>/SKILL.md` | プロジェクト個別スキル（同名のユーザースキルより優先） |
@@ -285,6 +285,7 @@ cat prompt.txt | sakana exec -
 | `<project>/AGENTS.md` | エージェントのコンテキストに自動読み込みされるプロジェクト指示書 |
 | `~/.sakana/custom.css` | デスクトップ GUI 用のカスタム CSS スタイルシート |
 | `~/.sakana/application-log.txt` | アプリケーションおよびランタイムの診断ログ |
+| `~/.sakana/cli-log.txt` | CLI の診断ログ（ログレコードとパニック時のバックトレース） |
 
 同名のスキルはプロジェクト側がユーザー側より優先されます。同じスコープ内では `.agents/skills` が `.sakana/skills` より優先されます。
 

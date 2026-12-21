@@ -146,7 +146,7 @@ sakana resume "auth refactor" # Reopen a session by its /rename title or short s
 sakana resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
 ```
 
-Sessions created in a project directory are stored in the shared session store (`~/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
+Sessions created in a project directory store their transcripts under that project (`<project>/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
 
 ### Slash Commands
 
@@ -225,7 +225,7 @@ echo "review the current git diff for bugs" | sakana -p
 cat prompt.txt | sakana exec -
 ```
 
-In headless mode, progress and tool activity stream to `stderr` (when `stderr` is a terminal) and the final assistant response is printed to `stdout`.
+In headless mode, progress and tool activity stream to `stderr` whether or not `stderr` is a terminal, and the final assistant response is printed to `stdout`.
 
 ### JSON Event Streams & Output Files
 
@@ -277,7 +277,7 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | --- | --- |
 | `~/.sakana/config.toml` | User configuration (default model, `[runtime.client] web_search`, registered Wasm tool manifests) |
 | `~/.sakana/credentials.json` | Fallback credential file on Linux and unsigned source builds (`0600` permissions; signed macOS builds use macOS Keychain `sakanacode`) |
-| `~/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
+| `<project>/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
 | `~/.sakana/skills/<name>/SKILL.md` | User-level skills loaded across all workspaces |
 | `~/.agents/skills/<name>/SKILL.md` | User-level skills shared with other agents |
 | `<project>/.sakana/skills/<name>/SKILL.md` | Project-level skills (override user skills of the same name) |
@@ -285,6 +285,7 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | `<project>/AGENTS.md` | Project instructions automatically loaded into the agent's context |
 | `~/.sakana/custom.css` | Optional custom CSS overrides for the Desktop GUI |
 | `~/.sakana/application-log.txt` | Application and runtime diagnostic logs |
+| `~/.sakana/cli-log.txt` | CLI diagnostic log (log records and panic backtraces) |
 
 For skills with the same name, project skills take priority over user skills; within each scope, `.agents/skills` takes priority over `.sakana/skills`.
 

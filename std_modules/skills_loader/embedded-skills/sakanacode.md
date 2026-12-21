@@ -75,7 +75,7 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 | Item | Path |
 | --- | --- |
 | User config | `~/.sakana/config.toml` |
-| Session transcripts | `~/.sakana/sessions/<id>.jsonl` |
+| Session transcripts | `<project>/.sakana/sessions/<id>.jsonl` |
 | User skills | `~/.sakana/skills/<name>/SKILL.md` |
 | Shared user skills | `~/.agents/skills/<name>/SKILL.md` |
 | Project skills | `<project>/.sakana/skills/<name>/SKILL.md` |
@@ -83,6 +83,7 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 | Project instructions | `<project>/AGENTS.md` |
 | Custom GUI CSS | `~/.sakana/custom.css` |
 | Application log | `~/.sakana/application-log.txt` |
+| CLI log | `~/.sakana/cli-log.txt` |
 
 ### Configuration Reference (`config.toml`)
 

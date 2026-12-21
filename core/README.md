@@ -13,9 +13,10 @@ the API landing page.
 
 - Rust (stable) and a native C/C++ build toolchain.
 - `cargo-component` (`cargo install cargo-component --locked`) and the
-  `wasm32-wasip1` target (`rustup target add wasm32-wasip1`). `build.rs`
-  compiles the Rust modules in `../std_modules` and embeds them, so both are
-  build dependencies.
+  `wasm32-wasip1` target (`rustup target add wasm32-wasip1`), to build the
+  Rust modules in `../std_modules`. `build.rs` only embeds the prebuilt
+  components linked under `embedded_wasm/` (see "Embedded modules" below),
+  so both are needed to produce them, not to build `core` itself.
 - macOS uses `/usr/bin/sandbox-exec` for sandboxed `bash`. Linux uses Landlock
   (kernel 6.2+) and, when available, bubblewrap for extra protection; older
   kernels cannot enforce the sandbox, so only Full Access works there.

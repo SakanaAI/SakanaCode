@@ -149,7 +149,7 @@ sakana sessions delete <name> # Delete a past session for good, after a confirma
 
 Sessions created in a project directory store their transcripts under that project (`<project>/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
 
-`sakana sessions delete` removes the session's transcript, attached files, and title. It accepts the same names and IDs as `sakana resume`, shows the session it found, and asks before deleting it. To delete without the question, such as in a script, pass `--yes` with the full ID or the exact name. The exit status is 0 only when the session was deleted. A session that is open in another process is not deleted. The prompts you typed stay in the workspace's prompt history (`<project>/.sakana/history.jsonl`).
+`sakana sessions delete` removes the session's transcript, attached files, and title. It accepts the same names and IDs as `sakana resume`, shows the session it found, and asks before deleting it. To delete without the question, such as in a script, pass `--yes` with the full ID or the exact name. The exit status is 0 only when the session was deleted. A session that is open in another process is not deleted. The prompts you typed stay in the workspace's prompt history (`<project>/.sakana/history.jsonl`). Sessions started by sub-agents are listed separately in `sakana resume` and are not deleted with the session that started them.
 
 ### Slash Commands
 

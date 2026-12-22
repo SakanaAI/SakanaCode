@@ -116,6 +116,21 @@ pub fn resolve_session(store: &SessionStore, cwd: &Path, needle: &str) -> Option
     .or_else(|| unique_match(&sessions, |s| s.transcript.id.ends_with(needle)))
 }
 
+/// Resolve `needle` with [`resolve_session`], or explain that nothing matched.
+///
+/// # Errors
+///
+/// When no session in `cwd` matches `needle`, or several do.
+pub fn find_session(store: &SessionStore, cwd: &Path, needle: &str) -> Result<SessionSummary> {
+    resolve_session(store, cwd, needle).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no session in {} matches {needle:?} \
+             (an ambiguous prefix counts as no match; `sakana resume` lists them)",
+            cwd.display()
+        )
+    })
+}
+
 /// The one session satisfying `pred`, or `None` when none or several do.
 fn unique_match(
     sessions: &[SessionSummary],

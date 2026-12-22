@@ -145,15 +145,15 @@ pub fn find_session(store: &SessionStore, cwd: &Path, needle: &str) -> Result<Se
     })
 }
 
-/// Resolve `needle` as [`find_session`] does, or to what is left of a session
-/// whose deletion stopped halfway.
+/// Resolve `needle` as [`find_session`] does, or to an unlisted session.
 ///
-/// Such a session has a row in `store` but no transcript, so it is not listed.
-/// Only its full id finds it.
+/// [`list_sessions`] omits a session with no user message, and one whose
+/// deletion stopped halfway. Only the full id finds such a session.
 ///
 /// # Errors
 ///
-/// When nothing in `cwd` matches `needle`, or several sessions do.
+/// When nothing in `cwd` matches `needle`, when several sessions do, or when
+/// `store` cannot be read.
 pub fn find_deletable(store: &SessionStore, cwd: &Path, needle: &str) -> Result<SessionSummary> {
     find_session(store, cwd, needle).or_else(|no_match| {
         let row = store

@@ -120,6 +120,31 @@ fn a_damaged_session_can_be_deleted() {
     assert!(!setup.transcript(HUNT).exists());
 }
 
+/// A deletion that lost the index partway leaves the row, and possibly some of
+/// the files, without the transcript that lists the session.
+#[test]
+fn a_deletion_that_stopped_halfway_can_be_finished() {
+    let setup = Setup::new();
+    let attachments = setup.transcript(HUNT).with_extension("files");
+    std::fs::create_dir(&attachments).unwrap();
+    assert!(!setup.delete(&[HUNT]).status.success());
+    std::fs::remove_file(setup.transcript(HUNT)).unwrap();
+    assert!(setup.is_indexed(HUNT));
+
+    let partial = setup.delete(&["aaaaaaaa", "--yes"]);
+    assert_eq!(partial.status.code(), Some(1), "{partial:?}");
+    assert!(setup.is_indexed(HUNT));
+
+    let finished = setup.delete(&[HUNT, "--yes"]);
+    assert!(finished.status.success(), "{finished:?}");
+    assert!(!setup.is_indexed(HUNT));
+    assert!(!attachments.exists());
+    assert!(!setup.transcript(HUNT).exists());
+    assert!(setup.is_whole(HUNT_2));
+
+    assert_eq!(setup.delete(&[HUNT, "--yes"]).status.code(), Some(1));
+}
+
 /// With no index to remove the title from, deleting the files alone would
 /// pass for a whole deletion.
 #[test]

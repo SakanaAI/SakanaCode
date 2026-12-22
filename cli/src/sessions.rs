@@ -145,6 +145,38 @@ pub fn find_session(store: &SessionStore, cwd: &Path, needle: &str) -> Result<Se
     })
 }
 
+/// Resolve `needle` as [`find_session`] does, or to what is left of a session
+/// whose deletion stopped halfway.
+///
+/// Such a session has a row in `store` but no transcript, so it is not listed.
+/// Only its full id finds it.
+///
+/// # Errors
+///
+/// When nothing in `cwd` matches `needle`, or several sessions do.
+pub fn find_deletable(store: &SessionStore, cwd: &Path, needle: &str) -> Result<SessionSummary> {
+    find_session(store, cwd, needle).or_else(|no_match| {
+        let row = store
+            .list(Some(cwd))?
+            .into_iter()
+            .find(|row| row.id == needle.trim())
+            .ok_or(no_match)?;
+        Ok(SessionSummary {
+            name: row.name,
+            transcript: TranscriptSummary {
+                id: row.id,
+                created_ms: row.created_ms,
+                updated_ms: row.updated_ms,
+                turns: usize::try_from(row.turns)?,
+                title: row.title,
+                preview: Vec::new(),
+                compacted: false,
+                damaged: false,
+            },
+        })
+    })
+}
+
 /// The one session satisfying `pred`, or `None` when none or several do.
 fn unique_match(
     sessions: &[SessionSummary],
@@ -229,14 +261,16 @@ pub fn delete_session(store: &SessionStore, cwd: &Path, id: &str) -> Result<()> 
     remove_files(cwd, id).with_context(|| {
         format!(
             "session {id} was not fully deleted: its files in {} may be partly removed, \
-             and its title is still in the session index",
+             and its title is still in the session index. \
+             Delete it again by its full id to finish",
             transcript::sessions_dir(cwd).display()
         )
     })?;
     store.delete(id).with_context(|| {
         format!(
             "the files of session {id} were removed, \
-             but its title is still in the session index"
+             but its title is still in the session index. \
+             Delete it again by its full id to finish"
         )
     })
 }

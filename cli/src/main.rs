@@ -327,7 +327,7 @@ fn delete_session(cwd: &Path, needle: &str, yes: bool) -> Result<()> {
     // the title stayed in the real index.
     let path = SessionStore::default_path().context("no home folder for $SAKANA_HOME")?;
     let store = SessionStore::open(&path)?;
-    let session = sessions::find_session(&store, cwd, needle)?;
+    let session = sessions::find_deletable(&store, cwd, needle)?;
     let id = &session.transcript.id;
     // Pasted text or model output: an escape sequence would reach the terminal.
     let label = session.label().replace(char::is_control, " ");

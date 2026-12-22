@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::message::Message;
 use crate::client::{LlmError, OnRetryFn};
 use crate::constants::agent::{
-    COMPACT_USER_MESSAGE_MAX_TOKENS, SUMMARIZATION_PROMPT, SUMMARY_PREFIX,
+    COMPACT_USER_MESSAGE_MAX_TOKENS, IMAGE_ATTACHMENT_TOKENS, SUMMARIZATION_PROMPT, SUMMARY_PREFIX,
 };
 use crate::error::Coded;
 use crate::error::CodedError;
@@ -16,16 +16,20 @@ use crate::session::Session;
 use crate::session::{approx_history_tokens, approx_token_count};
 use crate::transcript::CompactionReason;
 
-/// User message text from `history`, oldest first, excluding the system prefix
+/// User messages from `history`, oldest first, excluding the system prefix
 /// and prior summaries (codex's `collect_user_messages`). Assistant/tool turns
 /// are dropped — only user intent is carried verbatim; the rest is in the summary.
-fn collect_user_messages(history: &[Message]) -> Vec<String> {
+fn collect_user_messages(history: &[Message]) -> Vec<&Message> {
     history
         .iter()
         .filter(|m| m.role == "user")
-        .filter_map(|m| m.content.as_deref())
-        .filter(|c| !is_summary_message(c))
-        .map(str::to_owned)
+        .filter(|m| {
+            // An engine may record attachments with no text at all.
+            m.content.as_deref().map_or_else(
+                || !m.attachments.is_empty(),
+                |content| !is_summary_message(content),
+            )
+        })
         .collect()
 }
 
@@ -43,9 +47,15 @@ fn collect_system_prefix(history: &[Message]) -> Vec<Message> {
         .collect()
 }
 
+/// Build the history a compaction leaves: the system prefix, the newest user
+/// messages that fit in `max_tokens`, and the summary.
+///
+/// With `command_pending`, the newest user message is a slash command no model
+/// call has answered yet, and it goes after the summary instead of before it.
 fn build_compacted_history(
     system_prefix: Vec<Message>,
-    user_messages: &[String],
+    user_messages: &[&Message],
+    command_pending: bool,
     summary_text: &str,
     max_tokens: u64,
 ) -> Vec<Message> {
@@ -53,25 +63,28 @@ fn build_compacted_history(
 
     // Walk newest-first, keeping messages until the budget runs out, then put
     // them back in chronological order (codex's selection).
-    let mut selected: Vec<String> = Vec::new();
+    let mut selected: Vec<Message> = Vec::new();
     let mut remaining = max_tokens;
     for message in user_messages.iter().rev() {
         if remaining == 0 {
             break;
         }
-        let tokens = approx_token_count(message);
-        if tokens <= remaining {
-            selected.push(message.clone());
-            remaining -= tokens;
-        } else {
-            selected.push(truncate_to_tokens(message, remaining));
+        let (kept, whole) = keep_user_message(message, &mut remaining);
+        selected.push(kept);
+        if !whole {
             break;
         }
     }
     selected.reverse();
-    for message in selected {
-        history.push(Message::user(message));
-    }
+    // Middleware expands a slash command only while it is the last message,
+    // so one still waiting for its first model call must not end up behind
+    // the summary.
+    let pending = if command_pending {
+        selected.pop()
+    } else {
+        None
+    };
+    history.extend(selected);
 
     let summary = if summary_text.is_empty() {
         "(no summary available)".to_owned()
@@ -79,14 +92,79 @@ fn build_compacted_history(
         summary_text.to_owned()
     };
     history.push(Message::user(summary));
+    history.extend(pending);
     history
 }
 
-/// Truncate `text` to roughly `max_tokens` (~4 chars/token), keeping the head and
-/// marking the cut. Only reached when a single user message exceeds the budget.
+/// Tell whether `history` ends in a slash command that is the newest of
+/// `user_messages`: one that no model call has answered yet.
+fn ends_in_pending_command(history: &[Message], user_messages: &[&Message]) -> bool {
+    match (history.last(), user_messages.last()) {
+        (Some(last), Some(newest)) => last.is_cmd && std::ptr::eq(last, *newest),
+        _ => false,
+    }
+}
+
+/// Copy a user message for the compacted history, charging it to `remaining`.
+///
+/// Each attached image costs [`IMAGE_ATTACHMENT_TOKENS`] and is left
+/// out once the budget cannot cover it; the text is cut to what is then left.
+/// Returns the copy and whether the whole message fit.
+fn keep_user_message(message: &Message, remaining: &mut u64) -> (Message, bool) {
+    let mut whole = true;
+
+    // Images are charged before the text: an image is all or nothing, while
+    // text can be cut, so a long paste must not push out its own screenshot.
+    let mut attachments = Vec::with_capacity(message.attachments.len());
+    for attachment in &message.attachments {
+        if attachment.is_image() {
+            if *remaining < IMAGE_ATTACHMENT_TOKENS {
+                whole = false;
+                continue;
+            }
+            *remaining -= IMAGE_ATTACHMENT_TOKENS;
+        }
+        attachments.push(attachment.clone());
+    }
+
+    // Absent text stays absent, as the engine recorded it.
+    let content = message.content.as_deref().map(|text| {
+        let tokens = approx_token_count(text);
+        if tokens <= *remaining {
+            *remaining -= tokens;
+            text.to_owned()
+        } else {
+            whole = false;
+            let cut = truncate_to_tokens(text, *remaining);
+            *remaining = 0;
+            cut
+        }
+    });
+
+    // What the user sent stays with the message: without its attachments an
+    // image never reaches the model again, and without the command flag a
+    // slash command reads as ordinary prose. Tool images are not copied; they
+    // belong to the tool exchange the summary replaces.
+    let kept = Message {
+        role: message.role.clone(),
+        content,
+        attachments,
+        is_cmd: message.is_cmd,
+        ..Message::default()
+    };
+    (kept, whole)
+}
+
+/// Truncate `text` to at most `max_tokens` by the estimate [`approx_token_count`]
+/// uses, keeping the head and marking the cut. The marker is not counted. Only
+/// reached when a user message's text exceeds what is left of the budget.
 fn truncate_to_tokens(text: &str, max_tokens: u64) -> String {
-    let max_chars = (max_tokens as usize).saturating_mul(4);
-    let mut out: String = text.chars().take(max_chars).collect();
+    // Cut by bytes, as the estimate counts them: cutting by characters would
+    // keep up to four times the budget of multibyte text.
+    let max_bytes = usize::try_from(max_tokens)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(4);
+    let mut out = text[..text.floor_char_boundary(max_bytes)].to_owned();
     out.push_str("\n…[truncated]");
     out
 }
@@ -226,6 +304,7 @@ pub async fn run_compaction(
     let replacement = build_compacted_history(
         system_prefix,
         &user_messages,
+        ends_in_pending_command(&snapshot, &user_messages),
         &summary_text,
         COMPACT_USER_MESSAGE_MAX_TOKENS,
     );
@@ -277,7 +356,8 @@ mod tests {
     use crate::agent::AgentState;
     use crate::client::LlmClient;
     use crate::policy::Policy;
-    use crate::protocol::Event;
+    use crate::protocol::{Attachment, Event};
+    use crate::tools::media::ToolOutputAttachment;
 
     fn agent_state(cwd: &Path, tx: tokio::sync::mpsc::UnboundedSender<Event>) -> Arc<AgentState> {
         Arc::new(
@@ -286,6 +366,249 @@ mod tests {
                 .with_cwd(cwd)
                 .with_event_sender(tx),
         )
+    }
+
+    /// A kept file of session `s`, as a user message records it.
+    fn attachment(name: &str, mime: &str) -> Attachment {
+        Attachment {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size: 1,
+            sha256: String::new(),
+            path: Some(format!(".sakana/sessions/s.files/{name}")),
+            data_url: String::new(),
+        }
+    }
+
+    fn user_with(text: &str, attachments: Vec<Attachment>) -> Message {
+        let mut message = Message::user(text);
+        message.attachments = attachments;
+        message
+    }
+
+    /// Build the compacted history of `history` with a user-message budget of
+    /// `max_tokens`, as `run_compaction` does.
+    fn replacement(history: &[Message], max_tokens: u64) -> Vec<Message> {
+        let user_messages = collect_user_messages(history);
+        build_compacted_history(
+            collect_system_prefix(history),
+            &user_messages,
+            ends_in_pending_command(history, &user_messages),
+            "the summary",
+            max_tokens,
+        )
+    }
+
+    /// [`replacement`] without its trailing summary.
+    fn compacted(history: &[Message], max_tokens: u64) -> Vec<Message> {
+        let mut replacement = replacement(history, max_tokens);
+        assert_eq!(
+            replacement.pop().unwrap().content.as_deref(),
+            Some("the summary")
+        );
+        replacement
+    }
+
+    /// The kept user messages carry what the user sent with them; a tool's
+    /// images and an earlier summary are not carried over.
+    #[test]
+    fn compacted_history_keeps_user_attachments_and_the_command_flag() {
+        let files = vec![
+            attachment("shot.png", "image/png"),
+            attachment("notes.txt", "text/plain"),
+        ];
+        let mut command = Message::user("/demo now");
+        command.is_cmd = true;
+        let mut tool_image = Message::user("(image from the previous tool call)");
+        tool_image.tool_output_attachments = vec![ToolOutputAttachment {
+            call_id: "c".to_owned(),
+            data_url: "data:image/png;base64,AA".to_owned(),
+            ..Default::default()
+        }];
+        let history = [
+            Message::system("sys"),
+            Message::user(format!("{SUMMARY_PREFIX}\nan earlier summary")),
+            user_with("look", files.clone()),
+            Message::assistant("looking"),
+            tool_image,
+            command,
+            Message::assistant("ran the demo"),
+        ];
+
+        let kept = compacted(&history, COMPACT_USER_MESSAGE_MAX_TOKENS);
+
+        let texts: Vec<_> = kept.iter().filter_map(|m| m.content.as_deref()).collect();
+        assert_eq!(
+            texts,
+            [
+                "sys",
+                "look",
+                "(image from the previous tool call)",
+                "/demo now"
+            ]
+        );
+        assert_eq!(kept[1].attachments, files);
+        assert!(!kept[1].is_cmd);
+        assert!(kept[2].tool_output_attachments.is_empty());
+        assert!(kept[3].is_cmd);
+    }
+
+    /// A slash command no model call has answered stays the last message,
+    /// where middleware looks for it; an answered one keeps its place before
+    /// the summary.
+    #[test]
+    fn compacted_history_keeps_a_pending_command_after_the_summary() {
+        let mut command = user_with("/demo", vec![attachment("shot.png", "image/png")]);
+        command.is_cmd = true;
+        let mut history = vec![
+            Message::system("sys"),
+            Message::user("earlier question"),
+            command.clone(),
+        ];
+
+        let texts = |messages: &[Message]| -> Vec<String> {
+            messages.iter().filter_map(|m| m.content.clone()).collect()
+        };
+        let pending = replacement(&history, COMPACT_USER_MESSAGE_MAX_TOKENS);
+        assert_eq!(
+            texts(&pending),
+            ["sys", "earlier question", "the summary", "/demo"]
+        );
+        assert!(pending[3].is_cmd);
+        assert_eq!(pending[3].attachments, command.attachments);
+
+        history.push(Message::assistant("ran the demo"));
+        let answered = replacement(&history, COMPACT_USER_MESSAGE_MAX_TOKENS);
+        assert_eq!(
+            texts(&answered),
+            ["sys", "earlier question", "/demo", "the summary"]
+        );
+    }
+
+    /// Each image counts against the budget, so the oldest images go first;
+    /// a file the text names by path costs nothing more than that text.
+    #[test]
+    fn compacted_history_charges_each_image_to_the_budget() {
+        let image = || attachment("shot.png", "image/png");
+        let notes = || attachment("notes.txt", "text/plain");
+        let history = [
+            user_with("old", vec![image()]),
+            user_with("mid", vec![image(), notes()]),
+            user_with("new", vec![image()]),
+        ];
+        // "old", "mid" and "new" are one token each.
+        let two_messages = 2 * (IMAGE_ATTACHMENT_TOKENS + 1);
+
+        let kept = compacted(&history, two_messages);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[0].attachments, [image(), notes()]);
+        assert_eq!(kept[1].attachments, [image()]);
+
+        // One token short of the second image once "new" is paid for: its
+        // message keeps the text and the file, and nothing older is kept.
+        let kept = compacted(&history, two_messages - 2);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[0].content.as_deref(), Some("mid"));
+        assert_eq!(kept[0].attachments, [notes()]);
+        assert_eq!(kept[1].attachments, [image()]);
+    }
+
+    /// Text over the budget is cut around the message's image, not instead
+    /// of it.
+    #[test]
+    fn compacted_history_cuts_long_text_before_dropping_its_image() {
+        let budget = IMAGE_ATTACHMENT_TOKENS + 2;
+        let history = [
+            Message::user("older"),
+            user_with(
+                &"x".repeat(4 * 10),
+                vec![attachment("shot.png", "image/png")],
+            ),
+        ];
+
+        let kept = compacted(&history, budget);
+
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].attachments.len(), 1);
+        assert_eq!(kept[0].content.as_deref(), Some("xxxxxxxx\n…[truncated]"));
+    }
+
+    /// The cut follows the estimate, which counts bytes: multibyte text must
+    /// not come out larger than the budget it was cut to.
+    #[test]
+    fn compacted_history_cuts_multibyte_text_to_the_budget() {
+        let history = [Message::user("あ".repeat(100))];
+
+        let kept = compacted(&history, 10);
+
+        // 10 tokens are 40 bytes; 13 three-byte characters fit in them.
+        let text = kept[0].content.as_deref().unwrap();
+        let head = text.strip_suffix("\n…[truncated]").unwrap();
+        assert_eq!(head, "あ".repeat(13));
+        assert!(approx_token_count(head) <= 10);
+    }
+
+    /// An engine may record a user message that is attachments alone, with
+    /// no content; it is kept as recorded. With nothing attached there is
+    /// nothing to keep.
+    #[test]
+    fn compacted_history_keeps_attachments_sent_without_text() {
+        let image = attachment("shot.png", "image/png");
+        let mut image_only = user_with("", vec![image.clone()]);
+        image_only.content = None;
+        let mut empty = Message::user("");
+        empty.content = None;
+        let history = [Message::system("sys"), empty, image_only];
+
+        let kept = compacted(&history, COMPACT_USER_MESSAGE_MAX_TOKENS);
+
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[1].role, "user");
+        assert_eq!(kept[1].content, None);
+        assert_eq!(kept[1].attachments, [image]);
+    }
+
+    /// The estimate that reseeds the context after a compaction counts the
+    /// images the replacement keeps, like the budget that selected them.
+    #[tokio::test]
+    async fn compaction_counts_kept_images_in_the_new_context_size() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let client = LlmClient::new_flaky_mock(
+            0,
+            LlmError::ContextWindowExceeded(String::new()),
+            "the summary",
+        );
+        let state = AgentState::default_with_client(client)
+            .with_policy(Policy::full_access())
+            .with_cwd(cwd.path())
+            .with_event_sender(tx);
+        let session = Session::new("s".to_owned(), Arc::new(state));
+        session.record(user_with("look", vec![attachment("shot.png", "image/png")]));
+
+        let compacted = run_compaction(
+            &session,
+            "sub-1",
+            CompactionReason::Manual,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(compacted);
+
+        let expected = approx_history_tokens(&session.messages());
+        assert!(expected > IMAGE_ATTACHMENT_TOKENS);
+        assert_eq!(session.context_tokens(), expected);
+        let reported = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| {
+                if let EventMsg::Compacted { tokens_after, .. } = event.msg {
+                    Some(u64::from(tokens_after))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(reported, expected);
     }
 
     /// A typed overflow trims the oldest exchange and re-asks instead of

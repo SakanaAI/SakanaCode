@@ -144,9 +144,12 @@ sakana resume                 # Open interactive picker of past sessions in this
 sakana resume --last          # Reopen the most recently active session immediately
 sakana resume "auth refactor" # Reopen a session by its /rename title or short session ID
 sakana resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
+sakana sessions delete <name> # Delete a past session for good, after a confirmation
 ```
 
 Sessions created in a project directory store their transcripts under that project (`<project>/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
+
+`sakana sessions delete` removes the session's transcript, attached files, and title. It accepts the same names and IDs as `sakana resume`, shows the session it found, and asks before deleting it. To delete without the question, such as in a script, pass `--yes` with the full ID or the exact name. The exit status is 0 only when the session was deleted. A session that is open in another process is not deleted. The prompts you typed stay in the workspace's prompt history (`<project>/.sakana/history.jsonl`).
 
 ### Slash Commands
 

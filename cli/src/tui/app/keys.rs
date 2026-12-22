@@ -83,6 +83,7 @@ impl App {
             CtEvent::Key(_) => {}
             // The modal and the tool view own the input while open.
             CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
+            CtEvent::Paste(s) if self.history_search.is_some() => self.on_history_search_paste(&s),
             CtEvent::Paste(s) => {
                 // An edit like any other: it ends the history walk.
                 self.history.end_walk();
@@ -130,6 +131,12 @@ impl App {
             return;
         }
 
+        // So does the Ctrl+R search.
+        if self.history_search.is_some() {
+            self.on_history_search_key(&key);
+            return;
+        }
+
         // Editing chords first; what is left below is the app's own keys.
         if let Some(edit) = Edit::from_key(&key) {
             self.edit(edit);
@@ -156,6 +163,9 @@ impl App {
             // Not Ctrl+Alt: Windows reports AltGr, which types text, that way.
             KeyCode::Char('o') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_tool_view()
+            }
+            KeyCode::Char('r') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.open_history_search()
             }
             // While the slash palette is open, the arrow keys and Tab/Enter drive
             // the selection instead of the composer or a turn — unless a

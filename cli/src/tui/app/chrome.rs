@@ -23,16 +23,22 @@ use crate::update::Status;
 const COMPOSER_MAX_ROWS: usize = 10;
 
 impl App {
-    /// The composer text as wrapped rows at terminal `width`. The caret and
-    /// the continuation indent take two columns; a third stays free so the
-    /// cursor after a full row is still on screen.
+    /// The composer area's text as wrapped rows at terminal `width`: the
+    /// draft, or the history match shown in its place. The caret and the
+    /// continuation indent take two columns; a third stays free so the cursor
+    /// after a full row is still on screen.
     pub(super) fn composer_rows(&self, width: u16) -> Vec<Range<usize>> {
-        self.composer
-            .rows((width as usize).saturating_sub(3).max(1))
+        let found = self.history_match();
+        let shown = found.as_ref().map_or(&self.composer, |(entry, _)| entry);
+        shown.rows((width as usize).saturating_sub(3).max(1))
     }
 
-    /// The slash palette's rows (none while it is closed).
+    /// The slash palette's rows (none while it is closed, or while a history
+    /// search has the keys).
     fn palette_lines(&self) -> Vec<Line<'static>> {
+        if self.history_search.is_some() {
+            return Vec::new();
+        }
         slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds)
     }
 
@@ -87,6 +93,10 @@ impl App {
         Paragraph::new(live).render(chunks[0], buf);
         Paragraph::new(palette).render(chunks[1], buf);
         let cursor = self.render_composer_into(buf, chunks[2]);
+        // An open search has the status line's row, and typing goes there.
+        if let Some(search) = &self.history_search {
+            return search.render_into(buf, chunks[3]);
+        }
         self.render_status_into(buf, chunks[3]);
         cursor
     }
@@ -155,6 +165,7 @@ impl App {
 
     /// Paint the composer between its two rules; returns where the hardware
     /// cursor belongs (both surfaces place the REAL terminal cursor there).
+    /// A history match paints in the draft's place, its hit underlined.
     ///
     /// Rules, not a box: with no side borders the caret sits in the marker
     /// column.
@@ -166,9 +177,28 @@ impl App {
         boxed.render(outer, buf);
 
         let caret = Span::styled("› ", Style::default().fg(theme::brand()));
-        if self.composer.is_empty() {
-            // The longest hint that fits beside the caret.
-            let hint = if self.exit_armed {
+        let ink = Style::default().fg(theme::ink());
+        let found = self.history_match();
+        // The parts that read apart from the typed text: a match's hit, or
+        // the draft's paste labels, which show as chips.
+        let (composer, marks, mark) = match &found {
+            Some((entry, hit)) => (
+                entry,
+                vec![hit.clone()],
+                ink.add_modifier(Modifier::UNDERLINED),
+            ),
+            None => (
+                &self.composer,
+                self.composer.label_ranges(),
+                Style::default().fg(theme::muted()),
+            ),
+        };
+        if composer.is_empty() {
+            // The longest hint that fits beside the caret. Enter sends
+            // nothing during a history search, so none of them holds there.
+            let hint = if self.history_search.is_some() {
+                ""
+            } else if self.exit_armed {
                 "ctrl+c again to quit"
             } else {
                 [
@@ -187,21 +217,25 @@ impl App {
             return Some(Position::new(area.x + 2, area.y));
         }
 
-        // Scroll only as far as it takes to keep the cursor's row in view.
+        // Scroll only as far as it takes to keep the cursor's row in view. A
+        // match scrolls from its own top and leaves the draft's place alone.
         let rows = self.composer_rows(outer.width);
-        let cursor_row = self.composer.cursor_row(&rows);
+        let cursor_row = composer.cursor_row(&rows);
         let visible = area.height as usize;
-        let top = self
-            .composer_top
+        let from = if found.is_some() {
+            0
+        } else {
+            self.composer_top
+        };
+        let top = from
             .min(cursor_row)
             .max((cursor_row + 1).saturating_sub(visible))
             .min(rows.len().saturating_sub(visible));
-        self.composer_top = top;
+        if found.is_none() {
+            self.composer_top = top;
+        }
 
         // The first row carries the caret; the rest indent to match.
-        let ink = Style::default().fg(theme::ink());
-        let chip = Style::default().fg(theme::muted());
-        let labels = self.composer.label_ranges();
         let lines: Vec<Line> = (top..rows.len().min(top + visible))
             .map(|i| {
                 let lead = if i == 0 {
@@ -209,20 +243,19 @@ impl App {
                 } else {
                     Span::raw("  ")
                 };
-                // Paste labels read as chips, apart from the typed text.
                 let row = &rows[i];
                 let mut spans = vec![lead];
                 let mut at = row.start;
-                for label in labels
+                for part in marks
                     .iter()
-                    .filter(|l| l.start < row.end && row.start < l.end)
+                    .filter(|m| m.start < row.end && row.start < m.end)
                 {
-                    let (start, end) = (label.start.max(at), label.end.min(row.end));
-                    spans.push(Span::styled(&self.composer.text[at..start], ink));
-                    spans.push(Span::styled(&self.composer.text[start..end], chip));
+                    let (start, end) = (part.start.max(at), part.end.min(row.end));
+                    spans.push(Span::styled(&composer.text[at..start], ink));
+                    spans.push(Span::styled(&composer.text[start..end], mark));
                     at = end;
                 }
-                spans.push(Span::styled(&self.composer.text[at..row.end], ink));
+                spans.push(Span::styled(&composer.text[at..row.end], ink));
                 Line::from(spans)
             })
             .collect();
@@ -232,7 +265,7 @@ impl App {
         // indent are both 2 columns, so the base column is constant). The
         // column is DISPLAY width, not chars — CJK input is two columns per
         // glyph, and the hardware cursor is the primary caret.
-        let before = &self.composer.text[rows[cursor_row].start..self.composer.cursor];
+        let before = &composer.text[rows[cursor_row].start..composer.cursor];
         let col = 2 + unicode_width::UnicodeWidthStr::width(before) as u16;
         let (x, y) = (area.x + col, area.y + (cursor_row - top) as u16);
         (x < area.x + area.width && y < area.y + area.height).then_some(Position::new(x, y))

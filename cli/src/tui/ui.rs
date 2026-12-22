@@ -33,6 +33,8 @@ use super::theme;
 pub(super) const MARGIN: &str = "  ";
 /// Indent for rows under a heading (`/help` items, `/status` labels).
 pub(super) const ROW: &str = "    ";
+/// A search field's label, gap included; the caret sits past it.
+pub(super) const FIND: &str = "Find  ";
 /// The selection marker: a fish pointing at the row, its head (`>`) on the
 /// right like an arrow.
 pub(super) const MARKER: &str = "><>";
@@ -136,6 +138,42 @@ pub(super) fn hints(pairs: &[(&str, &str)], width: usize) -> Vec<Line<'static>> 
 /// Terminal columns a string occupies (CJK glyphs are two).
 pub(super) fn cols(text: &str) -> usize {
     UnicodeWidthStr::width(text)
+}
+
+/// The byte range of `query` inside `text`, matched case-insensitively.
+///
+/// Both offsets are boundaries in `text` itself, so the caller can cut it
+/// there even where lowercasing changes byte lengths (`İ` becomes two chars).
+/// `None` when nothing matches or the query is empty.
+pub(super) fn find_fold(text: &str, query: &str) -> Option<(usize, usize)> {
+    let needle: Vec<char> = fold(query).collect();
+    if needle.is_empty() {
+        return None;
+    }
+    // Folded a character at a time, up to the first mismatch: a history entry
+    // can hold a 100 KB paste, and this runs over all of them on every key.
+    text.char_indices().find_map(|(start, _)| {
+        let mut left = needle.as_slice();
+        for (offset, ch) in text[start..].char_indices() {
+            let end = start + offset + ch.len_utf8();
+            for c in fold(&text[start + offset..end]) {
+                left = left.strip_prefix(&[c])?;
+            }
+            if left.is_empty() {
+                return Some((start, end));
+            }
+        }
+        None
+    })
+}
+
+/// The characters of `text` in lowercase, every Greek sigma as `σ`.
+fn fold(text: &str) -> impl Iterator<Item = char> + '_ {
+    // `Σ` lowercases to `ς` only at the end of a word, which one character
+    // on its own cannot tell.
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
 }
 
 /// `path` as a row names it: relative to the workspace `cwd` when inside it.
@@ -290,6 +328,39 @@ mod tests {
         assert_eq!(printable("done\r"), "done");
         assert_eq!(printable(" 10%\r100%\r"), "100%");
         assert_eq!(printable("\r"), "");
+    }
+
+    /// A hit is cut out of the original text, wherever lowercasing would have
+    /// moved its offsets.
+    #[test]
+    fn find_fold_returns_a_slice_of_the_original() {
+        let found = |text: &'static str, query: &str| {
+            find_fold(text, query).map(|(start, end)| &text[start..end])
+        };
+        assert_eq!(found("cat README.md", "readme"), Some("README"));
+        assert_eq!(found("cat readme.md", "README"), Some("readme"));
+        assert_eq!(found("aaab", "aab"), Some("aab"), "a false start");
+        assert_eq!(found("cat readme.md", "zzz"), None);
+        assert_eq!(found("cat readme.md", ""), None);
+        assert_eq!(found("日本語のセッション", "セッ"), Some("セッ"));
+
+        // `İ` lowercases to two chars, one byte longer than it was.
+        assert_eq!(found("İİİ Ankara", "ankara"), Some("Ankara"));
+        assert_eq!(found("İzmir", "i\u{307}z"), Some("İz"));
+        assert_eq!(found("İ", "i"), None, "half of a character");
+        assert_eq!(found("STRAẞE 1", "ße"), Some("ẞE"));
+    }
+
+    /// A Greek word is found by its first letters as well as in whole: the
+    /// three sigmas are one letter.
+    #[test]
+    fn find_fold_treats_every_sigma_alike() {
+        let text = "Η ΟΔΟΣ και η οδος";
+        let upper = text.find("ΟΔΟΣ").unwrap();
+        for query in ["οδος", "οδοσ", "ΟΔΟΣ"] {
+            assert_eq!(find_fold(text, query), Some((upper, upper + 8)), "{query}");
+        }
+        assert_eq!(find_fold("οδος", "ΟΔΟΣ"), Some((0, 8)));
     }
 
     #[test]

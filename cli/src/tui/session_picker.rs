@@ -45,8 +45,6 @@ use super::theme;
 use super::toolcard::clip_row;
 use super::ui;
 
-/// The search field's label, gap included; the caret sits past it.
-const FIND: &str = "Find  ";
 /// Rows the list falls back to before the first draw has measured the screen.
 const DEFAULT_VIEWPORT: usize = 10;
 /// Conversation lines the detail pane shows.
@@ -371,7 +369,7 @@ impl SessionPicker {
     /// narrowing anything — how much it narrowed to.
     fn search_line(&self, width: usize) -> Line<'static> {
         let dim = Style::default().fg(theme::dim());
-        let mut spans = vec![Span::raw(ui::MARGIN), Span::styled(FIND, dim)];
+        let mut spans = vec![Span::raw(ui::MARGIN), Span::styled(ui::FIND, dim)];
         if self.query.is_empty() {
             spans.push(Span::styled(
                 "Type to narrow the list".to_string(),
@@ -387,7 +385,7 @@ impl SessionPicker {
             return Line::from(spans);
         }
         let count = format!("{} of {}  ", self.matches.len(), self.sessions.len());
-        let used = ui::cols(ui::MARGIN) + ui::cols(FIND) + ui::cols(&self.query);
+        let used = ui::cols(ui::MARGIN) + ui::cols(ui::FIND) + ui::cols(&self.query);
         let gap = width.saturating_sub(used + ui::cols(&count)).max(2);
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(count, dim));
@@ -397,7 +395,7 @@ impl SessionPicker {
     /// Where the terminal cursor sits: after the typed query, so the field
     /// behaves like a field.
     fn caret_position(&self, area: Rect) -> ratatui::layout::Position {
-        let col = ui::cols(ui::MARGIN) + ui::cols(FIND) + ui::cols(&self.query);
+        let col = ui::cols(ui::MARGIN) + ui::cols(ui::FIND) + ui::cols(&self.query);
         ratatui::layout::Position::new(
             area.x + col.min(area.width.saturating_sub(1) as usize) as u16,
             area.y + 1,
@@ -690,47 +688,11 @@ impl SessionPicker {
     }
 }
 
-/// The byte range of `query` inside `text`, matched case-insensitively.
-///
-/// Searching a lowercased COPY and slicing the original with the offsets it
-/// returns is wrong, and not only in theory: case folding changes byte
-/// lengths (`İ` lowercases to two chars, `ẞ` to two bytes more), so a hit
-/// after one of those lands mid-character and panics the slice. This walks
-/// the original instead, so every offset it returns is a real boundary in the
-/// string the caller will cut.
-fn find_fold(text: &str, query: &str) -> Option<(usize, usize)> {
-    let needle = query.to_lowercase();
-    if needle.is_empty() {
-        return None;
-    }
-    let needle_chars = needle.chars().count();
-    for (start, _) in text.char_indices() {
-        let rest = &text[start..];
-        if !rest.to_lowercase().starts_with(&needle) {
-            continue;
-        }
-        // Which end boundary reproduces the needle exactly? Usually the same
-        // number of characters, but a folding that expands one char into two
-        // takes fewer, so walk out until the fold overshoots.
-        for (offset, ch) in rest.char_indices() {
-            let end = start + offset + ch.len_utf8();
-            let folded = text[start..end].to_lowercase();
-            if folded == needle {
-                return Some((start, end));
-            }
-            if folded.chars().count() > needle_chars {
-                break;
-            }
-        }
-    }
-    None
-}
-
 /// Underline the query wherever it appears in `text`, keeping the row's own
 /// colour. Underline rather than a colour: red belongs to the selection, and a
 /// search hit is emphasis, not a second kind of importance.
 fn highlight(text: &str, query: &str, base: Style) -> Vec<Span<'static>> {
-    let Some((at, end)) = find_fold(text, query) else {
+    let Some((at, end)) = ui::find_fold(text, query) else {
         return vec![Span::styled(text.to_string(), base)];
     };
     vec![
@@ -751,7 +713,7 @@ fn window_around_match(text: &str, query: &str, max: usize) -> String {
     if chars.len() <= max || query.is_empty() {
         return chars.into_iter().take(max).collect();
     }
-    let at = find_fold(text, query)
+    let at = ui::find_fold(text, query)
         .map(|(byte, _)| text[..byte].chars().count())
         .unwrap_or(0);
     // Keep a little of what came before the match, so it reads as a sentence.

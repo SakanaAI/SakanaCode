@@ -333,8 +333,9 @@ fn prompt_trust(cwd: &Path, signature: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether a trust answer means yes; anything else keeps the default (no).
-fn is_yes(answer: &str) -> bool {
+/// Whether the answer to a `[y/N]` question means yes; anything else keeps
+/// the default (no).
+pub fn is_yes(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 

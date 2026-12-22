@@ -8,12 +8,13 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sakanacode_core::attachments;
 use sakanacode_core::protocol::UserInputPayload;
 use sakanacode_core::session::store::{SessionRow, SessionStore};
+use sakanacode_core::session::OpenSessionError;
 pub use sakanacode_core::transcript::PreviewLine;
-use sakanacode_core::transcript::{self, session_file_path, Record, TranscriptSummary};
+use sakanacode_core::transcript::{self, session_file_path, Record, Transcript, TranscriptSummary};
 
 /// A session's name, or `None` when it was never named.
 pub fn read_name(store: &SessionStore, id: &str) -> Option<String> {
@@ -38,6 +39,21 @@ impl SessionSummary {
             None if self.transcript.title.is_empty() => "(no prompt)",
             None => &self.transcript.title,
         }
+    }
+
+    /// Whether `needle` is this session's full id or its exact name.
+    ///
+    /// Reads `needle` as [`resolve_session`] does: surrounding whitespace is
+    /// ignored, and so is letter case in a name.
+    pub fn is_exactly(&self, needle: &str) -> bool {
+        let needle = needle.trim();
+        self.transcript.id == needle || self.has_name(needle)
+    }
+
+    fn has_name(&self, name: &str) -> bool {
+        self.name
+            .as_deref()
+            .is_some_and(|n| n.to_lowercase() == name.to_lowercase())
     }
 }
 
@@ -102,9 +118,7 @@ pub fn resolve_session(store: &SessionStore, cwd: &Path, needle: &str) -> Option
     if let Some(exact) = sessions.iter().find(|s| s.transcript.id == needle) {
         return Some(exact.clone());
     }
-    if let Some(named) = unique_match(&sessions, |s| {
-        s.name.as_deref().is_some_and(|n| n.to_lowercase() == lower)
-    }) {
+    if let Some(named) = unique_match(&sessions, |s| s.has_name(needle)) {
         return Some(named);
     }
     unique_match(&sessions, |s| {
@@ -190,6 +204,50 @@ pub fn fork_session(store: &SessionStore, cwd: &Path, source_id: &str) -> Result
         let _ = store.delete(&id);
     }
     copied.map(|()| id)
+}
+
+/// Delete session `id` of `cwd`: its transcript, every file kept beside it
+/// and its row in `store`.
+///
+/// # Errors
+///
+/// [`OpenSessionError::SessionInUse`] while the session is open, in this or
+/// another process; nothing is removed then. Any other error says what was
+/// left behind.
+pub fn delete_session(store: &SessionStore, cwd: &Path, id: &str) -> Result<()> {
+    // Its lock lasts until this function returns, so nobody appends to a
+    // session that is being deleted.
+    let transcript = Transcript::open(cwd, id);
+    if transcript.in_use() {
+        return Err(OpenSessionError::SessionInUse {
+            session_id: id.to_owned(),
+        }
+        .into());
+    }
+    // Files before the row: another process listing sessions indexes any
+    // transcript without a row, which would bring the title back.
+    remove_files(cwd, id).with_context(|| {
+        format!(
+            "session {id} was not fully deleted: its files in {} may be partly removed, \
+             and its title is still in the session index",
+            transcript::sessions_dir(cwd).display()
+        )
+    })?;
+    store.delete(id).with_context(|| {
+        format!(
+            "the files of session {id} were removed, \
+             but its title is still in the session index"
+        )
+    })
+}
+
+/// Remove the files of session `id`, checking that the transcript is gone:
+/// the core reports success for a folder it cannot list.
+fn remove_files(cwd: &Path, id: &str) -> Result<()> {
+    transcript::remove_session_files(cwd, id)?;
+    let path = session_file_path(cwd, id);
+    anyhow::ensure!(!path.try_exists()?, "{} is still there", path.display());
+    Ok(())
 }
 
 /// The name for a fork of `source`: its label with a `(fork)` suffix,
@@ -582,6 +640,142 @@ mod tests {
         assert!(by("00000000").is_none());
         assert!(by("nope").is_none());
         assert!(by("  ").is_none());
+
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    // ── deletion ─────────────────────────────────────────────────────────
+
+    const DOOMED: &str = "0000000001000-aaaaaaaa";
+    const NEIGHBOUR: &str = "0000000002000-bbbbbbbb";
+
+    /// Two named sessions, each with an attachment and an event log beside
+    /// its transcript.
+    fn seed_two_sessions(cwd: &Path) -> SessionStore {
+        let store = store_in(cwd);
+        for (id, name) in [(DOOMED, "doomed"), (NEIGHBOUR, "neighbour")] {
+            seed_session(cwd, id, &[("user", "look at this"), ("assistant", "ok")]);
+            let transcript = session_file_path(cwd, id);
+            std::fs::write(transcript.with_extension("name"), name).unwrap();
+            std::fs::write(transcript.with_extension("events.jsonl"), "{}\n").unwrap();
+            let files = transcript.with_extension("files");
+            std::fs::create_dir(&files).unwrap();
+            std::fs::write(files.join("shot.png"), "png").unwrap();
+        }
+        store.backfill(cwd).unwrap();
+        store
+    }
+
+    /// The names in the sessions folder, sorted.
+    fn files_in_sessions(cwd: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(transcript::sessions_dir(cwd))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn files_of(id: &str) -> [String; 4] {
+        ["events.jsonl", "files", "jsonl", "name"].map(|ext| format!("{id}.{ext}"))
+    }
+
+    #[test]
+    fn delete_session_removes_every_trace_of_that_session_only() {
+        let cwd = tmp_dir("delete");
+        let store = seed_two_sessions(&cwd);
+        let neighbour = store.get(NEIGHBOUR).unwrap();
+        let transcript = std::fs::read_to_string(session_file_path(&cwd, NEIGHBOUR)).unwrap();
+
+        delete_session(&store, &cwd, DOOMED).unwrap();
+
+        assert_eq!(files_in_sessions(&cwd), files_of(NEIGHBOUR));
+        assert_eq!(store.get(DOOMED).unwrap(), None);
+        assert_eq!(store.get(NEIGHBOUR).unwrap(), neighbour);
+        assert_eq!(
+            std::fs::read_to_string(session_file_path(&cwd, NEIGHBOUR)).unwrap(),
+            transcript
+        );
+        let shot = session_file_path(&cwd, NEIGHBOUR)
+            .with_extension("files")
+            .join("shot.png");
+        assert_eq!(std::fs::read_to_string(shot).unwrap(), "png");
+
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn delete_session_refuses_a_session_that_is_open() {
+        let cwd = tmp_dir("delete_open");
+        let store = seed_two_sessions(&cwd);
+        let (files, row) = (files_in_sessions(&cwd), store.get(DOOMED).unwrap());
+
+        let open = Transcript::open(&cwd, DOOMED);
+        let error = delete_session(&store, &cwd, DOOMED).unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(OpenSessionError::SessionInUse { session_id }) if session_id == DOOMED
+        ));
+        assert_eq!(files_in_sessions(&cwd), files);
+        assert_eq!(store.get(DOOMED).unwrap(), row);
+
+        drop(open);
+        delete_session(&store, &cwd, DOOMED).unwrap();
+        assert_eq!(files_in_sessions(&cwd), files_of(NEIGHBOUR));
+
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// The sessions folder refuses the removal (read-only) or hides what is
+    /// in it (write-only). Either way the session stays, and a later attempt
+    /// finishes the job.
+    #[cfg(unix)]
+    #[test]
+    fn delete_session_keeps_the_row_when_the_files_stay() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o500, 0o300] {
+            let cwd = tmp_dir(&format!("delete_denied_{mode:o}"));
+            let store = seed_two_sessions(&cwd);
+            let row = store.get(DOOMED).unwrap();
+            let folder = transcript::sessions_dir(&cwd);
+            let set_mode = |mode| {
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+
+            set_mode(mode);
+            let deleted = delete_session(&store, &cwd, DOOMED);
+            set_mode(0o700);
+
+            assert!(deleted.is_err(), "{mode:o}");
+            assert_eq!(store.get(DOOMED).unwrap(), row, "{mode:o}");
+            let listed = resolve_session(&store, &cwd, "doomed").expect("still listed");
+            assert_eq!(listed.transcript.turns, 1, "{mode:o}");
+
+            delete_session(&store, &cwd, DOOMED).unwrap();
+            assert_eq!(files_in_sessions(&cwd), files_of(NEIGHBOUR), "{mode:o}");
+
+            let _ = std::fs::remove_dir_all(&cwd);
+        }
+    }
+
+    #[test]
+    fn only_the_full_id_or_the_whole_name_is_exact() {
+        let cwd = tmp_dir("exact");
+        let store = seed_two_sessions(&cwd);
+        store.rename(DOOMED, "Flaky Hunt").unwrap();
+        let session = resolve_session(&store, &cwd, DOOMED).unwrap();
+
+        for needle in [DOOMED, "Flaky Hunt", "flaky hunt", " FLAKY HUNT "] {
+            assert!(session.is_exactly(needle), "{needle:?}");
+        }
+        // Each of these still resolves to the session.
+        for needle in ["flaky", "aaaaaaaa", "0000000001000"] {
+            let resolved = resolve_session(&store, &cwd, needle).unwrap();
+            assert_eq!(resolved.transcript.id, DOOMED);
+            assert!(!resolved.is_exactly(needle), "{needle:?}");
+        }
 
         let _ = std::fs::remove_dir_all(&cwd);
     }

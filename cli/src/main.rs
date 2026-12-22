@@ -3,6 +3,7 @@
 //!   (none)             → interactive terminal UI (chat).
 //!   resume [ID]        → reopen a past session; no id opens the picker.
 //!                        `--fork` opens a copy of it instead.
+//!   sessions delete    → delete one past session.
 //!   exec [PROMPT] / -p → one headless turn; prompt from stdin when piped.
 //!   login [--manual]   → store an API key on this machine.
 //!   logout             → remove the stored API key.
@@ -36,18 +37,18 @@ pub(crate) mod build_constants {
     include!(concat!(env!("OUT_DIR"), "/build_constants.rs"));
 }
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use sakanacode_core::client::DEFAULT_MODEL;
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{model_catalog, providers};
 
-use cli::{Cli, Command, ModuleCmd};
+use cli::{Cli, Command, ModuleCmd, SessionsCmd};
 
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
@@ -208,6 +209,9 @@ async fn run(args: Cli) -> Result<()> {
             };
             tui::run(cwd, mode, allow_network, client, engine, resume, store).await
         }
+        Some(Command::Sessions { cmd }) => match cmd {
+            SessionsCmd::Delete { session, yes } => delete_session(&cwd, &session, yes),
+        },
         // Default: the interactive terminal UI (chat), on a new session.
         None => {
             tui::run(
@@ -310,6 +314,60 @@ fn logout() -> Result<()> {
     } else {
         eprintln!("Not logged in.");
     }
+    Ok(())
+}
+
+/// Delete the session of `cwd` that `needle` names, once the user confirms.
+///
+/// `yes` skips the question, and `needle` must then be the full id or the
+/// exact name. Declining is an error, so a zero exit status always means that
+/// the session is gone.
+fn delete_session(cwd: &Path, needle: &str, yes: bool) -> Result<()> {
+    // Not `open_store`: with its in-memory fallback the files would go while
+    // the title stayed in the real index.
+    let path = SessionStore::default_path().context("no home folder for $SAKANA_HOME")?;
+    let store = SessionStore::open(&path)?;
+    let session = sessions::find_session(&store, cwd, needle)?;
+    let id = &session.transcript.id;
+    // Pasted text or model output: an escape sequence would reach the terminal.
+    let label = session.label().replace(char::is_control, " ");
+    if yes {
+        // A script that runs the same command twice must not go on to delete
+        // a session with a similar name.
+        anyhow::ensure!(
+            session.is_exactly(needle),
+            "{needle:?} matches session \"{label}\" ({id}) only partially; \
+             `--yes` needs the full id or the exact name"
+        );
+    } else {
+        anyhow::ensure!(
+            std::io::stdin().is_terminal(),
+            "cannot ask before deleting session \"{label}\" ({id}): stdin is not a terminal. \
+             Pass `--yes` with the full id or the exact name to delete without asking."
+        );
+        let mut stderr = std::io::stderr().lock();
+        write!(
+            stderr,
+            "Session:       {label}\n\
+             ID:            {id}\n\
+             User messages: {}\n\
+             Delete it? This cannot be undone. [y/N] ",
+            session.transcript.turns
+        )?;
+        stderr.flush()?;
+        drop(stderr);
+
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .context("read the answer")?;
+        anyhow::ensure!(
+            spawn::is_yes(&answer),
+            "cancelled; session {id} was not deleted"
+        );
+    }
+    sessions::delete_session(&store, cwd, id)?;
+    eprintln!("Deleted session \"{label}\" ({id}).");
     Ok(())
 }
 

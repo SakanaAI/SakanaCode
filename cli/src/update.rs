@@ -39,7 +39,7 @@ const RELEASE: bool = option_env!("SAKANA_RELEASE_VERSION").is_some();
 
 const BIN: &str = "sakana";
 const CHANNEL: &str = crate::build_constants::UPDATER_CHANNEL;
-const BASE_URL: &str = "https://dl.code.sakana.ai/cli";
+const BASE_URL: &str = crate::build_constants::UPDATER_BASE_URL;
 const INSTALL_HINT: &str = "curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh";
 /// What `install` adds to a shell profile when `~/.local/bin` is not on PATH.
 const PATH_LINE: &str = r#"export PATH="$HOME/.local/bin:$PATH""#;
@@ -385,9 +385,12 @@ fn platform() -> Result<String> {
 /// The release host. Overridable for testing against a local feed; the
 /// signature check still pins releases to the embedded key.
 fn base_url() -> String {
-    std::env::var("SAKANA_UPDATE_BASE_URL")
-        .map(|url| url.trim_end_matches('/').to_string())
-        .unwrap_or_else(|_| BASE_URL.to_string())
+    base_url_or_default(std::env::var("SAKANA_UPDATE_BASE_URL").ok())
+}
+
+fn base_url_or_default(runtime_override: Option<String>) -> String {
+    let url = runtime_override.as_deref().unwrap_or(BASE_URL);
+    url.trim_end_matches('/').to_string()
 }
 
 fn http() -> Result<reqwest::Client> {
@@ -697,6 +700,18 @@ mod tests {
             .append_data(&mut header, BIN, script.as_bytes())
             .unwrap();
         builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn the_runtime_override_wins_over_the_built_in_release_host() {
+        let built_in = option_env!("SAKANA_CODE_BUILD_UPDATER_BASE_URL")
+            .filter(|url| !url.is_empty())
+            .unwrap_or("https://dl.code.sakana.ai/cli");
+        assert_eq!(base_url_or_default(None), built_in.trim_end_matches('/'));
+        assert_eq!(
+            base_url_or_default(Some("http://127.0.0.1:8000/cli/".to_string())),
+            "http://127.0.0.1:8000/cli"
+        );
     }
 
     #[test]

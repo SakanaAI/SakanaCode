@@ -205,10 +205,6 @@ If bubblewrap is unavailable or cannot run, Sakana Code falls back to Landlock a
 
 Run `sakana doctor` to check the active sandbox configuration.
 
-### Tools That Need Credentials
-
-In `read-only` and `workspace-write`, credential files listed above are intentionally unreadable. Commands that need them may fail in restricted modes. A narrower solution is tracked in [#44](https://github.com/SakanaAI/SakanaCode/issues/44).
-
 ---
 
 ## 3. Headless & Scripting (`sakana exec` / `-p`)

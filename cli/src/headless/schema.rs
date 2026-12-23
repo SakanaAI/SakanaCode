@@ -104,7 +104,7 @@ impl Metrics {
 pub fn outcome_word(exit_code: i32) -> &'static str {
     match exit_code {
         0 => "complete",
-        130 => "interrupted",
+        129 | 130 | 143 => "interrupted",
         _ => "error",
     }
 }
@@ -203,6 +203,8 @@ mod tests {
             "in 2500 (cached 1000) · out 250 · context 1500 · complete in 1.8s"
         );
         assert_eq!(outcome_word(130), "interrupted");
+        assert_eq!(outcome_word(143), "interrupted");
+        assert_eq!(outcome_word(129), "interrupted");
         assert_eq!(outcome_word(1), "error");
     }
 }

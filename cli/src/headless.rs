@@ -8,7 +8,9 @@
 //! stdout is codex-schema JSON Lines and stderr stays silent, so even a
 //! `2>&1` consumer parses cleanly. Every native event is also appended to
 //! `<session>.events.jsonl` beside the transcript, so metrics survive any
-//! pipe. Exit codes: 0 complete, 1 error, 130 interrupted.
+//! pipe. Exit codes: 0 complete, 1 error, 130 interrupted; a run interrupted
+//! by a signal exits with 128 plus its number (SIGINT 130, SIGTERM 143, SIGHUP
+//! 129).
 //!
 //! The core has no approval prompts — the sandbox [`Policy`] bound at spawn
 //! decides all tool access — so a headless run can never block on a human.
@@ -16,13 +18,15 @@
 //! This file owns only the RUN ORCHESTRATION (gates → spawn → submit →
 //! settle); the reusable pieces live in submodules so both stay small as the
 //! surface grows: [`schema`] is the codex output contract, [`event_log`] the
-//! native-event JSONL, and [`drain`] the per-turn event pump.
+//! native-event JSONL, [`drain`] the per-turn event pump, and [`stop`] the
+//! signals that end a run early.
 //!
 //! [`Policy`]: sakanacode_core::policy::Policy
 
 mod drain;
 mod event_log;
 mod schema;
+mod stop;
 
 pub(crate) use drain::without_pragmas;
 
@@ -52,8 +56,12 @@ pub struct Options {
 }
 
 /// Run a single turn and exit. `Error` terminal → exit(1); `TurnAborted` →
-/// exit(130); `TurnComplete` → exit(0). `prompt: None` reads the prompt from
-/// stdin (the `echo "…" | sakana -p` shape).
+/// exit(130), or 128 plus the number of the signal that interrupted the turn;
+/// `TurnComplete` → exit(0). `prompt: None` reads the prompt from stdin (the
+/// `echo "…" | sakana -p` shape).
+///
+/// A signal that finds the run unable to wind down ends it after a grace
+/// period, with that signal's code.
 ///
 /// In `--json` mode even pre-flight failures (no key, empty prompt, broken
 /// engine) keep the contract: a `turn.failed` line on stdout, exit 1, stderr
@@ -172,18 +180,17 @@ async fn run_inner(
         eprintln!("Sakana Code");
     }
 
+    // Before the turn is submitted: from then on it can start a command, which
+    // a signal's default action would leave running.
+    let signals = stop::listen();
     let sub_id = convo.submitter().user_input(prompt);
     let started = Instant::now();
-    // First Ctrl-C interrupts the turn (drains to TurnAborted → exit 130);
-    // a second one falls back to the OS default and kills the process.
-    let interrupter = convo.submitter();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            interrupter.interrupt();
-        }
-    });
+    let stop_code = stop::interrupt_on_first(signals, convo.submitter());
     let (mut exit_code, last_message, metrics) =
         drain::drain_turn(&mut convo, &sub_id, opts, &mut out, &mut log).await;
+    if exit_code == 130 {
+        exit_code = stop_code.get().copied().unwrap_or(exit_code);
+    }
 
     // `-o/--output-last-message`: persist the final assistant text — only
     // when there is one, so file presence is a meaningful success signal.

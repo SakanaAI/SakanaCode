@@ -97,7 +97,12 @@ impl CappedCapture {
     }
 }
 
-/// Read `stream` to EOF, keeping at most `cap` bytes.
+/// Receives a process's output as it is read, before the cap. Each stream
+/// hands over whole characters only, so two streams can share one sink.
+pub type OutputSink<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// Read `stream` to EOF, keeping at most `cap` bytes and showing `sink` all
+/// of it.
 ///
 /// The whole stream is consumed so a child cannot block on a full pipe; bytes
 /// beyond `cap` are counted but not retained.
@@ -105,7 +110,11 @@ impl CappedCapture {
 /// # Errors
 ///
 /// When reading the stream fails.
-pub async fn read_capped<R>(stream: Option<R>, cap: usize) -> io::Result<CappedCapture>
+pub async fn read_capped<R>(
+    stream: Option<R>,
+    cap: usize,
+    sink: OutputSink<'_>,
+) -> io::Result<CappedCapture>
 where
     R: AsyncRead + Unpin,
 {
@@ -117,25 +126,51 @@ where
         return Ok(capture);
     };
     let mut chunk = vec![0u8; 8192];
+    // The bytes of a character whose end has not been read yet.
+    let mut held = Vec::new();
     loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
+        held.extend_from_slice(&chunk[..n]);
+        let whole = held.len() - unfinished_tail(&held);
+        sink(&String::from_utf8_lossy(&held[..whole]));
+        held.drain(..whole);
         capture.total += n as u64;
         let room = cap.saturating_sub(capture.kept.len());
         if room > 0 {
             capture.kept.extend_from_slice(&chunk[..n.min(room)]);
         }
     }
+    if !held.is_empty() {
+        sink(&String::from_utf8_lossy(&held));
+    }
     Ok(capture)
+}
+
+/// How many bytes at the end of `bytes` start a character and do not finish it.
+fn unfinished_tail(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let needs = match bytes[bytes.len() - back] {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            // A continuation byte: its lead is further back.
+            0x80..=0xBF => continue,
+            _ => return 0,
+        };
+        return if needs > back { back } else { 0 };
+    }
+    0
 }
 
 /// Collect both process outputs and the exit code under a deadline.
 ///
 /// Reading continues to EOF for each stream. `cap` bounds each retained
-/// capture; `None` keeps every byte. On cancellation or timeout, the caller
-/// must drop the process to stop it.
+/// capture; `None` keeps every byte. `sink` is shown both streams as they
+/// arrive. On cancellation or timeout, the caller must drop the process to
+/// stop it.
 ///
 /// # Errors
 ///
@@ -149,6 +184,7 @@ pub async fn collect_process_outputs<O, E, W>(
     wait: W,
     cancel: &CancellationToken,
     timeout: std::time::Duration,
+    sink: OutputSink<'_>,
 ) -> anyhow::Result<(CappedCapture, CappedCapture, i32)>
 where
     O: AsyncRead + Unpin,
@@ -157,8 +193,8 @@ where
 {
     let cap = cap.unwrap_or(usize::MAX);
     let run = async {
-        let stdout = read_capped(stdout, cap);
-        let stderr = read_capped(stderr, cap);
+        let stdout = read_capped(stdout, cap, sink);
+        let stderr = read_capped(stderr, cap, sink);
         let (stdout, stderr, code) = tokio::join!(stdout, stderr, wait);
         anyhow::Ok((
             stdout.context("read stdout")?,
@@ -209,12 +245,33 @@ mod tests {
 
     #[tokio::test]
     async fn read_capped_keeps_the_prefix_and_counts_dropped_bytes() {
-        let capture = read_capped(Some(&b"abcdef"[..]), 3).await.unwrap();
+        let capture = read_capped(Some(&b"abcdef"[..]), 3, &|_| {}).await.unwrap();
 
         assert_eq!(
             capture.render("stdout"),
             "abc\n[stdout capture capped: kept first 3 of 6 bytes, 3 bytes dropped]\n"
         );
+    }
+
+    /// A character split across two reads reaches the sink whole, and an
+    /// invalid byte before it does not cost it.
+    #[tokio::test]
+    async fn read_capped_shows_the_sink_whole_characters() {
+        let (mut tx, rx) = tokio::io::duplex(8);
+        let seen = std::sync::Mutex::new(String::new());
+        let sink = |text: &str| seen.lock().unwrap().push_str(text);
+        let write = async {
+            use tokio::io::AsyncWriteExt as _;
+            let bytes = b"a\xff\xe6\x97\xa5";
+            tx.write_all(&bytes[..3]).await.unwrap();
+            tx.flush().await.unwrap();
+            tokio::task::yield_now().await;
+            tx.write_all(&bytes[3..]).await.unwrap();
+            drop(tx);
+        };
+        let (capture, ()) = tokio::join!(read_capped(Some(rx), 1024, &sink), write);
+        assert_eq!(capture.unwrap().total, 5);
+        assert_eq!(seen.into_inner().unwrap(), "a\u{fffd}日");
     }
 
     #[tokio::test]
@@ -229,6 +286,7 @@ mod tests {
             wait,
             &cancel,
             std::time::Duration::from_secs(1),
+            &|_| {},
         )
         .await
         .unwrap();
@@ -250,6 +308,7 @@ mod tests {
             wait,
             &cancel,
             std::time::Duration::from_secs(1),
+            &|_| {},
         )
         .await
         .unwrap();

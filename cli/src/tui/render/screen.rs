@@ -32,6 +32,13 @@ pub(in crate::tui) struct Screen {
     cursor_row: usize,
     width: u16,
     height: u16,
+    /// The shortest the terminal has been since the last paint.
+    lowest: u16,
+    /// Committed rows known to be on screen right above the tail, the ones
+    /// an overlay covers included.
+    above: Vec<Line<'static>>,
+    /// How many of the last `above` rows the overlay covers.
+    covered: usize,
 }
 
 impl Screen {
@@ -41,19 +48,37 @@ impl Screen {
             cursor_row: 0,
             width: 0,
             height: 0,
+            lowest: 0,
+            above: Vec::new(),
+            covered: 0,
         }
     }
 
     /// Forget everything painted. The next draw repaints the whole tail from
     /// the current cursor row — used at startup and after a suspend, when
     /// foreign output (login prompts, shell) moved the cursor. The width
-    /// stays: a terminal resized meanwhile (under the Ctrl+O view, the
-    /// picker, an editor) re-wrapped the scrollback, so the next frame
+    /// stays: a terminal resized meanwhile (under the picker or an
+    /// editor) re-wrapped the scrollback, so the next frame
     /// reflows.
     pub(in crate::tui) fn reset(&mut self) {
         self.prev.clear();
         self.cursor_row = 0;
         self.height = 0;
+        self.above.clear();
+        self.covered = 0;
+    }
+
+    /// Forget which committed rows sit above the tail, once something else
+    /// may have written to the terminal. Rows an overlay covers right now are
+    /// kept: they are on no screen, and still have to be printed back.
+    pub(in crate::tui) fn forget_above(&mut self) {
+        self.above.drain(..self.above.len() - self.covered);
+    }
+
+    /// Note a resize to `th` rows. Paints are held back while a resize or a
+    /// full-screen view lasts, so the next one may see only the final size.
+    pub(in crate::tui) fn resized(&mut self, th: u16) {
+        self.lowest = self.lowest.min(th);
     }
 
     /// Whether `tw` differs from the width of the last paint. The terminal
@@ -71,7 +96,10 @@ impl Screen {
     ///
     /// `flush` is committed transcript lines to emit into scrollback (each
     /// exactly once); `tail` is the full live tail painted into a buffer;
-    /// `cursor` is the composer's cursor within that buffer. Width-CHANGED
+    /// `cursor` is the composer's cursor within that buffer; `overlay` is how
+    /// many of the tail's rows a palette or modal adds. Those cover committed
+    /// rows instead of scrolling them away, and the covered rows are printed
+    /// back in place as the overlay shrinks. Width-CHANGED
     /// frames follow a [`Self::hard_clear`] (see [`Self::needs_reflow`]).
     pub(super) fn draw<W: Write>(
         &mut self,
@@ -80,11 +108,25 @@ impl Screen {
         flush: &[Line<'static>],
         tail: &Buffer,
         cursor: Option<Position>,
+        overlay: usize,
     ) -> std::io::Result<()> {
         let (tw, th) = size;
         let (rows, cursor) = clip_rows(tail, th, cursor);
 
+        // A terminal that got shorter may have pushed as many rows into
+        // scrollback, out of the cursor's reach, and growing again does not
+        // bring them back everywhere.
+        let mut above = self.above.clone();
+        let shown = above.len() - self.covered;
+        let lost = shown.min(self.height.saturating_sub(self.lowest.min(th)) as usize);
+        above.drain(..lost);
+        let shown = shown - lost;
+        above.extend_from_slice(flush);
+        let covered = overlay.min(above.len());
+        let keep = above.len() - covered;
+
         let full = !flush.is_empty()
+            || covered != self.covered
             || tw != self.width
             || th != self.height
             || rows.len() != self.prev.len();
@@ -93,15 +135,13 @@ impl Screen {
         out.push_str(esc::SYNC_BEGIN);
         out.push_str(esc::CURSOR_HIDE);
         out.push('\r');
-        if self.cursor_row > 0 {
-            out.push_str(&esc::up(self.cursor_row));
-        }
+        move_rows(&mut out, self.cursor_row + shown.saturating_sub(keep), 0);
 
         let cur = if full {
             // Wipe the old tail, emit committed lines (they scroll into the
             // terminal's history), then repaint the whole tail under them.
             out.push_str(esc::ERASE_BELOW);
-            for line in flush {
+            for line in &above[shown.min(keep)..keep] {
                 out.push_str(&line_to_ansi(line, tw));
                 out.push_str("\r\n");
             }
@@ -121,9 +161,14 @@ impl Screen {
             at
         };
 
+        let room = (th as usize).saturating_sub(rows.len());
         self.park_and_store(&mut out, cur, rows, cursor, tw, th);
         w.write_all(out.as_bytes())?;
-        w.flush()
+        w.flush()?;
+        above.drain(..keep.saturating_sub(room));
+        self.above = above;
+        self.covered = covered;
+        Ok(())
     }
 
     /// Park the hardware cursor and store the frame state. `cur` is the
@@ -156,6 +201,7 @@ impl Screen {
         self.prev = rows;
         self.width = tw;
         self.height = th;
+        self.lowest = th;
     }
 
     /// `/clear` and a width change: hard-wipe the terminal — visible screen
@@ -168,8 +214,8 @@ impl Screen {
         Ok(())
     }
 
-    /// Wipe the painted tail off the screen, leaving the cursor where its top
-    /// row began.
+    /// Wipe the painted tail off the screen and print back the rows it
+    /// covered, leaving the cursor right below the transcript.
     ///
     /// Used before flows that take the whole screen and come back (the session
     /// selector, login, editor, Ctrl+O) and when the session exits: leaving
@@ -184,9 +230,15 @@ impl Screen {
         move_rows(&mut out, self.cursor_row, 0);
         out.push('\r');
         out.push_str(esc::ERASE_BELOW);
+        for line in &self.above[self.above.len() - self.covered..] {
+            out.push_str(&line_to_ansi(line, self.width));
+            out.push_str("\r\n");
+        }
         w.write_all(out.as_bytes())?;
         w.flush()?;
-        self.reset();
+        self.prev.clear();
+        self.cursor_row = 0;
+        self.covered = 0;
         Ok(())
     }
 }
@@ -258,7 +310,7 @@ mod tests {
     ) -> String {
         let mut out = Vec::new();
         let buf = tail_buf(rows, size.0);
-        screen.draw(&mut out, size, flush, &buf, cursor).unwrap();
+        screen.draw(&mut out, size, flush, &buf, cursor, 0).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -393,6 +445,41 @@ mod tests {
         let next = draw_str(&mut s, (40, 12), &[], &["live", "composer", "status"], None);
         assert!(next.contains("\x1b[0J"), "state forgotten: full repaint");
         assert!(next.contains("composer"), "rows repainted");
+    }
+
+    /// Rows a shrinking terminal may have scrolled away are not covered, even
+    /// when it is back to full height by the next paint.
+    #[test]
+    fn a_shrink_between_paints_limits_what_an_overlay_covers() {
+        let mut s = Screen::new();
+        let flush: Vec<_> = (0..10).map(|i| Line::raw(format!("row {i}"))).collect();
+        draw_str(&mut s, (40, 14), &flush, &["composer", "status"], None);
+        s.resized(6);
+        s.resized(14);
+        let tail = tail_buf(&["1", "2", "3", "4", "5", "composer", "status"], 40);
+        s.draw(&mut Vec::new(), (40, 14), &[], &tail, None, 5)
+            .unwrap();
+        assert_eq!(s.covered, 2, "10 rows, 8 of them maybe gone");
+    }
+
+    /// After foreign output an overlay covers nothing it cannot be sure of,
+    /// and one already open still gives back what it covers.
+    #[test]
+    fn foreign_output_limits_an_overlay_to_the_rows_it_already_covers() {
+        let mut s = Screen::new();
+        let flush: Vec<_> = (0..10).map(|i| Line::raw(format!("row {i}"))).collect();
+        let open = tail_buf(&["1", "2", "3", "composer"], 40);
+        s.draw(&mut Vec::new(), (40, 14), &flush, &open, None, 3)
+            .unwrap();
+        s.forget_above();
+        let closed = draw_str(&mut s, (40, 14), &[], &["composer"], None);
+        assert!(closed.contains("row 7") && closed.contains("row 9"));
+        assert!(!closed.contains("row 6"), "it is still on screen: {closed}");
+
+        s.forget_above();
+        s.draw(&mut Vec::new(), (40, 14), &[], &open, None, 3)
+            .unwrap();
+        assert_eq!(s.covered, 0);
     }
 
     /// The cursor parks at the composer position, relative to the tail.

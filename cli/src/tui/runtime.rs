@@ -134,10 +134,10 @@ impl Runtime {
         }
     }
 
-    /// Back to the main screen; the next chat frame repaints the tail.
+    /// Back to the main screen; the next chat frame repaints the tail that
+    /// opening the view erased.
     fn close_alt(&mut self) {
         self.alt = None;
-        self.screen.reset();
     }
 
     /// One chat frame, unless a resize debounce is holding repaints.
@@ -166,7 +166,8 @@ impl Runtime {
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
-                    if matches!(ev, CtEvent::Resize(..)) {
+                    if let CtEvent::Resize(_, rows) = ev {
+                        self.screen.resized(rows);
                         self.resize_hold =
                             Some(std::time::Instant::now() + Self::RESIZE_HOLD);
                     }
@@ -204,7 +205,10 @@ impl Runtime {
             continued = async { self.continued_rx.as_mut().expect("guarded").recv().await },
                 if self.continued_rx.is_some() => match continued {
                 // Whatever the terminal holds now, it may not be ours.
-                Some(()) => self.advertised = None,
+                Some(()) => {
+                    self.advertised = None;
+                    self.screen.forget_above();
+                }
                 None => self.continued_rx = None,
             },
             _ = self.tick.tick() => self.app.on_tick(),

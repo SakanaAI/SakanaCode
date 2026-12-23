@@ -22,6 +22,9 @@ use crate::update::Status;
 /// Composer text rows on screen at once; a longer prompt scrolls.
 const COMPOSER_MAX_ROWS: usize = 10;
 
+/// Slash palette rows on screen at once; a longer list follows the selection.
+const PALETTE_MAX_ROWS: usize = 8;
+
 impl App {
     /// The composer area's text as wrapped rows at terminal `width`: the
     /// draft, or the history match shown in its place. The caret and the
@@ -33,13 +36,17 @@ impl App {
         shown.rows((width as usize).saturating_sub(3).max(1))
     }
 
-    /// The slash palette's rows (none while it is closed, or while a history
-    /// search has the keys).
+    /// The slash palette's rows on screen (none while it is closed, or while a
+    /// history search has the keys).
     fn palette_lines(&self) -> Vec<Line<'static>> {
         if self.history_search.is_some() {
             return Vec::new();
         }
-        slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds)
+        let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
+        // Uncapped, a long list would hide the whole transcript.
+        let selected = self.palette_selected.min(rows.len().saturating_sub(1));
+        let top = (selected + 1).saturating_sub(PALETTE_MAX_ROWS);
+        rows.into_iter().skip(top).take(PALETTE_MAX_ROWS).collect()
     }
 
     /// Rows the inline tail occupies at `width`: live region + palette +
@@ -58,6 +65,17 @@ impl App {
         let fixed = live + self.palette_lines().len() as u16 + 3;
         let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS) as u16;
         fixed + text_rows.min(height.saturating_sub(fixed)).max(1)
+    }
+
+    /// Rows of [`Self::tail_height`] that the open palette or modal adds.
+    pub(in crate::tui) fn overlay_height(&self, width: u16, height: u16) -> u16 {
+        if self.modal.is_none() && self.palette_lines().is_empty() {
+            return 0;
+        }
+        let live = self.live_lines_capped(width, Self::LIVE_TEXT_ROWS).len();
+        let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS);
+        self.tail_height(width, height)
+            .saturating_sub((live + 3 + text_rows) as u16)
     }
 
     /// Paint the inline tail (live region, palette, composer, status)

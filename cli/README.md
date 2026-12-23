@@ -43,6 +43,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/help` | List the commands and keyboard shortcuts |
 | `/status` | Show the session, model, reasoning effort, workspace, permissions, network, and web search state |
 | `/usage` | Show plan usage percentages and when limits reset |
+| `/agents` | Watch the sub-agents this session started: their status, and the selected one's log as it grows (`Esc` goes back; the agents keep running) |
 | `/model [name]` | Switch the model and reasoning effort |
 | `/effort [level]` | Switch the reasoning effort (`high`, `xhigh`) |
 | `/compact` | Compact the conversation to free up context |

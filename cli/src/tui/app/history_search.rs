@@ -500,7 +500,7 @@ mod tests {
             app.on_term_event(key.clone());
             assert_eq!(paint(&mut app, 80), screen, "{key:?}");
         }
-        assert!(!app.tool_view_open() && !app.should_quit);
+        assert!(!app.full_screen_open() && !app.should_quit);
         assert_eq!(app.take_request(), None);
         assert_eq!((draft(&app), app.mode()), (text, mode));
     }

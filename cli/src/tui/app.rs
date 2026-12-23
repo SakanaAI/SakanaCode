@@ -5,8 +5,9 @@
 //! concern lives in its own file: input in `keys`/`composer`, protocol
 //! folding in `events`, painting in `transcript`/`chrome`, permission modes
 //! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`, the
-//! Ctrl+R search in `history_search`.
+//! `/agents` view in `agents_view`, the Ctrl+R search in `history_search`.
 
+mod agents_view;
 mod chrome;
 mod composer;
 mod events;
@@ -28,6 +29,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use sakanacode_core::middleware::ExtCmd;
 use sakanacode_core::model_catalog;
 use sakanacode_core::providers::{self, Quota};
@@ -175,6 +178,9 @@ pub struct App {
     /// The Ctrl+O tool call view. While open it owns the keyboard and the
     /// whole screen (see [`tool_view`]).
     tool_view: Option<tool_view::ToolView>,
+    /// The `/agents` view, which takes the keyboard and the screen the same
+    /// way (see [`agents_view`]).
+    agents_view: Option<agents_view::AgentsView>,
     /// The Ctrl+R prompt history search. While open it owns the keyboard, and
     /// its match paints in place of the draft (see [`history_search`]).
     history_search: Option<history_search::HistorySearch>,
@@ -242,6 +248,7 @@ impl App {
             ext_cmds: Vec::new(),
             modal: None,
             tool_view: None,
+            agents_view: None,
             history_search: None,
             known_models: None,
             model_due: None,
@@ -403,6 +410,21 @@ impl App {
             if modal.usage_due(Instant::now()) {
                 self.request = Some(Request::Usage);
             }
+        }
+        self.tick_agents_view();
+    }
+
+    /// Whether a view holds the whole screen, in place of the chat.
+    pub(in crate::tui) fn full_screen_open(&self) -> bool {
+        self.tool_view.is_some() || self.agents_view.is_some()
+    }
+
+    /// Paint the open view over the whole screen.
+    pub(in crate::tui) fn render_full_screen(&mut self, area: Rect, buf: &mut Buffer) {
+        if self.agents_view.is_some() {
+            self.render_agents_view(area, buf);
+        } else {
+            self.render_tool_view(area, buf);
         }
     }
 

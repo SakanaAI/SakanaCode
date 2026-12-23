@@ -157,6 +157,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/help` | List all slash commands and keyboard shortcuts |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
 | `/usage` | Show plan usage percentages and window/weekly reset times |
+| `/agents` | Watch the sub-agents this session started: their status, and the selected one's log as it grows (`Esc` goes back; the agents keep running) |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
 | `/effort [level]` | Switch reasoning effort (`high`, `xhigh`) |
 | `/compact` | Compact conversation history to free up context window space |

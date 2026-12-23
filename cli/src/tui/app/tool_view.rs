@@ -227,7 +227,7 @@ fn prompt_row(text: &str, width: usize) -> Line<'static> {
 }
 
 /// The first line of `text` with anything on it, trimmed.
-fn first_line(text: &str) -> Option<&str> {
+pub(super) fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
@@ -242,11 +242,6 @@ impl App {
             page: 0,
             wrapped: None,
         });
-    }
-
-    /// Whether the Ctrl+O view holds the screen.
-    pub(in crate::tui) fn tool_view_open(&self) -> bool {
-        self.tool_view.is_some()
     }
 
     /// The view owns the keyboard while it is open. Esc, q, Ctrl+O and
@@ -285,7 +280,7 @@ impl App {
 
     /// Paint the view over the whole screen: heading, the list, what the
     /// session is doing, the keys.
-    pub(in crate::tui) fn render_tool_view(&mut self, area: Rect, buf: &mut Buffer) {
+    pub(super) fn render_tool_view(&mut self, area: Rect, buf: &mut Buffer) {
         let width = area.width as usize;
         let hints = ui::hints(
             &[
@@ -475,7 +470,7 @@ mod tests {
     async fn opens_on_the_running_call_in_full() {
         let mut app = running_session();
         app.on_term_event(ctrl('o'));
-        assert!(app.tool_view_open());
+        assert!(app.full_screen_open());
         let rows = screen(&mut app, 80, 24);
         let text = rows.join("\n");
         assert!(
@@ -547,7 +542,7 @@ mod tests {
             assert!(!text.contains("42 passed"), "folded: {text}");
             typ(&mut app, "hi");
             app.on_term_event(close);
-            assert!(!app.tool_view_open());
+            assert!(!app.full_screen_open());
             assert!(app.is_busy(), "the turn runs on");
             assert!(!app.exit_armed, "ctrl+c only closed the view");
             assert!(
@@ -685,7 +680,7 @@ mod tests {
             KeyCode::Char('o'),
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         ));
-        assert!(!app.tool_view_open());
+        assert!(!app.full_screen_open());
     }
 
     /// Only the rows on screen are built, and both ends of a long history

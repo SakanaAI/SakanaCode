@@ -304,7 +304,7 @@ fn render_block_tail(
 
 /// Whether `block` is a successful `read_file` call. Consecutive ones share
 /// a transcript row (see [`render_read_group`]).
-fn is_ok_read_file(block: &Block) -> bool {
+pub(super) fn is_ok_read_file(block: &Block) -> bool {
     matches!(
         block,
         Block::Tool {
@@ -499,7 +499,7 @@ impl Transcript {
     }
 
     /// Paint-ready lines for blocks `from..to`, a run of reads as one row.
-    fn lines(
+    pub(super) fn lines(
         &self,
         from: usize,
         to: usize,

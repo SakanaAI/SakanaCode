@@ -115,6 +115,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: usage,
     },
     SlashCmd {
+        name: "agents",
+        aliases: &[],
+        desc: "Watch this session's sub-agents and read their logs",
+        needs_idle: false,
+        run: agents,
+    },
+    SlashCmd {
         name: "model",
         aliases: &[],
         desc: "Switch the model and reasoning effort",
@@ -250,6 +257,11 @@ fn status(app: &mut App, _args: &str) {
 fn usage(app: &mut App, _args: &str) {
     app.modal = Some(Modal::new(Panel::Usage(None)));
     app.request = Some(Request::Usage);
+}
+
+/// `/agents`: the view reads the agents' logs itself, so it opens at once.
+fn agents(app: &mut App, _args: &str) {
+    app.open_agents_view();
 }
 
 /// `/clear`, with Codex semantics: the transcript drops to the banner, the

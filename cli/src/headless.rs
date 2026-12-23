@@ -45,7 +45,7 @@ use schema::{outcome_word, turn_failed};
 pub struct Options {
     /// Emit codex-aligned JSON Lines instead of human text.
     pub json: bool,
-    /// Write the final assistant message to this path before exiting.
+    /// Write the final assistant message to this path if the run completes.
     pub output_last_message: Option<PathBuf>,
     /// The session index the run registers in.
     pub store: Arc<SessionStore>,
@@ -185,13 +185,18 @@ async fn run_inner(
     let (mut exit_code, last_message, metrics) =
         drain::drain_turn(&mut convo, &sub_id, opts, &mut out, &mut log).await;
 
-    // `-o/--output-last-message`: persist the final assistant text — only
-    // when there is one, so file presence is a meaningful success signal.
-    // A write failure is reported but never masks the turn's exit code.
+    // `-o/--output-last-message`: persist the final assistant text. A run that
+    // did not complete leaves the file alone: its last message is an interim
+    // step, and writing it would destroy an earlier run's result.
     if let Some(path) = opts.output_last_message.as_deref() {
-        if last_message.is_empty() {
+        let skipped = match exit_code {
+            0 if !last_message.is_empty() => None,
+            0 => Some("no assistant message"),
+            _ => Some("run did not complete"),
+        };
+        if let Some(reason) = skipped {
             if !opts.json {
-                eprintln!("no assistant message; {} not written", path.display());
+                eprintln!("{reason}; {} not written", path.display());
             }
         } else if let Err(e) = write_last_message(&cwd, path, &last_message)
             .with_context(|| format!("writing last message to {}", path.display()))
@@ -202,9 +207,7 @@ async fn run_inner(
             } else {
                 eprintln!("error: {e:#}");
             }
-            if exit_code == 0 {
-                exit_code = 1;
-            }
+            exit_code = 1;
         }
     }
 

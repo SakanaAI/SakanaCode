@@ -123,6 +123,12 @@ pub struct SessionPicker {
     context: Context,
     /// List rows the screen currently has room for, measured each frame.
     viewport: usize,
+    /// Ctrl+D was pressed: the footer asks, and `y` deletes the selection.
+    confirming_delete: bool,
+    /// The session whose deletion was confirmed, for [`run`] to carry out.
+    delete_request: Option<String>,
+    /// Why the last deletion did not happen, until the next key.
+    notice: Option<String>,
 }
 
 impl SessionPicker {
@@ -146,6 +152,9 @@ impl SessionPicker {
             current_id,
             context,
             viewport: DEFAULT_VIEWPORT,
+            confirming_delete: false,
+            delete_request: None,
+            notice: None,
         }
     }
 
@@ -195,6 +204,33 @@ impl SessionPicker {
         self.selection()
             .filter(|session| !session.transcript.damaged)
             .map(|s| s.transcript.id.clone())
+    }
+
+    /// Ctrl+D: ask before deleting the selected session. The one the app is
+    /// on is refused.
+    fn ask_delete(&mut self) {
+        let Some(session) = self.selection() else {
+            return;
+        };
+        if self.current_id.as_deref() == Some(session.transcript.id.as_str()) {
+            self.notice = Some("The current session can't be deleted".to_string());
+        } else {
+            self.confirming_delete = true;
+        }
+    }
+
+    /// Fold the outcome of deleting `id`: its row goes and the selection
+    /// stays where it was, or the footer says why it is still there.
+    fn on_deleted(&mut self, id: &str, outcome: anyhow::Result<()>) {
+        if let Err(e) = outcome {
+            self.notice = Some(format!("Not deleted: {e:#}"));
+            return;
+        }
+        let (selected, top) = (self.selected, self.top);
+        self.sessions.retain(|s| s.transcript.id != id);
+        self.refilter();
+        self.selected = selected.min(self.matches.len().saturating_sub(1));
+        self.top = top.min(self.selected);
     }
 
     /// The selected session, if any row matches.
@@ -262,6 +298,7 @@ impl SessionPicker {
             CtEvent::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
             // The search field is one line: a paste's line breaks are dropped.
             CtEvent::Paste(text) => {
+                self.confirming_delete = false;
                 text.chars()
                     .filter(|c| !c.is_control())
                     .for_each(|c| self.insert(c));
@@ -273,8 +310,17 @@ impl SessionPicker {
 
     fn on_key(&mut self, key: KeyEvent) -> Option<Picked> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        self.notice = None;
+        // Any key answers the question; only `y` says yes. Ctrl+D and Enter
+        // do not: a held key would delete, or resume, the sessions after it.
+        let confirming = std::mem::take(&mut self.confirming_delete);
         match key.code {
             KeyCode::Char('c') if ctrl => return Some(Picked::Quit),
+            KeyCode::Char('d') if ctrl => self.ask_delete(),
+            KeyCode::Char('y') if confirming && !ctrl => {
+                self.delete_request = self.selection().map(|s| s.transcript.id.clone());
+            }
+            KeyCode::Enter | KeyCode::Esc if confirming => {}
             KeyCode::Char('e') if ctrl => self.toggle_expand(),
             KeyCode::Up => self.move_sel(-1),
             KeyCode::Down => self.move_sel(1),
@@ -662,8 +708,19 @@ impl SessionPicker {
 
     /// The key hints. Spelled by [`ui::hints`] like every other screen; only
     /// the verbs are this screen's own — and Esc is named for what it
-    /// actually does from here.
+    /// actually does from here. A pending deletion asks here instead, and one
+    /// that failed says why above them.
     fn hint_lines(&self, width: usize, pane_available: bool) -> Vec<Line<'static>> {
+        let alert = |text: String| {
+            let style = Style::default().fg(theme::error());
+            let line = Line::from(vec![Span::raw(ui::MARGIN), Span::styled(text, style)]);
+            clip_all(vec![line], width)
+        };
+        if let Some(session) = self.selection().filter(|_| self.confirming_delete) {
+            let mut out = alert(format!("Delete for good? {}", session.label()));
+            out.extend(ui::hints(&[("y", "delete"), ("esc", "cancel")], width));
+            return out;
+        }
         let mut pairs = vec![("↑↓", "browse"), ("enter", "resume")];
         // Never offer a preview a short screen has no room for.
         if pane_available {
@@ -676,6 +733,7 @@ impl SessionPicker {
                 },
             ));
         }
+        pairs.push(("ctrl+d", "delete"));
         pairs.push((
             "esc",
             match self.context {
@@ -684,7 +742,9 @@ impl SessionPicker {
             },
         ));
         pairs.push(("ctrl+c", "quit"));
-        ui::hints(&pairs, width)
+        let mut out = self.notice.clone().map(alert).unwrap_or_default();
+        out.extend(ui::hints(&pairs, width));
+        out
     }
 }
 
@@ -774,7 +834,7 @@ fn short_session_id(id: &str) -> String {
 }
 
 /// Run the selector on the alternate screen until the user picks, cancels, or
-/// quits.
+/// quits. `delete` removes a session the user confirmed deleting.
 ///
 /// The loop is deliberately plain — no ticks, no animation: the screen only
 /// changes when a key does something, so it repaints on input alone.
@@ -785,6 +845,7 @@ pub async fn run(
     current_id: Option<String>,
     context: Context,
     workspace: &str,
+    delete: impl Fn(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<Picked> {
     let mut picker = SessionPicker::new(sessions, now_millis(), current_id, context);
     loop {
@@ -795,6 +856,10 @@ pub async fn run(
         };
         if let Some(picked) = picker.on_term_event(ev) {
             return Ok(picked);
+        }
+        if let Some(id) = picker.delete_request.take() {
+            let outcome = delete(&id);
+            picker.on_deleted(&id, outcome);
         }
     }
 }
@@ -1056,6 +1121,63 @@ mod tests {
         sessions[0].transcript.compacted = true;
         let pane = flat(&picker(sessions).pane_lines(80));
         assert!(pane[2].contains("context compacted"), "{pane:?}");
+    }
+
+    /// Ctrl+D asks, and only `y` deletes: any other key, a second Ctrl+D or
+    /// Enter included, deletes nothing. The selection then stays in place.
+    #[test]
+    fn ctrl_d_deletes_only_once_y_confirms() {
+        let ctrl_d = || KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut p = picker(vec![
+            session("a", "first", 1, 1),
+            session("b", "second", 2, 1),
+            session("c", "third", 3, 1),
+        ]);
+        p.move_sel(1);
+
+        p.on_key(ctrl_d());
+        let asked = flat(&p.hint_lines(80, true));
+        assert!(asked[0].contains("Delete for good? second"), "{asked:?}");
+        assert!(p.on_key(key(KeyCode::Esc)).is_none(), "esc only cancels");
+        p.on_key(ctrl_d());
+        p.on_key(ctrl_d());
+        assert_eq!(p.delete_request, None, "a held key does not confirm");
+        p.on_term_event(CtEvent::Paste(String::new()));
+        assert!(!p.confirming_delete, "a paste cancels");
+
+        p.on_key(ctrl_d());
+        assert!(p.on_key(key(KeyCode::Enter)).is_none(), "nothing resumes");
+        assert_eq!(p.delete_request, None, "enter does not confirm");
+
+        p.on_key(ctrl_d());
+        p.on_key(key(KeyCode::Char('y')));
+        assert!(p.query.is_empty(), "the answer is not typing");
+        assert_eq!(p.delete_request.take().as_deref(), Some("b"));
+
+        p.on_deleted("b", Err(anyhow::anyhow!("the session is open elsewhere")));
+        let refused = flat(&p.hint_lines(80, true));
+        assert!(refused[0].contains("Not deleted: the session is open"));
+        assert_eq!(p.sessions.len(), 3);
+
+        p.on_deleted("b", Ok(()));
+        assert_eq!(p.confirm().as_deref(), Some("c"), "the next row moves up");
+        p.on_deleted("c", Ok(()));
+        assert_eq!(p.confirm().as_deref(), Some("a"));
+        p.on_deleted("a", Ok(()));
+        assert!(p.selection().is_none());
+        p.on_key(ctrl_d());
+        assert!(!p.confirming_delete, "nothing left to delete");
+    }
+
+    /// The session the app is on is never offered for deletion.
+    #[test]
+    fn ctrl_d_refuses_the_current_session() {
+        let mut p = picker(two());
+        p.current_id = p.selection().map(|s| s.transcript.id.clone());
+        p.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(!p.confirming_delete);
+        assert!(flat(&p.hint_lines(80, true))[0].contains("current session"));
     }
 
     /// The pane is on by default, hidden by ctrl+e, and never shown on a

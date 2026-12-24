@@ -37,10 +37,16 @@ pub struct ClientSettings {
     pub model_named: bool,
     /// Unset until required model discovery completes, or for models without effort levels.
     pub effort: Option<String>,
-    pub web_search: bool,
+    pub web_search: Option<bool>,
 }
 
 impl ClientSettings {
+    /// Use the account default unless the command or user configuration overrides it.
+    pub fn web_search(&self) -> bool {
+        self.web_search
+            .unwrap_or_else(|| self.account.provider().web_search())
+    }
+
     /// Build the session client with this account's credentials.
     pub fn client(&self) -> Result<LlmClient> {
         Ok(self.configure(LlmClient::for_account(self.account)?))
@@ -51,7 +57,7 @@ impl ClientSettings {
         client
             .with_model(&self.model)
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
-            .with_web_search(self.web_search)
+            .with_web_search(self.web_search())
     }
 
     /// Resolve the model before the first turn when a live list is required.
@@ -80,10 +86,7 @@ impl ClientSettings {
                     "{name} rejected the key in {env}. Update or unset {env} and try again."
                 ))
             } else {
-                let flag = self
-                    .account
-                    .bundled_id()
-                    .map_or_else(String::new, |id| format!(" --provider {id}"));
+                let flag = format!(" --provider {}", self.account.id());
                 error.context(format!(
                     "{name} rejected the saved API key. Run `sakana{flag} login` to replace it."
                 ))

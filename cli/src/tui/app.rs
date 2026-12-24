@@ -68,6 +68,8 @@ pub enum Request {
     RetryModels(Account),
     /// Sign in to a provider while keeping the current chat open.
     ProviderLogin(Account),
+    /// Resolve a typed model against the selected account's catalog.
+    SelectModel(Account, String),
     /// Reopen the current conversation on the selected provider and model.
     SwitchProvider(Account, String, Option<String>),
     /// Hard-wipe the terminal and start a new chat (`/clear`).
@@ -114,7 +116,7 @@ pub struct App {
     effort: Option<String>,
     /// Whether the provider's web-search tool rides each request (shown in
     /// the status line when off).
-    web_search: bool,
+    web_search: Option<bool>,
     /// The session id (shown, shortened, by `/status`).
     session_id: String,
     /// Whether the session has a user turn on record, which is what `resume`
@@ -536,15 +538,13 @@ impl App {
         if notes.is_empty() {
             if let Some(id) = self.resumable_session() {
                 let handle = resume_handle(&self.store, id);
-                let provider = self
-                    .account
-                    .bundled_id()
-                    .filter(|_| {
-                        self.account != Account::default_bundled()
-                            || sakanacode_core::providers::selected_id().is_some()
-                    })
-                    .map(|id| format!(" --provider {id}"))
-                    .unwrap_or_default();
+                let provider = if self.account != Account::default_account()
+                    || sakanacode_core::providers::selected_id().is_some()
+                {
+                    format!(" --provider {}", self.account.id())
+                } else {
+                    String::new()
+                };
                 notes.push(format!(
                     "Resume this session with:\n  sakana{provider} resume {handle}"
                 ));
@@ -612,7 +612,7 @@ mod provider_tests {
         app.set_composer("unfinished draft".into());
         app.take_unflushed_lines(100);
         let session_id = app.session_id.clone();
-        let account = Account::bundled().nth(1).unwrap();
+        let account = Account::all().nth(1).unwrap();
         let settings = ClientSettings {
             account,
             model: "workspace-model".into(),
@@ -718,11 +718,11 @@ pub(crate) mod test_support {
             "test-session-id".to_string(),
             true,
             ClientSettings {
-                account: Account::default_bundled(),
+                account: Account::default_account(),
                 model: "fugu".to_string(),
                 model_named: false,
                 effort: None,
-                web_search: true,
+                web_search: Some(true),
             },
             Arc::new(SessionStore::in_memory()),
         )

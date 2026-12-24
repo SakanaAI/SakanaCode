@@ -71,7 +71,11 @@ impl App {
             return live + modal.lines(width, limit.saturating_sub(live)).len() as u16;
         }
         // A slash menu needs one input row, two rules and the status line.
-        let matches = slash::match_count(&self.composer.text, &self.ext_cmds);
+        let matches = if self.history_search.is_some() {
+            0
+        } else {
+            slash::match_count(&self.composer.text, &self.ext_cmds)
+        };
         let palette = matches.min(menu_height.saturating_sub(live + 4).max(1) as usize);
         let fixed = live + palette as u16 + 3;
         let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS) as u16;
@@ -135,7 +139,10 @@ impl App {
             left.push(dotsep.clone());
             left.push(Span::styled(effort.clone(), muted));
         }
-        if !self.web_search {
+        if !self
+            .web_search
+            .unwrap_or_else(|| self.account.provider().web_search())
+        {
             left.push(dotsep.clone());
             left.push(Span::styled("no web search", muted));
         }

@@ -248,9 +248,6 @@ impl Runtime {
                 self.respawn_with(self.client()?).await?;
             }
             Request::Login => {
-                // A dismissed picker's discovery must not overwrite the
-                // catalog populated by sign-in with a replacement key.
-                self.provider_models.shutdown().await;
                 self.login(onboarding::Entry::Login(self.app.account))
                     .await?;
             }
@@ -261,6 +258,9 @@ impl Runtime {
             Request::RetryModels(account) => self.discover(account),
             Request::ProviderLogin(account) => {
                 self.login(onboarding::Entry::Provider(account)).await?
+            }
+            Request::SelectModel(account, model) => {
+                self.select_model(account, model).await;
             }
             Request::SwitchProvider(account, model, effort) => {
                 self.switch_provider(account, model, effort).await?;
@@ -280,7 +280,7 @@ impl Runtime {
     }
 
     fn discover_others(&mut self, signed_in: Option<Account>) {
-        for account in Account::bundled() {
+        for account in Account::all() {
             if account != self.app.account && Some(account) != signed_in {
                 self.discover(account);
             }
@@ -306,6 +306,43 @@ impl Runtime {
             };
             (account, state)
         });
+    }
+
+    async fn select_model(&mut self, account: Account, model: String) {
+        let Some(key) = account.api_key() else {
+            self.app.note(format!(
+                "· Sign in to {} with /login first",
+                account.provider().display_name()
+            ));
+            return;
+        };
+        let known = model_catalog::model_ids_for(account);
+        if !known.contains(&model) || account.provider().requires_model_discovery() {
+            match model_catalog::refresh_for(account, &key).await {
+                Ok(models) if models.contains(&model) => {}
+                Ok(_) => {
+                    self.app.note(format!(
+                        "· Model {model} unavailable on {}",
+                        account.provider().display_name()
+                    ));
+                    return;
+                }
+                Err(error) => {
+                    // A remote error body can echo credentials.
+                    let reason = if matches!(error, LlmError::Http { status: 401, .. }) {
+                        "Sign in again with /login"
+                    } else {
+                        "Retry with /model"
+                    };
+                    self.app.note(format!(
+                        "· Could not load models for {}. {reason}",
+                        account.provider().display_name()
+                    ));
+                    return;
+                }
+            }
+        }
+        self.app.select_model(account, model);
     }
 
     async fn switch_provider(
@@ -362,7 +399,8 @@ impl Runtime {
 
     /// Sign in from `/login` or the selected provider's row in `/model`.
     async fn login(&mut self, entry: onboarding::Entry) -> Result<()> {
-        let from_login = matches!(entry, onboarding::Entry::Login(_));
+        // An earlier lookup must not overwrite a replacement key's catalog.
+        self.provider_models.shutdown().await;
         self.screen.erase_tail(&mut std::io::stdout().lock())?;
         let stored = {
             // The alt-screen guard restores raw mode on drop, so the inline
@@ -391,9 +429,7 @@ impl Runtime {
                     .show_provider_models(account, ProviderModels::Loading, true);
                 self.discover(account);
             }
-            if from_login {
-                self.discover_others(Some(account));
-            }
+            self.discover_others(Some(account));
         } else {
             let client = match self.client() {
                 Ok(client) => client,
@@ -636,12 +672,10 @@ impl Runtime {
             engine.as_deref(),
             mode,
             self.allow_network,
-            self.app.client_settings().web_search,
+            self.app.client_settings().web_search.unwrap_or(true),
         );
         let mut argv = vec![program.to_str()?.to_owned()];
-        if let Some(id) = self.app.account.bundled_id() {
-            argv.extend(["--provider".to_string(), id.to_string()]);
-        }
+        argv.extend(["--provider".to_string(), self.app.account.id().to_string()]);
         argv.extend(args?);
         Some(argv)
     }
@@ -659,7 +693,7 @@ impl Runtime {
             if matches!(self.pump().await, Flow::Quit) {
                 return Ok(());
             }
-            if let Some(request) = self.app.take_request() {
+            while let Some(request) = self.app.take_request() {
                 self.handle(request).await?;
             }
         }

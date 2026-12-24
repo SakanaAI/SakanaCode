@@ -42,15 +42,18 @@ impl SessionSummary {
     }
 }
 
+// Endpoint overrides must write a sidecar even when browser sign-in is enabled.
+fn untagged_owner(account: Account) -> bool {
+    account.is_console() && account.id() == account.storage_id()
+}
+
 /// Associate a chat with the provider that most recently ran it.
 pub fn record_provider(cwd: &Path, id: &str, account: Account) -> Result<()> {
-    let Some(provider) = account.bundled_id() else {
-        return Ok(());
-    };
+    let provider = account.storage_id();
     let path = session_file_path(cwd, id).with_extension("provider");
     // Keep ordinary console chats unchanged. Once a chat has switched providers,
     // record an explicit switch back so it cannot be mistaken for a custom chat.
-    if account == Account::default_bundled() && !path.try_exists()? {
+    if untagged_owner(account) && !path.try_exists()? {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
@@ -71,11 +74,9 @@ pub fn record_provider(cwd: &Path, id: &str, account: Account) -> Result<()> {
 /// Whether the active endpoint may reopen this conversation.
 pub fn belongs_to(cwd: &Path, id: &str, account: Account) -> bool {
     match std::fs::read_to_string(session_file_path(cwd, id).with_extension("provider")) {
-        Ok(owner) => account.bundled_id() == Some(owner.as_str()),
-        // Untagged transcripts use the original user-file or default route.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            account == Account::default_bundled() || account == Account::Custom
-        }
+        Ok(owner) => account.storage_id() == owner,
+        // An endpoint override or disabled Console cannot inherit Console chats.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => untagged_owner(account),
         Err(_) => false,
     }
 }
@@ -375,8 +376,8 @@ mod tests {
     fn resume_follows_the_last_provider_while_a_fork_keeps_its_own() {
         let cwd = tmp_dir("providers");
         let store = store_in(&cwd);
-        let first = Account::default_bundled();
-        let other = Account::bundled().nth(1).unwrap();
+        let first = Account::default_account();
+        let other = Account::all().nth(1).unwrap();
         let id = "0000000001000-aaaaaaaa";
         seed_session(&cwd, id, &[("user", "keep this conversation")]);
         record_provider(&cwd, id, first).unwrap();
@@ -395,7 +396,6 @@ mod tests {
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0].transcript.id, id);
         assert_eq!(resumed[0].label(), "keep this conversation");
-        assert!(!belongs_to(&cwd, id, Account::Custom));
         assert!(!belongs_to(&cwd, id, other));
         assert!(belongs_to(&cwd, &fork, other));
     }

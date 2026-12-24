@@ -32,16 +32,16 @@ use crate::promotion_credit::PromotionCredit;
 pub(super) enum Entry {
     /// Startup uses the configured provider, including when retrying a key.
     Launch(Account),
-    /// `/login` offers the main sign-in methods for any bundled account.
+    /// `/login` starts with Console when available.
     Login(Account),
-    /// `/model` has already selected a specific provider.
+    /// `/model` opens the provider list on the first signed-out account.
     Provider(Account),
 }
 
 impl Entry {
     fn initial(self) -> Account {
         match self {
-            Self::Login(account) if account != Account::Custom => Account::default_bundled(),
+            Self::Login(_) if Account::default_account().is_console() => Account::default_account(),
             Self::Launch(account) | Self::Login(account) | Self::Provider(account) => account,
         }
     }
@@ -55,18 +55,53 @@ enum Menu {
     Additional,
 }
 
+/// Only the credential source is retained while the provider list is visible.
+enum KeySource {
+    Environment,
+    Saved,
+    Missing,
+}
+
 /// The screen being shown.
 enum Screen {
-    Pick { selected: usize },
-    More { selected: usize },
-    Browser { url: String },
-    Manual { input: String },
+    Pick {
+        selected: usize,
+    },
+    More {
+        selected: usize,
+        options: Vec<(Account, KeySource)>,
+    },
+    Browser {
+        url: String,
+    },
+    Manual {
+        input: String,
+    },
     Existing,
     EnvOverride,
-    Checking { existing: bool },
+    Checking {
+        existing: bool,
+    },
 }
 
 impl Screen {
+    fn more(selected: usize) -> Self {
+        // Read the vault once on opening the list, never on the animation tick.
+        let options = additional_providers()
+            .map(|account| {
+                let status = if account.provider().api_key_from_env().is_some() {
+                    KeySource::Environment
+                } else if account.load_api_key().is_some() {
+                    KeySource::Saved
+                } else {
+                    KeySource::Missing
+                };
+                (account, status)
+            })
+            .collect();
+        Self::More { selected, options }
+    }
+
     fn first(has_browser_login: bool) -> Self {
         if has_browser_login {
             Self::Pick { selected: 0 }
@@ -86,6 +121,7 @@ enum Action {
     /// Cancel the pending browser callback or model discovery.
     CancelWait,
     OpenProvider(Account),
+    ReplaceKey(Account),
     BackToProviders,
     UseExisting,
     /// Check this key before saving it.
@@ -153,13 +189,21 @@ impl<'a> Onboarding<'a> {
             Entry::Login(_) | Entry::Provider(_) => Context::InSession,
         };
         let mut ob = Onboarding::new(context, account.provider());
-        if !matches!(entry, Entry::Provider(_)) && account != Account::Custom {
-            if account != Account::default_bundled() {
-                ob.menu = Menu::Additional;
-            } else if ob.console.is_some() && additional_providers().next().is_some() {
-                ob.menu = Menu::Main;
-            }
+        if account.is_console() && additional_providers().next().is_some() {
+            ob.menu = Menu::Main;
+        } else if !account.is_console() {
+            ob.menu = Menu::Additional;
         }
+        ob
+    }
+
+    fn provider_list(entry: Entry, focus: Account) -> Onboarding<'static> {
+        let mut ob = Self::menu_for(entry, Account::default_account());
+        if matches!(entry, Entry::Provider(_)) || ob.menu != Menu::Main {
+            ob.menu = Menu::Direct;
+        }
+        let selected = additional_providers().position(|a| a == focus).unwrap_or(0);
+        ob.screen = Screen::more(selected);
         ob
     }
 
@@ -232,7 +276,7 @@ impl<'a> Onboarding<'a> {
                 KeyCode::Enter if *selected == 0 => Some(Action::StartBrowser),
                 KeyCode::Enter if *selected == 2 => {
                     self.error = None;
-                    self.screen = Screen::More { selected: 0 };
+                    self.screen = Screen::more(0);
                     None
                 }
                 KeyCode::Enter => {
@@ -249,16 +293,18 @@ impl<'a> Onboarding<'a> {
                     None
                 }
             },
-            Screen::More { selected } => match key.code {
-                KeyCode::Enter => additional_providers()
-                    .nth(*selected)
-                    .map(Action::OpenProvider),
+            Screen::More { selected, options } => match key.code {
+                KeyCode::Enter => Some(Action::OpenProvider(options[*selected].0)),
+                KeyCode::Char('r') if matches!(options[*selected].1, KeySource::Saved) => {
+                    Some(Action::ReplaceKey(options[*selected].0))
+                }
+                KeyCode::Esc if self.menu != Menu::Main => Some(Action::Quit),
                 KeyCode::Esc => {
                     self.screen = Screen::Pick { selected: 2 };
                     None
                 }
                 code => {
-                    navigate(selected, additional_providers().count(), code);
+                    navigate(selected, options.len(), code);
                     None
                 }
             },
@@ -308,7 +354,7 @@ impl<'a> Onboarding<'a> {
 }
 
 fn additional_providers() -> impl Iterator<Item = Account> {
-    Account::bundled().skip(1)
+    Account::all().filter(|a| !a.is_console())
 }
 
 fn navigate(selected: &mut usize, count: usize, code: KeyCode) {
@@ -390,7 +436,9 @@ impl Onboarding<'_> {
                 lines.push(line("  Checking API key…  ·  esc back", theme::muted()));
             }
             Screen::Pick { selected } => self.pick_lines(*selected, &mut lines),
-            Screen::More { selected } => self.more_lines(*selected, &mut lines),
+            Screen::More { selected, options } => {
+                self.more_lines(*selected, options, f.area().height as usize, &mut lines)
+            }
             Screen::Browser { url } => browser_lines(url, &mut lines),
             Screen::Manual { input } => self.manual_lines(input, &mut lines),
         }
@@ -456,23 +504,45 @@ impl Onboarding<'_> {
         self.error_line(lines);
     }
 
-    fn more_lines(&self, selected: usize, lines: &mut Vec<Line>) {
-        for (i, account) in additional_providers().enumerate() {
-            let provider = account.provider();
-            let name = provider.display_name();
-            let title = if provider.sakana_console_url().is_some() {
-                format!("Sign in with {name}")
-            } else {
-                format!("Use a key from {name}")
-            };
-            lines.push(pick_row(i == selected, &title));
+    fn more_lines(
+        &self,
+        selected: usize,
+        options: &[(Account, KeySource)],
+        height: usize,
+        lines: &mut Vec<Line>,
+    ) {
+        let leave = if self.menu == Menu::Main {
+            "back"
+        } else {
+            self.leave_label()
+        };
+        let mut hints = vec![("enter", "continue"), ("esc", leave)];
+        if matches!(options[selected].1, KeySource::Saved) {
+            hints.insert(1, ("r", "replace key"));
         }
-        lines.push(blank());
-        let mut hints = vec![("enter", "continue"), ("esc", "back")];
-        if additional_providers().nth(1).is_some() {
+        if options.len() > 1 {
             hints.insert(0, ("↑↓", "browse"));
         }
-        lines.extend(ui::hints(&hints, self.last_width as usize));
+        let hints = ui::hints(&hints, self.last_width as usize);
+        let room = height.saturating_sub(lines.len() + 1 + hints.len()).max(1);
+        let top = selected
+            .saturating_sub(room / 2)
+            .min(options.len().saturating_sub(room));
+        for (i, (account, status)) in options.iter().enumerate().skip(top).take(room) {
+            let mut row = pick_row(i == selected, account.provider().display_name());
+            let (status, color) = match status {
+                KeySource::Environment => ("use environment key", theme::success()),
+                KeySource::Saved => ("configured", theme::success()),
+                KeySource::Missing => ("use API key", theme::muted()),
+            };
+            row.spans.push(Span::styled(
+                format!(" · {status}"),
+                Style::default().fg(color),
+            ));
+            lines.push(row);
+        }
+        lines.push(blank());
+        lines.extend(hints);
     }
 
     fn manual_lines(&self, input: &str, lines: &mut Vec<Line>) {
@@ -488,6 +558,9 @@ impl Onboarding<'_> {
         };
         if let Some(url) = &self.key_url {
             lines.push(line(&format!("  Create one at {url}"), theme::dim()));
+        } else if self.menu == Menu::Additional {
+            let endpoint = self.provider.resolved_base_url();
+            lines.push(line(&format!("  Key for {endpoint}"), theme::dim()));
         }
         lines.push(blank());
         lines.push(Line::from(vec![
@@ -602,8 +675,8 @@ async fn sign_in(
 
 /// Prompt for sign-in, returning `None` if the user cancels.
 ///
-/// Launch and `/login` offer additional providers. A sign-in from
-/// `/model` stays on the selected provider.
+/// Launch and `/login` offer additional providers. The model picker can
+/// enter the additional provider list directly.
 pub(super) async fn run(
     guard: &mut TerminalGuard,
     term_rx: &mut mpsc::UnboundedReceiver<CtEvent>,
@@ -611,7 +684,19 @@ pub(super) async fn run(
     initial_error: Option<String>,
 ) -> anyhow::Result<Option<SignedIn>> {
     let mut account = entry.initial();
-    let mut ob = Onboarding::for_account(entry, account, initial_error.clone());
+    let show_list = match entry {
+        Entry::Login(_) | Entry::Provider(_) => !account.is_console(),
+        Entry::Launch(_) => {
+            !Account::default_account().is_console()
+                && sakanacode_core::providers::selected_id().is_none()
+                && initial_error.is_none()
+        }
+    };
+    let mut ob = if show_list {
+        Onboarding::provider_list(entry, account)
+    } else {
+        Onboarding::for_account(entry, account, initial_error.clone())
+    };
     // Dropping the future closes the loopback listener or cancels validation.
     type Pending = Pin<Box<dyn Future<Output = anyhow::Result<Action>> + Send>>;
     let mut wait: Option<Pending> = None;
@@ -643,20 +728,24 @@ pub(super) async fn run(
         };
 
         match action {
+            Some(Action::ReplaceKey(next)) => {
+                account = next;
+                ob = Onboarding::menu_for(entry, account);
+            }
             Some(Action::OpenProvider(next)) => {
                 account = next;
                 let error = initial_error.clone().filter(|_| account == entry.initial());
                 ob = Onboarding::for_account(entry, account, error);
+                // Selecting an existing account in the submenu reconnects it.
+                // A failed check returns to key entry for that same provider.
+                if ob.context == Context::InSession && account.api_key().is_some() {
+                    ob.screen = Screen::Checking { existing: true };
+                    wait = Some(Box::pin(sign_in(account, None, None)));
+                }
             }
             Some(Action::BackToProviders) => {
-                let selected = additional_providers()
-                    .position(|a| a == account)
-                    .unwrap_or(0);
-                account = Account::default_bundled();
-                ob = Onboarding::for_account(entry, account, None);
-                if matches!(ob.screen, Screen::Pick { .. }) {
-                    ob.screen = Screen::More { selected };
-                }
+                ob = Onboarding::provider_list(entry, account);
+                account = Account::default_account();
             }
             Some(Action::StartBrowser) => match ob.console.as_deref() {
                 Some(console) => match login::BrowserLogin::start(console).await {
@@ -705,7 +794,7 @@ mod tests {
     use super::*;
 
     fn onboarding(context: Context) -> Onboarding<'static> {
-        Onboarding::new(context, Account::default_bundled().provider())
+        Onboarding::new(context, Account::default_account().provider())
     }
 
     fn k(code: KeyCode) -> CtEvent {
@@ -714,7 +803,7 @@ mod tests {
 
     #[test]
     fn more_sign_in_options_are_available_at_launch_and_from_login() {
-        let primary = Account::default_bundled();
+        let primary = Account::default_account();
         let other = additional_providers().next().unwrap();
         for entry in [
             Entry::Launch(primary),
@@ -730,10 +819,7 @@ mod tests {
             ob.on_term_event(k(KeyCode::Char('3')));
             ob.on_term_event(k(KeyCode::Enter));
             let submenu = content(&mut ob);
-            assert!(submenu.contains(&format!(
-                "Use a key from {}",
-                other.provider().display_name()
-            )));
+            assert!(submenu.contains(other.provider().display_name()));
             assert!(!submenu.contains("console.sakana.ai/api-keys"));
             assert_eq!(
                 ob.on_term_event(k(KeyCode::Enter)),
@@ -751,7 +837,7 @@ mod tests {
 
     #[test]
     fn additional_key_entry_backs_out_without_submitting_or_changing_providers() {
-        let primary = Account::default_bundled();
+        let primary = Account::default_account();
         let other = additional_providers().next().unwrap();
         let mut ob = Onboarding::menu_for(Entry::Login(primary), other);
         let prompt = content(&mut ob);
@@ -768,16 +854,44 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_sign_in_stays_on_the_requested_provider() {
-        for account in Account::bundled() {
-            let entry = Entry::Provider(account);
-            assert_eq!(entry.initial(), account);
-            let mut ob = Onboarding::menu_for(entry, account);
-            assert!(!content(&mut ob).contains("More sign-in options"));
-            ob.on_term_event(k(KeyCode::Char('3')));
-            assert_eq!(ob.on_term_event(k(KeyCode::Esc)), Some(Action::Quit));
-        }
-        assert_eq!(Entry::Login(Account::Custom).initial(), Account::Custom);
+    fn more_from_the_model_picker_returns_directly_to_the_picker() {
+        let other = additional_providers().next().unwrap();
+        let entry = Entry::Provider(other);
+        assert_eq!(entry.initial(), other);
+        let mut ob = Onboarding::provider_list(entry, other);
+        assert!(content(&mut ob).contains("More sign-in options"));
+        assert_eq!(
+            ob.on_term_event(k(KeyCode::Enter)),
+            Some(Action::OpenProvider(other))
+        );
+        assert_eq!(ob.on_term_event(k(KeyCode::Esc)), Some(Action::Quit));
+    }
+
+    #[test]
+    fn more_lists_key_sources_and_only_offers_to_replace_saved_keys() {
+        let mut ob = onboarding(Context::InSession);
+        let other = additional_providers().next().unwrap();
+        ob.screen = Screen::More {
+            selected: 0,
+            options: vec![
+                (other, KeySource::Missing),
+                (other, KeySource::Environment),
+                (other, KeySource::Saved),
+            ],
+        };
+        let screen = content(&mut ob);
+        assert!(screen.contains("use API key"));
+        assert!(screen.contains("use environment key"));
+        assert!(screen.contains("configured"));
+        assert_eq!(ob.on_term_event(k(KeyCode::Char('r'))), None);
+        ob.on_term_event(k(KeyCode::Down));
+        assert_eq!(ob.on_term_event(k(KeyCode::Char('r'))), None);
+        ob.on_term_event(k(KeyCode::Down));
+        assert!(content_at_height(&mut ob, 8).contains("replace key"));
+        assert_eq!(
+            ob.on_term_event(k(KeyCode::Char('r'))),
+            Some(Action::ReplaceKey(other))
+        );
     }
 
     #[test]
@@ -920,7 +1034,7 @@ mod tests {
 
     #[test]
     fn short_terminals_keep_the_third_choice_and_keyboard_hints() {
-        let account = Account::default_bundled();
+        let account = Account::default_account();
         let mut ob = Onboarding::menu_for(Entry::Login(account), account);
         ob.on_term_event(k(KeyCode::Up));
         for height in [8, 10, 16, 24] {

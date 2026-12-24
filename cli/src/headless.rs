@@ -31,7 +31,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use sakanacode_core::providers;
 use sakanacode_core::session::store::SessionStore;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -69,14 +68,16 @@ pub async fn run(
 ) -> Result<()> {
     match run_inner(cwd, prompt, mode, allow_network, client, engine, &opts).await {
         Ok(()) => Ok(()),
-        Err(e) if opts.json => {
-            // The exit below skips `main`, which logs every other fatal error.
-            log::error!("{e:#}");
-            println!("{}", turn_failed(&format!("{e:#}")));
-            std::process::exit(1);
-        }
+        Err(e) if opts.json => json_failure(e),
         Err(e) => Err(e),
     }
+}
+
+/// Emit an exec startup error without breaking the JSON-lines contract.
+pub(crate) fn json_failure(error: anyhow::Error) -> ! {
+    log::error!("{error:#}");
+    println!("{}", turn_failed(&format!("{error:#}")));
+    std::process::exit(1);
 }
 
 async fn run_inner(
@@ -159,8 +160,18 @@ async fn run_inner(
         eprintln!("Sakana Code v{}", crate::update::VERSION);
         eprintln!("--------");
         eprintln!("workdir: {}", cwd.display());
+        let provider = settings.account.provider();
+        eprintln!("provider: {}", settings.account.id());
         eprintln!("model: {model}");
-        eprintln!("base url: {}", providers::active().resolved_base_url());
+        eprintln!("base url: {}", provider.resolved_base_url());
+        eprintln!(
+            "api key: {}",
+            if provider.api_key_from_env().is_some() {
+                "env"
+            } else {
+                "login"
+            }
+        );
         eprintln!("engine: {engine_label}");
         eprintln!("sandbox: {}", mode_word(mode));
         let network = spawn::network_allowed(mode, allow_network);

@@ -23,12 +23,7 @@ pub async fn run(
 ) -> Result<()> {
     let provider = client.account.provider();
     let base = provider.resolved_base_url();
-    let ClientSettings {
-        model,
-        effort,
-        web_search,
-        ..
-    } = client;
+    let ClientSettings { model, effort, .. } = client;
 
     let login = providers::selected_id()
         .map(|id| format!("sakana --provider {id} login"))
@@ -64,7 +59,10 @@ pub async fn run(
         report!("  model      {model}");
         report!("  effort     {}", effort.as_deref().unwrap_or("none"));
     }
-    report!("  web search {}", if *web_search { "on" } else { "off" });
+    report!(
+        "  web search {}",
+        if client.web_search() { "on" } else { "off" }
+    );
     let missing = format!("MISSING — run `{login}`");
     report!(
         "  api key    {}",

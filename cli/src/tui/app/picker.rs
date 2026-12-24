@@ -36,9 +36,10 @@ pub(crate) enum ProviderModels {
 }
 
 impl ProviderModels {
-    fn len(&self) -> usize {
+    fn choices(&self) -> usize {
         match self {
             Self::Ready(models) => models.len(),
+            Self::SignedOut => 0,
             _ => 1,
         }
     }
@@ -50,28 +51,17 @@ struct Group {
 }
 
 /// One-line explanation shown beside each effort row.
-fn effort_desc(effort: Option<&str>) -> &'static str {
+fn effort_desc(effort: &str) -> &'static str {
     match effort {
-        None => "",
-        Some("high") => "thorough reasoning",
-        Some("xhigh") => "deeper reasoning",
-        Some(_) => "",
+        "high" => "thorough reasoning",
+        "xhigh" => "deeper reasoning",
+        _ => "",
     }
 }
 
 /// The label an effort renders as (`None` is a model that offers no efforts).
 pub(super) fn effort_label(effort: Option<&str>) -> &str {
     effort.unwrap_or("none")
-}
-
-/// The effort rows for `model`: its own efforts, or one `None` row when it
-/// offers none.
-fn effort_rows(account: Account, model: &str) -> Vec<Option<String>> {
-    let efforts = account.provider().efforts_for(model);
-    if efforts.is_empty() {
-        return vec![None];
-    }
-    efforts.iter().cloned().map(Some).collect()
 }
 
 /// The models `/model` lists: preferred ones first, then representative ones
@@ -132,7 +122,7 @@ pub(in crate::tui) struct ModelPicker {
     groups: Vec<Group>,
     group_idx: usize,
     model_idx: usize,
-    efforts: Vec<Option<String>>,
+    efforts: Vec<String>,
     effort_idx: usize,
 }
 
@@ -145,19 +135,17 @@ impl ModelPicker {
         known_models: Option<&[String]>,
     ) -> Self {
         let mut picker = Self::single(account, current_model, current_effort, known_models);
-        if account.bundled_id().is_some() {
-            for (index, other) in Account::bundled().enumerate() {
-                if other == account {
-                    picker.group_idx = index;
-                } else {
-                    picker.groups.insert(
-                        index,
-                        Group {
-                            account: other,
-                            models: ProviderModels::Loading,
-                        },
-                    );
-                }
+        for (index, other) in Account::all().enumerate() {
+            if other == account {
+                picker.group_idx = index;
+            } else {
+                picker.groups.insert(
+                    index,
+                    Group {
+                        account: other,
+                        models: ProviderModels::Loading,
+                    },
+                );
             }
         }
         picker
@@ -171,7 +159,7 @@ impl ModelPicker {
         known_models: Option<&[String]>,
     ) -> Self {
         Self::single(
-            Account::default_bundled(),
+            Account::default_account(),
             current_model,
             current_effort,
             known_models,
@@ -187,7 +175,7 @@ impl ModelPicker {
         let group = match known_models {
             Some(known) if !known.is_empty() => Group::ready(account, known, Some(current_model)),
             _ => {
-                let mut fallback = if account == Account::default_bundled() {
+                let mut fallback = if account.is_console() {
                     FALLBACK_MODELS.iter().map(|m| (*m).to_owned()).collect()
                 } else {
                     model_catalog::model_ids_for(account)
@@ -214,9 +202,15 @@ impl ModelPicker {
         }
     }
 
-    /// Open directly on the active model's efforts for `/effort`.
-    pub(super) fn for_effort(account: Account, model: &str, effort: Option<&str>) -> Self {
+    /// Open directly on the requested model's efforts for `/model ID` or `/effort`.
+    pub(super) fn for_effort(
+        current: Account,
+        account: Account,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Self {
         let mut picker = Self::single(account, model, effort, None);
+        picker.current = current;
         picker.choose_model(account, model);
         picker
     }
@@ -276,11 +270,11 @@ impl ModelPicker {
         } else {
             crate::prefs::load_for(account).reasoning_effort
         };
-        self.efforts = effort_rows(account, model);
+        self.efforts = account.provider().efforts_for(model).into_owned();
         self.effort_idx = self
             .efforts
             .iter()
-            .position(|e| *e == selected)
+            .position(|e| Some(e) == selected.as_ref())
             .unwrap_or(0);
         self.step = Step::Effort;
     }
@@ -291,15 +285,29 @@ impl ModelPicker {
             |index: usize, len: usize| (index as isize + delta).rem_euclid(len as isize) as usize;
         match &mut self.step {
             Step::Model => {
-                let total = self.groups.iter().map(|g| g.models.len()).sum();
+                // Every signed-out provider shares a single trailing navigation row.
+                let more = self
+                    .groups
+                    .iter()
+                    .position(|g| matches!(g.models, ProviderModels::SignedOut));
+                let total = self
+                    .groups
+                    .iter()
+                    .map(|g| g.models.choices())
+                    .sum::<usize>()
+                    + usize::from(more.is_some());
                 let mut target = wrap(self.choice_index(), total);
                 for (index, group) in self.groups.iter().enumerate() {
-                    if target < group.models.len() {
+                    if target < group.models.choices() {
                         self.group_idx = index;
                         self.model_idx = target;
-                        break;
+                        return;
                     }
-                    target -= group.models.len();
+                    target -= group.models.choices();
+                }
+                if let Some(index) = more {
+                    self.group_idx = index;
+                    self.model_idx = 0;
                 }
             }
             Step::Effort => self.effort_idx = wrap(self.effort_idx, self.efforts.len()),
@@ -316,6 +324,9 @@ impl ModelPicker {
                 ProviderModels::Failed(_) => Some(Pick::Retry(account)),
                 ProviderModels::Ready(models) => {
                     let model = models[self.model_idx].clone();
+                    if account.provider().efforts_for(&model).is_empty() {
+                        return Some(Pick::Apply(account, model, None));
+                    }
                     self.choose_model(account, &model);
                     None
                 }
@@ -323,7 +334,7 @@ impl ModelPicker {
             Step::Effort => Some(Pick::Apply(
                 account,
                 self.model().to_owned(),
-                self.efforts[self.effort_idx].clone(),
+                Some(self.efforts[self.effort_idx].clone()),
             )),
         }
     }
@@ -332,6 +343,9 @@ impl ModelPicker {
     pub(super) fn title_at(&self, top: usize) -> String {
         let name = self.group().account.provider().display_name();
         match self.step {
+            Step::Model if matches!(self.group().models, ProviderModels::SignedOut) => {
+                "Model".to_owned()
+            }
             Step::Model if self.groups.len() > 1 && top > self.selected() - self.model_idx - 1 => {
                 format!("Model · {name}")
             }
@@ -347,19 +361,39 @@ impl ModelPicker {
     pub(super) fn enter_verb(&self) -> &'static str {
         match self.step {
             Step::Model => match self.group().models {
-                ProviderModels::SignedOut => "sign in",
+                ProviderModels::SignedOut => "open",
                 ProviderModels::Failed(_) => "retry",
                 ProviderModels::Loading => "wait",
-                ProviderModels::Ready(_) => "next",
+                ProviderModels::Ready(_) => {
+                    if self
+                        .group()
+                        .account
+                        .provider()
+                        .efforts_for(self.model())
+                        .is_empty()
+                    {
+                        "apply"
+                    } else {
+                        "next"
+                    }
+                }
             },
             Step::Effort => "apply",
         }
     }
 
+    fn preceding_groups(&self) -> &[Group] {
+        if matches!(self.group().models, ProviderModels::SignedOut) {
+            &self.groups
+        } else {
+            &self.groups[..self.group_idx]
+        }
+    }
+
     fn choice_index(&self) -> usize {
-        self.groups[..self.group_idx]
+        self.preceding_groups()
             .iter()
-            .map(|g| g.models.len())
+            .map(|g| g.models.choices())
             .sum::<usize>()
             + self.model_idx
     }
@@ -367,7 +401,14 @@ impl ModelPicker {
     /// The current row's index in the rendered list, including headings.
     pub(super) fn selected(&self) -> usize {
         match self.step {
-            Step::Model if self.groups.len() > 1 => self.choice_index() + self.group_idx + 1,
+            Step::Model if self.groups.len() > 1 => {
+                let headings = self
+                    .preceding_groups()
+                    .iter()
+                    .filter(|g| g.models.choices() > 0)
+                    .count();
+                self.choice_index() + headings + usize::from(self.group().models.choices() > 0)
+            }
             Step::Model => self.choice_index(),
             Step::Effort => self.effort_idx,
         }
@@ -378,10 +419,17 @@ impl ModelPicker {
         match self.step {
             Step::Model => {
                 let mut lines = Vec::new();
+                let mut more = false;
                 for (idx, group) in self.groups.iter().enumerate() {
                     let provider = group.account.provider().display_name();
-                    if self.groups.len() > 1 {
-                        lines.push(ui::caption(provider.to_owned()));
+                    if self.groups.len() > 1 && group.models.choices() > 0 {
+                        let id = group.account.id();
+                        let heading = if id == provider {
+                            provider.to_owned()
+                        } else {
+                            format!("{provider} · {id}/")
+                        };
+                        lines.push(ui::caption(heading));
                     }
                     let on = self.group_idx == idx;
                     match &group.models {
@@ -397,14 +445,18 @@ impl ModelPicker {
                                 lines.push(line);
                             }
                         }
-                        ProviderModels::SignedOut => {
-                            lines.push(choice(format!("Sign in to {provider}…"), on))
-                        }
+                        ProviderModels::SignedOut => more = true,
                         ProviderModels::Loading => lines.push(choice("Loading models…".into(), on)),
                         ProviderModels::Failed(reason) => {
                             lines.push(choice(format!("Retry · {reason}"), on))
                         }
                     }
+                }
+                if more {
+                    lines.push(choice(
+                        "More providers…".into(),
+                        matches!(self.group().models, ProviderModels::SignedOut),
+                    ));
                 }
                 lines
             }
@@ -412,7 +464,7 @@ impl ModelPicker {
                 let width = self
                     .efforts
                     .iter()
-                    .map(|e| effort_label(e.as_deref()).len())
+                    .map(String::len)
                     .max()
                     .unwrap_or_default();
                 self.efforts
@@ -420,8 +472,7 @@ impl ModelPicker {
                     .enumerate()
                     .map(|(i, effort)| {
                         let on = i == self.effort_idx;
-                        let effort = effort.as_deref();
-                        let mut line = choice(format!("{:<width$}", effort_label(effort)), on);
+                        let mut line = choice(format!("{effort:<width$}"), on);
                         line.spans.push(Span::styled(
                             format!("   {}", effort_desc(effort)),
                             ui::desc_style(on),
@@ -453,7 +504,7 @@ mod tests {
     }
 
     fn accounts() -> (Account, Account) {
-        let mut accounts = Account::bundled();
+        let mut accounts = Account::all();
         (accounts.next().unwrap(), accounts.next().unwrap())
     }
 
@@ -499,6 +550,29 @@ mod tests {
             matches!(picker.advance(), Some(Pick::Apply(account, model, _))
             if account == first && model == "other")
         );
+    }
+
+    #[test]
+    fn signed_out_groups_share_one_trailing_row_even_before_the_current_group() {
+        let (first, second) = accounts();
+        let mut picker = ModelPicker::grouped(second, "live", None, Some(&["live".into()]));
+        picker.set_models(first, ProviderModels::SignedOut);
+        picker.groups.push(Group {
+            account: first,
+            models: ProviderModels::SignedOut,
+        });
+        let lines = flat(&picker.rows());
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains(second.id()));
+        assert!(lines[1].contains("current"));
+        assert!(lines[2].contains("More providers"));
+        assert_eq!(picker.selected(), 1);
+        picker.move_sel(-1);
+        assert_eq!(picker.selected(), 2);
+        assert_eq!(picker.title_at(2), "Model");
+        assert_eq!(picker.advance(), Some(Pick::Login(first)));
+        picker.move_sel(1);
+        assert_eq!(picker.selected(), 1);
     }
 
     #[test]
@@ -599,7 +673,8 @@ mod tests {
     fn for_effort_opens_on_the_live_models_efforts() {
         let offered = model_catalog::reasoning_efforts("fugu");
         let mut picker = ModelPicker::for_effort(
-            Account::default_bundled(),
+            Account::default_account(),
+            Account::default_account(),
             "fugu",
             offered.last().map(String::as_str),
         );
@@ -614,7 +689,7 @@ mod tests {
         assert_eq!(
             picker.advance(),
             Some(Pick::Apply(
-                Account::default_bundled(),
+                Account::default_account(),
                 "fugu".to_string(),
                 offered.first().cloned()
             ))

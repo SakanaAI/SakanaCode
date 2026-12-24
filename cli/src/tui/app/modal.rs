@@ -422,7 +422,7 @@ mod tests {
 
     fn status() -> StatusInfo {
         StatusInfo {
-            account: Account::default_bundled(),
+            account: Account::default_account(),
             model: "fugu".to_string(),
             effort: None,
             session: "a1b2c3d4".to_string(),
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn status_panel_is_aligned_rows_with_colored_permission() {
         let info = StatusInfo {
-            account: Account::default_bundled(),
+            account: Account::default_account(),
             model: "fugu".to_string(),
             effort: Some("xhigh".to_string()),
             session: "a1b2c3d4".to_string(),
@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn status_values_wrap_without_losing_columns() {
         let info = StatusInfo {
-            account: Account::default_bundled(),
+            account: Account::default_account(),
             model: "q".repeat(60),
             effort: None,
             session: "a1b2c3d4".to_string(),
@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn status_narrow_terminal_uses_compact_rows() {
         let info = StatusInfo {
-            account: Account::default_bundled(),
+            account: Account::default_account(),
             model: "q".repeat(30),
             effort: None,
             session: "a1b2c3d4".to_string(),

@@ -241,7 +241,7 @@ fn status(app: &mut App, _args: &str) {
         workspace: app.cwd_label.clone(),
         mode: app.mode,
         allow_network: app.allow_network,
-        web_search: app.web_search,
+        web_search: app.client_settings().web_search(),
         running: app.is_busy(),
     })));
 }

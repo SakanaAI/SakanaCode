@@ -224,7 +224,24 @@ impl LlmClient {
     /// Build from the active provider's environment and model settings.
     /// Falls back to the key saved by `sakana login` for that provider.
     pub fn from_env() -> Result<Self, anyhow::Error> {
+        crate::providers::check()?;
         Self::for_account(Account::active())
+    }
+
+    /// Build a client for a bare or provider-qualified model name.
+    ///
+    /// # Errors
+    /// Fails for an invalid model specification or missing provider credentials.
+    pub fn for_model(spec: &str) -> anyhow::Result<Self> {
+        crate::providers::check()?;
+        let (account, model) = crate::model_catalog::resolve_model_spec(Account::active(), spec)?;
+        Ok(Self::for_account(account)?.with_model(&model))
+    }
+
+    /// Return the provider-qualified model ID, preserving any slashes in the wire ID.
+    pub fn catalog_model_id(&self) -> Option<String> {
+        self.model_id()
+            .map(|id| format!("{}/{id}", self.account().id()))
     }
 
     /// Build a client with the selected account's endpoint and credentials.
@@ -235,9 +252,7 @@ impl LlmClient {
         let provider = account.provider();
         let base_url = provider.resolved_base_url();
         let api_key = account.api_key().with_context(|| {
-            let flag = account
-                .bundled_id()
-                .map_or_else(String::new, |id| format!(" --provider {id}"));
+            let flag = format!(" --provider {}", account.id());
             let env = provider
                 .api_key_env()
                 .map_or_else(String::new, |key| format!(" or set {key}"));
@@ -250,7 +265,11 @@ impl LlmClient {
         let effort = std::env::var("SAKANA_REASONING_EFFORT").unwrap_or_default();
         let mut client = HttpClient::new(base_url, api_key, model);
         client.account = Some(account);
-        Ok(Self::Http(client.with_reasoning_effort(&effort)))
+        Ok(Self::Http(
+            client
+                .with_reasoning_effort(&effort)
+                .with_web_search(provider.web_search()),
+        ))
     }
 
     /// The account whose model catalog this client uses.

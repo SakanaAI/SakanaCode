@@ -35,11 +35,6 @@ struct State {
     other: BTreeMap<String, serde_json::Value>,
 }
 
-fn pick_key(account: Account) -> &'static str {
-    // User files can use a bundled id without being a bundled account.
-    account.bundled_id().unwrap_or("custom")
-}
-
 /// The last confirmed switch, if any. Never guess a route on read errors.
 pub fn confirmed_provider() -> Result<Option<String>> {
     let Some(home) = global_config_dir() else {
@@ -57,7 +52,7 @@ pub fn load() -> ModelPrefs {
 pub fn load_for(account: Account) -> ModelPrefs {
     global_config_dir()
         .and_then(|home| read_state(&home).ok())
-        .and_then(|mut state| state.picks.remove(pick_key(account)))
+        .and_then(|mut state| state.picks.remove(account.storage_id()))
         .unwrap_or_default()
 }
 
@@ -70,25 +65,15 @@ pub fn save_for(account: Account, model: &str, effort: Option<&str>) -> Result<(
 /// Remember a provider chosen at sign-in without changing its saved model.
 pub fn select_provider(account: Account) -> Result<()> {
     let home = global_config_dir().context("no home directory for the state file")?;
-    update_state(&home, |state| state.select(account))
+    update_state(&home, |state| {
+        state.provider = Some(account.id().to_owned())
+    })
 }
 
 /// Save the new account and its selected model together.
 pub fn save_switch(account: Account, model: &str, effort: Option<&str>) -> Result<()> {
     let home = global_config_dir().context("no home directory for the state file")?;
     save_to(&home, account, model, effort, true)
-}
-
-impl State {
-    fn select(&mut self, account: Account) -> Result<()> {
-        self.provider = Some(
-            account
-                .bundled_id()
-                .context("cannot switch to a custom provider")?
-                .to_owned(),
-        );
-        Ok(())
-    }
 }
 
 fn read_state(home: &Path) -> Result<State> {
@@ -102,24 +87,27 @@ fn read_state(home: &Path) -> Result<State> {
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     }
 
-    // Import the old, model-only files on the first save. The unscoped
-    // pick predates bundled selection; don't send a custom model to Code.
-    let legacy = if home.join("providers.json").try_exists()? {
-        Account::Custom
-    } else {
-        Account::default_bundled()
-    };
+    // Before provider switching, state.json belonged to the first provider
+    // in the user file (or Console with no user file). Never reassign it.
     let mut state = State::default();
-    let scoped = Account::bundled()
-        .skip(1)
-        .map(|account| (account, format!("state-{}.json", account.provider().id)));
-    for (account, file) in std::iter::once((legacy, String::from("state.json"))).chain(scoped) {
-        if let Some(pick) = fs::read(home.join(file))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        {
-            state.picks.insert(pick_key(account).to_owned(), pick);
+    let Some(pick) = fs::read(home.join("state.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    else {
+        return Ok(state);
+    };
+    let legacy = match fs::read(home.join("providers.json")) {
+        Ok(bytes) => {
+            let file: serde_json::Value = serde_json::from_slice(&bytes)?;
+            file["providers"][0]["id"].as_str().and_then(Account::by_id)
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Account::all().find(|a| a.is_console())
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(account) = legacy {
+        state.picks.insert(account.storage_id().to_owned(), pick);
     }
     Ok(state)
 }
@@ -133,16 +121,18 @@ fn save_to(
 ) -> Result<()> {
     update_state(home, |state| {
         if switch {
-            state.select(account)?;
+            state.provider = Some(account.id().to_owned());
         }
-        let pick = state.picks.entry(pick_key(account).to_owned()).or_default();
+        let pick = state
+            .picks
+            .entry(account.storage_id().to_owned())
+            .or_default();
         pick.model = Some(model.to_owned());
         pick.reasoning_effort = effort.map(str::to_owned);
-        Ok(())
     })
 }
 
-fn update_state(home: &Path, update: impl FnOnce(&mut State) -> Result<()>) -> Result<()> {
+fn update_state(home: &Path, update: impl FnOnce(&mut State)) -> Result<()> {
     fs::create_dir_all(home).with_context(|| format!("create state dir {}", home.display()))?;
     let path = home.join(STATE_FILE);
     // Lock a stable sibling, not the inode replaced by rename: concurrent
@@ -154,7 +144,7 @@ fn update_state(home: &Path, update: impl FnOnce(&mut State) -> Result<()>) -> R
         .open(path.with_extension("lock"))?;
     lock.lock()?;
     let mut state = read_state(home)?;
-    update(&mut state)?;
+    update(&mut state);
 
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut options = fs::OpenOptions::new();
@@ -198,7 +188,7 @@ mod tests {
         .unwrap();
         save_to(
             home,
-            Account::default_bundled(),
+            Account::default_account(),
             "shared",
             Some("xhigh"),
             false,
@@ -215,7 +205,7 @@ mod tests {
             Some("high")
         );
 
-        save_to(home, Account::default_bundled(), "other", None, true).unwrap();
+        save_to(home, Account::default_account(), "other", None, true).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(saved["provider"], "sakana");
         assert_eq!(saved["future"], 42);
@@ -239,7 +229,6 @@ mod tests {
                 "state.json",
                 r#"{"model":"legacy","reasoningEffort":"xhigh"}"#,
             ),
-            ("state-sakana-platform.json", r#"{"model":"workspace"}"#),
         ];
         for (file, text) in files {
             fs::write(home.join(file), text).unwrap();
@@ -248,21 +237,28 @@ mod tests {
             read_state(home).unwrap().picks["sakana"].model.as_deref(),
             Some("legacy")
         );
-        fs::write(home.join("providers.json"), "{}").unwrap();
+        fs::write(
+            home.join("providers.json"),
+            r#"{"providers":[{"id":"sakana-platform"}]}"#,
+        )
+        .unwrap();
         let state = read_state(home).unwrap();
         assert!(!state.picks.contains_key("sakana"));
-        assert_eq!(state.picks["custom"].model.as_deref(), Some("legacy"));
+        assert_eq!(
+            state.picks["sakana-platform"].model.as_deref(),
+            Some("legacy")
+        );
         assert!(!home.join(STATE_FILE).exists());
-        save_to(home, Account::default_bundled(), "individual", None, false).unwrap();
+        save_to(home, Account::default_account(), "individual", None, false).unwrap();
         let state = read_state(home).unwrap();
         assert_eq!(state.provider, None);
         assert_eq!(
-            state.picks["custom"].reasoning_effort.as_deref(),
+            state.picks["sakana-platform"].reasoning_effort.as_deref(),
             Some("xhigh")
         );
         assert_eq!(
             state.picks["sakana-platform"].model.as_deref(),
-            Some("workspace")
+            Some("legacy")
         );
         for (file, text) in files {
             assert_eq!(fs::read_to_string(home.join(file)).unwrap(), text);
@@ -274,9 +270,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let path = home.join(STATE_FILE);
-        save_to(home, Account::default_bundled(), "original", None, true).unwrap();
+        save_to(home, Account::default_account(), "original", None, true).unwrap();
         let before = fs::read(&path).unwrap();
-        assert!(save_to(home, Account::Custom, "custom", None, true).is_err());
         fs::create_dir(path.with_extension(format!("{}.tmp", std::process::id()))).unwrap();
         assert!(save_to(
             home,
@@ -298,7 +293,7 @@ mod tests {
         assert!(read_state(home).unwrap().picks.is_empty());
         let path = home.join(STATE_FILE);
         fs::write(&path, "{").unwrap();
-        assert!(save_to(home, Account::default_bundled(), "new", None, false).is_err());
+        assert!(save_to(home, Account::default_account(), "new", None, false).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "{");
     }
 }

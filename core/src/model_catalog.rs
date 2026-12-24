@@ -1,5 +1,5 @@
-//! The active provider's models: read from the `models.json` cache at first
-//! use, then replaced by each successful `/models` fetch.
+//! Per-provider catalogs loaded from `models.json` and refreshed by `/models`.
+//! A configured static catalog always takes precedence over the disk cache.
 //!
 //! Lookup is exact-id only: an id missing from the list falls back to
 //! conservative defaults rather than inheriting a family's values.
@@ -18,8 +18,15 @@ use crate::constants::agent::{AUTO_COMPACT_WINDOW_PERCENT, FALLBACK_AUTO_COMPACT
 use crate::constants::path::MODELS_CACHE_FILE;
 use crate::providers::{self, Account};
 
-static MODELS: LazyLock<RwLock<CacheFile>> =
-    LazyLock::new(|| RwLock::new(cache_path().map_or_default(|path| CacheFile::read(&path))));
+static MODELS: LazyLock<RwLock<CacheFile>> = LazyLock::new(|| {
+    let mut file = cache_path().map_or_default(|path| CacheFile::read(&path));
+    for account in Account::all() {
+        if let Some(models) = account.provider().static_models() {
+            file.replace(account.storage_id(), models);
+        }
+    }
+    RwLock::new(file)
+});
 
 /// One model from `/models`, including local overrides, stored in `models.json`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -74,6 +81,33 @@ const fn limit_for_window(context_window: u64) -> u64 {
     (context_window as u128 * AUTO_COMPACT_WINDOW_PERCENT as u128 / 100) as u64
 }
 
+/// Resolve a bare model or a provider-qualified name to its account and wire ID.
+///
+/// Exact IDs in this account's catalog take precedence, including IDs with slashes.
+///
+/// # Errors
+/// Returns an error for unknown providers, empty models or unlisted static models.
+pub fn resolve_model_spec(account: Account, spec: &str) -> anyhow::Result<(Account, String)> {
+    let spec = spec.trim();
+    let (owner, model) = match spec.split_once('/') {
+        Some((id, model)) if lookup_for(account, spec).is_none() => {
+            let owner = Account::by_id(id)
+                .ok_or_else(|| anyhow::anyhow!("unknown provider {id:?} in model {spec:?}"))?;
+            (owner, model)
+        }
+        _ => (account, spec),
+    };
+    anyhow::ensure!(!model.trim().is_empty(), "missing model name");
+    if let Some(models) = owner.provider().static_models() {
+        anyhow::ensure!(
+            models.iter().any(|m| m.id == model),
+            "unknown model {model:?} for provider {}",
+            owner.id()
+        );
+    }
+    Ok((owner, model.to_string()))
+}
+
 /// Fetch the active provider's models, then store and cache them. Returns the
 /// ids in listing order.
 pub async fn refresh(api_key: &str) -> Result<Vec<String>, LlmError> {
@@ -85,15 +119,51 @@ pub async fn refresh(api_key: &str) -> Result<Vec<String>, LlmError> {
 /// # Errors
 /// Returns the provider's discovery error without falling back to cached IDs.
 pub async fn refresh_for(account: Account, api_key: &str) -> Result<Vec<String>, LlmError> {
+    if account.provider().static_models().is_some() {
+        return Ok(model_ids_for(account));
+    }
     let fetched = account.provider().list_models(api_key).await?;
     let ids = fetched.iter().map(|m| m.id.clone()).collect();
-    let id = &account.provider().id;
+    store(vec![(account.storage_id(), fetched)]);
+    Ok(ids)
+}
+
+/// Refresh signed-in providers concurrently and report each result in provider order.
+///
+/// Static catalogs need no network call. A failed provider retains its previous
+/// catalog. All successful remote updates share one write to `models.json`.
+pub async fn refresh_all() -> Vec<(Account, Result<Vec<String>, LlmError>)> {
+    let requests = Account::all().filter_map(|account| {
+        let key = account.api_key()?;
+        Some(async move { (account, account.provider().list_models(&key).await) })
+    });
+    let mut updates = Vec::new();
+    let mut results = Vec::new();
+    for (account, result) in futures::future::join_all(requests).await {
+        let ids = result.map(|models| {
+            let ids = models.iter().map(|m| m.id.clone()).collect();
+            if account.provider().static_models().is_none() {
+                updates.push((account.storage_id(), models));
+            }
+            ids
+        });
+        results.push((account, ids));
+    }
+    store(updates);
+    results
+}
+
+fn store(updates: Vec<(&str, Vec<ModelMetadata>)>) {
+    if updates.is_empty() {
+        return;
+    }
     let mut cache = MODELS.write().unwrap();
     if let Some(path) = cache_path() {
-        save(&path, id, &fetched);
+        save(&path, &updates);
     }
-    cache.replace(id, fetched);
-    Ok(ids)
+    for (id, models) in updates {
+        cache.replace(id, models);
+    }
 }
 
 #[cfg(test)]
@@ -101,7 +171,7 @@ pub(crate) fn update(fetched: Vec<ModelMetadata>) {
     MODELS
         .write()
         .unwrap()
-        .replace(&providers::active().id, fetched);
+        .replace(Account::active().storage_id(), fetched);
 }
 
 /// The active provider's model ids, cached or fetched, in listing order.
@@ -114,7 +184,7 @@ pub fn model_ids_for(account: Account) -> Vec<String> {
     MODELS
         .read()
         .unwrap()
-        .models(&account.provider().id)
+        .models(account.storage_id())
         .iter()
         .map(|m| m.id.clone())
         .collect()
@@ -128,13 +198,17 @@ pub fn reasoning_efforts(model_id: &str) -> Vec<String> {
 /// Whether a picker should list `model_id`: anything its provider doesn't mark
 /// `false`, since only Sakana AI reports the flag.
 pub fn is_representative(model_id: &str) -> bool {
-    read_model(model_id, |model| model.is_representative).unwrap_or(true)
+    lookup(model_id)
+        .and_then(|model| model.is_representative)
+        .unwrap_or(true)
 }
 
-/// Exact-id lookup. `None` for models not in the catalog; callers use the
-/// `FALLBACK_*` constants.
+/// Look up an exact wire ID first, then a provider-qualified ID.
 pub fn lookup(model_id: &str) -> Option<ModelMetadata> {
-    lookup_for(Account::active(), model_id)
+    lookup_for(Account::active(), model_id).or_else(|| {
+        let (id, model) = model_id.split_once('/')?;
+        lookup_for(Account::by_id(id)?, model)
+    })
 }
 
 /// Look up an exact model ID in one account's catalog.
@@ -142,7 +216,7 @@ pub fn lookup_for(account: Account, model_id: &str) -> Option<ModelMetadata> {
     MODELS
         .read()
         .unwrap()
-        .models(&account.provider().id)
+        .models(account.storage_id())
         .iter()
         .find(|m| m.id == model_id)
         .cloned()
@@ -162,18 +236,9 @@ pub(crate) fn context_window_for(account: Account, model_id: Option<&str>) -> u6
 
 /// Whether `model_id` should appear first in the picker; absent means false.
 pub fn is_preferred(model_id: &str) -> bool {
-    read_model(model_id, |model| model.is_preferred).unwrap_or(false)
-}
-
-/// `model_id`'s entry, read under the lock; only what `f` returns escapes.
-fn read_model<T>(model_id: &str, f: impl FnOnce(&ModelMetadata) -> Option<T>) -> Option<T> {
-    MODELS
-        .read()
-        .unwrap()
-        .models(&providers::active().id)
-        .iter()
-        .find(|m| m.id == model_id)
-        .and_then(f)
+    lookup(model_id)
+        .and_then(|model| model.is_preferred)
+        .unwrap_or(false)
 }
 
 /// The default auto-compaction limit for a model: a share of its window, or the
@@ -226,11 +291,12 @@ fn cache_path() -> Option<PathBuf> {
     Some(crate::project_config::global_config_dir()?.join(MODELS_CACHE_FILE))
 }
 
-/// Store `fetched` as `provider`'s list in the cache at `path`, keeping the
-/// other providers' lists.
-fn save(path: &Path, provider: &str, fetched: &[ModelMetadata]) {
+/// Replace only the refreshed providers, preserving other cached lists.
+fn save(path: &Path, updates: &[(&str, Vec<ModelMetadata>)]) {
     let mut file = CacheFile::read(path);
-    file.replace(provider, fetched.to_vec());
+    for (id, models) in updates {
+        file.replace(id, models.clone());
+    }
     if let Err(e) = file.write(path) {
         log::warn!("sakanacode: can't write {}: {e}", path.display());
     }
@@ -317,9 +383,14 @@ mod tests {
     fn save_replaces_the_providers_list_and_keeps_the_others() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(MODELS_CACHE_FILE);
-        save(&path, "openai", &[model("gpt")]);
-        save(&path, "sakana", &[model("fugu"), model("retired")]);
-        save(&path, "sakana", &[model("fugu"), model("new")]);
+        save(
+            &path,
+            &[
+                ("openai", vec![model("gpt")]),
+                ("sakana", vec![model("fugu"), model("retired")]),
+            ],
+        );
+        save(&path, &[("sakana", vec![model("fugu"), model("new")])]);
 
         let mut file = CacheFile::read(&path);
         assert_eq!(file.take("sakana"), [model("fugu"), model("new")]);
@@ -332,10 +403,10 @@ mod tests {
     fn save_recreates_a_deleted_cache_and_dir() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sakana").join(MODELS_CACHE_FILE);
-        save(&path, "sakana", &[model("fugu")]);
+        save(&path, &[("sakana", vec![model("fugu")])]);
 
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-        save(&path, "sakana", &[model("fugu")]);
+        save(&path, &[("sakana", vec![model("fugu")])]);
         assert_eq!(CacheFile::read(&path).take("sakana"), [model("fugu")]);
     }
 

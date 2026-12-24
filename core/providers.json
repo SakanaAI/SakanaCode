@@ -4,6 +4,7 @@
       "id": "sakana",
       "display_name": "console.sakana.ai",
       "credential_key": "api_key",
+      "web_search": true,
       "base_url": "https://api.sakana.ai/v1",
       "reasoning_efforts": ["high", "xhigh"],
       "env_keys": {

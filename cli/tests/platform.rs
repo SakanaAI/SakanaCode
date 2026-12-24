@@ -61,34 +61,26 @@ fn invalid_confirmed_route_does_not_fall_back_to_a_configured_key() {
 }
 
 #[test]
-fn even_reserved_user_file_ids_keep_the_custom_endpoint_pick_and_legacy_key() {
+fn endpoint_overrides_cannot_reuse_bundled_keys() {
     for id in ["sakana", "sakana-platform"] {
         let home = tempfile::tempdir().unwrap();
         let providers = serde_json::json!({"providers": [{
             "id": id, "base_url": "https://custom.invalid", "reasoning_efforts": ["local"]
         }]});
         fs::write(home.path().join("providers.json"), providers.to_string()).unwrap();
-        fs::write(home.path().join("state.json"), r#"{"model":"custom-pick"}"#).unwrap();
         fs::write(
             home.path().join("credentials.json"),
-            r#"{"version":1,"credentials":{"system/api_key":"legacy"}}"#,
+            r#"{"version":1,"credentials":{"system/api_key":"legacy","system/api_key_sakana_platform":"workspace"}}"#,
         )
         .unwrap();
-        let report = doctor(&mut sakana(&home), true);
+        let report = doctor(
+            sakana(&home)
+                .args(["--provider", id])
+                .env("SAKANA_API_KEY", "individual")
+                .env("SAKANA_PLATFORM_API_KEY", "workspace"),
+            false,
+        );
         assert!(report.contains("https://custom.invalid"));
-        assert!(report.contains("custom-pick"));
-        assert!(report.contains("found (login)"));
-
-        let report = doctor(sakana(&home).args(["--provider", "sakana"]), true);
-        assert!(report.contains("https://api.sakana.ai/v1"));
-        assert!(!report.contains("custom-pick"));
-        fs::write(
-            home.path().join("config.toml"),
-            "[runtime.client]\nprovider = 'sakana-platform'\n",
-        )
-        .unwrap();
-        let report = doctor(&mut sakana(&home), false);
-        assert!(report.contains("https://api.platform.sakana.ai/v1"));
         assert!(report.contains("MISSING"));
     }
 }
@@ -139,7 +131,7 @@ fn platform_uses_its_own_endpoint_and_key() {
         .output()
         .unwrap();
     assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown bundled provider"));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown provider"));
 }
 
 #[test]
@@ -168,7 +160,7 @@ fn explicit_login_sets_the_default_and_logout_is_scoped_to_one_provider() {
         let text = fs::read_to_string(home.path().join("credentials.json")).unwrap();
         serde_json::from_str::<serde_json::Value>(&text).unwrap()["credentials"].clone()
     };
-    assert_eq!(credentials()["system/api_key"], "individual");
+    assert_eq!(credentials()["provider/sakana"], "individual");
     assert_eq!(credentials()["system/api_key_sakana_platform"], "workspace");
     fs::write(
         home.path().join("state-providers.json"),
@@ -179,7 +171,7 @@ fn explicit_login_sets_the_default_and_logout_is_scoped_to_one_provider() {
     assert!(logout.status.success());
     assert_eq!(
         credentials(),
-        serde_json::json!({"system/api_key": "individual"})
+        serde_json::json!({"provider/sakana": "individual"})
     );
     let report = doctor(&mut sakana(&home), false);
     assert!(report.contains("https://api.platform.sakana.ai/v1"));
@@ -220,14 +212,24 @@ fn custom_provider_controls_key_prompt_and_live_discovery_without_a_known_id() {
         "model_list": {"method": "models_api", "required": true}
     }]});
     fs::write(home.path().join("providers.json"), providers.to_string()).unwrap();
-    let report = doctor(sakana(&home).env("SAKANA_API_KEY", "ignored"), false);
+    let report = doctor(
+        sakana(&home)
+            .args(["--provider", "local-test"])
+            .env("SAKANA_API_KEY", "ignored"),
+        false,
+    );
     assert!(report.contains("local-test"));
     assert!(report.contains("selected from /models"));
-    let report = doctor(sakana(&home).env("LOCAL_TEST_KEY", "local"), true);
+    let report = doctor(
+        sakana(&home)
+            .args(["--provider", "local-test"])
+            .env("LOCAL_TEST_KEY", "local"),
+        true,
+    );
     assert!(report.contains("found (env)"));
 
     let mut child = sakana(&home)
-        .arg("login")
+        .args(["--provider", "local-test", "login"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -256,4 +258,134 @@ fn custom_provider_controls_key_prompt_and_live_discovery_without_a_known_id() {
     );
     assert_eq!(fs::read(path).unwrap(), before);
     server.join().unwrap();
+}
+
+fn local(home: &tempfile::TempDir, url: &str) {
+    let providers = serde_json::json!({"providers": [{
+        "id": "local",
+        "base_url": url,
+        "reasoning_efforts": [],
+        "web_search": false,
+        "env_keys": {"api_key": "LOCAL_TEST_KEY"},
+        "model_list": {"method": "static", "models": ["org/coder", "shared"]}
+    }]});
+    fs::write(home.path().join("providers.json"), providers.to_string()).unwrap();
+}
+
+#[test]
+fn console_stays_default_and_a_qualified_model_only_affects_one_run() {
+    let home = tempfile::tempdir().unwrap();
+    local(&home, "http://localhost:8000/v1");
+    let mut cmd = sakana(&home);
+    cmd.env("SAKANA_API_KEY", "individual")
+        .env("LOCAL_TEST_KEY", "local-key");
+    assert!(doctor(&mut cmd, true).contains("https://api.sakana.ai/v1"));
+    let report = doctor(
+        sakana(&home)
+            .env("SAKANA_API_KEY", "individual")
+            .env("LOCAL_TEST_KEY", "local-key")
+            .args(["--model", "local/org/coder"]),
+        true,
+    );
+    assert!(report.contains("provider   local"));
+    assert!(report.contains("model      org/coder"));
+    assert!(report.contains("web search off"));
+    assert!(report.contains("effort     none"));
+    assert!(!report.contains("local-key"));
+    assert!(!home.path().join("state-providers.json").exists());
+
+    let report = doctor(
+        sakana(&home)
+            .args(["--provider", "local"])
+            .env("LOCAL_TEST_KEY", "local-key")
+            .env("SAKANA_MODEL", "org/coder"),
+        true,
+    );
+    assert!(report.contains("model      org/coder"));
+    let report = doctor(
+        sakana(&home)
+            .env("LOCAL_TEST_KEY", "local-key")
+            .env("SAKANA_MODEL", "local/shared"),
+        true,
+    );
+    assert!(report.contains("model      shared"));
+    assert!(report.contains("provider   local"));
+}
+
+#[test]
+fn invalid_model_routes_fail_before_inference() {
+    let home = tempfile::tempdir().unwrap();
+    local(&home, "http://localhost:8000/v1");
+    for args in [
+        vec!["--model", "ghost/model"],
+        vec!["--provider", "sakana", "--model", "local/shared"],
+        vec!["--model", "local/missing"],
+        vec!["--model", "local/"],
+    ] {
+        let output = sakana(&home)
+            .args(args)
+            .args(["exec", "--json", "do nothing"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(event["type"], "turn.failed");
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn headless_uses_the_selected_key_and_only_removes_the_provider_prefix() {
+    use std::io::{BufRead, BufReader, Read};
+    let home = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    local(
+        &home,
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut lines = reader.by_ref().lines().map(Result::unwrap);
+        assert_eq!(lines.next().unwrap(), "POST /v1/responses HTTP/1.1");
+        let headers: Vec<_> = lines
+            .take_while(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect();
+        assert!(headers
+            .iter()
+            .any(|h| h == "authorization: bearer local-key"));
+        let len = headers
+            .iter()
+            .find_map(|h| h.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["model"], "org/coder");
+        assert!(!request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"] == "web_search"));
+        let reply = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\"}\n\n";
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{reply}").unwrap();
+    });
+    let output = sakana(&home)
+        .env("SAKANA_API_KEY", "individual")
+        .env("LOCAL_TEST_KEY", "local-key")
+        .env("SAKANA_MAX_RETRIES", "0")
+        .env("NO_PROXY", "127.0.0.1")
+        .args(["--model", "local/org/coder", "-p", "say ok"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("provider: local"));
+    assert!(stderr.contains("model: org/coder"));
+    assert!(stderr.contains("api key: env"));
+    assert!(!stderr.contains("local-key"));
 }

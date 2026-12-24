@@ -1354,7 +1354,7 @@ mod tests {
         use super::super::picker::ProviderModels;
         use sakanacode_core::providers::Account;
         let mut app = mk();
-        let other = Account::bundled().nth(1).unwrap();
+        let other = Account::all().nth(1).unwrap();
         app.set_known_models(vec![app.model.clone()], None);
         app.run_slash("model", "");
         assert_eq!(app.take_request(), Some(Request::DiscoverProviders));
@@ -1367,7 +1367,7 @@ mod tests {
         app.show_provider_models(other, ProviderModels::Ready(vec![model.clone()]), true);
         app.on_term_event(k(KeyCode::Enter));
         assert!(app.take_request().is_none());
-        assert_eq!(app.account, Account::default_bundled());
+        assert_eq!(app.account, Account::default_account());
         app.on_term_event(k(KeyCode::Enter));
         let effort = other.provider().efforts_for(&model).first().cloned();
         assert_eq!(

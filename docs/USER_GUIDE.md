@@ -133,51 +133,54 @@ sakana login             # Opens browser sign-in when available, otherwise promp
 sakana login --manual    # Paste an API key directly in the terminal
 sakana login --browser   # Force browser sign-in
 sakana doctor            # Verify configuration, credentials, and sandbox support
-sakana logout            # Remove stored API key
+sakana logout            # Remove the current provider’s saved key
 ```
 
 ### Choosing a Provider
 
-Run `sakana` or open `/login` in a chat. For [console.sakana.ai](https://console.sakana.ai), sign in with your browser or paste an API key. For [platform.sakana.ai](https://platform.sakana.ai), choose **3. More sign-in options…** → **Use a key from platform.sakana.ai** and paste your workspace API key.
+[Console](https://console.sakana.ai) (`sakana`) is the default. Sign in with your browser or paste an API key. For [Platform](https://platform.sakana.ai) (`sakana-platform`), open `/login` → **3. More sign-in options…** → **platform.sakana.ai** and paste your workspace key. Press `r` on a **configured** entry to replace its key.
 
-Adding another provider in a chat opens the model picker. You can also open `/model` directly and use the sign-in row under a provider. Choose a model and reasoning effort to switch immediately and continue the same chat. The CLI remembers your choice for future launches. To reopen the chat later, use `/resume` with the last provider you selected for that chat.
+Open `/model` to choose a model by provider, or use **More providers…** to connect another account. You can also type `/model sakana-platform/fugu-max-v2.0`. Choose a reasoning effort if offered. Switching keeps the chat and saves the choice for future launches. Use `/resume` with the chat’s last provider.
 
-**Chat history follows the switch.** When you send your next prompt, the new provider receives the current conversation history, which can include code and tool output. To keep earlier messages private from that provider, run `/clear` before switching.
+**The next prompt sends the current conversation history to the new provider**, including any code and tool output in that history. Use `/clear` before switching to start fresh.
 
-To select a provider for one run, use `sakana --provider <ID>`. To sign in and make it the default directly, run `sakana --provider sakana-platform login`. Use `sakana logout` to remove the current provider's saved key.
+For a single run, use `sakana --model sakana-platform/fugu-max-v2.0`. A bare model uses the provider selected by `--provider`, then the saved choice, then global `[runtime.client] provider`, then the first enabled provider (normally Console). Conflicting `--provider` and model prefixes fail. Use `sakana doctor` with the same flags to check the endpoint and key source.
 
-The CLI saves the API key, model and reasoning effort separately for each bundled provider. A provider's API key environment variable takes precedence over its stored key, even after logout.
-
-At startup, the CLI uses the first applicable option in this order.
-
-1. The `--provider` flag.
-2. A provider selection saved in `~/.sakana/state-providers.json`, if present.
-3. The `provider` setting under `[runtime.client]` in `~/.sakana/config.toml`.
-4. The first entry in your custom `~/.sakana/providers.json`.
-5. The bundled default (`sakana`).
-
-The flag and global setting accept only bundled IDs. An unknown ID or an invalid selected file stops startup. Run `sakana doctor` to check the selected provider and URL.
-
-For compatibility, the custom provider shares the stored key with `sakana` and keeps its own model preferences. Even if the custom entry uses a bundled ID, an explicit `--provider` always selects the bundled definition.
+**Upgrading from a custom provider?** The first entry in `providers.json` no longer sets the default. If that entry pointed elsewhere, Console ignores the old shared key. Run `sakana --provider <ID> login` to sign in again and set your preferred default. Older versions cannot read new provider-specific logins.
 
 <details>
-<summary>Building from source with another compatible provider</summary>
+<summary>Configure additional Responses API providers</summary>
 
-Append an entry to the `providers` array in [core/providers.json](../core/providers.json) and rebuild the CLI. Choose a unique ID using lowercase letters, digits, hyphens or underscores. The ID `custom` is reserved. Replace the example URLs with your provider's endpoints.
+Add entries to `~/.sakana/providers.json`. Replace the example endpoints and model IDs. Set the named environment variables in your shell or sign in with `/login`. Keep actual keys out of the file.
 
 ```json
 {
-  "id": "example",
-  "display_name": "Example",
-  "base_url": "https://api.example.com/v1",
-  "reasoning_efforts": ["high"],
-  "env_keys": { "api_key": "EXAMPLE_API_KEY" },
-  "login": { "method": "api_key", "api_key_url": "https://example.com/keys" },
-  "model_list": { "method": "models_api", "required": true }
+  "providers": [
+    {
+      "id": "local",
+      "display_name": "Local vLLM",
+      "base_url": "http://localhost:8000/v1",
+      "env_keys": { "api_key": "LOCAL_API_KEY" },
+      "model_list": { "method": "static", "models": ["org/coder"] },
+      "web_search": false
+    },
+    {
+      "id": "team",
+      "base_url": "https://gateway.example.org/v1",
+      "env_keys": { "api_key": "TEAM_API_KEY" },
+      "model_list": { "method": "models_api", "required": true },
+      "reasoning_efforts": ["low", "high"],
+      "web_search": true
+    }
+  ]
 }
 ```
 
-Run `sakana --provider example`. With `required` enabled, the CLI fetches `/models` before the first turn and stops if the key has no available models.
+With `LOCAL_API_KEY` set, run `sakana --model local/org/coder -p "Say hello"`. The local server receives `org/coder` without a `/models` lookup. An exact match in the current catalog, including `org/coder`, takes precedence over splitting on the first slash. The team example requires a successful `/models` lookup before the first turn.
+
+New IDs append to the bundled list. A matching ID overrides that entry in place. Use `{ "id": "sakana-platform", "disabled": true }` to hide it. An invalid file, duplicate ID or unknown selected provider stops startup.
+
+Saved keys and model preferences are separate per provider and endpoint. Changing the endpoint requires a matching key. Environment keys take precedence and remain active after `sakana logout`.
 
 </details>
 
@@ -186,13 +189,13 @@ Run `sakana --provider example`. With `required` enabled, the CLI fetches `/mode
 ```sh
 sakana                        # Launch interactive TUI in the current directory
 sakana -C /path/to/repo       # Launch interactive TUI in a specific workspace
-sakana resume                 # Open interactive picker of past sessions in this workspace
+sakana resume                 # List sessions for the current workspace and provider
 sakana resume --last          # Reopen the most recently active session immediately
 sakana resume "auth refactor" # Reopen a session by its /rename title or short session ID
 sakana resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
 ```
 
-Sessions created in a project directory store their transcripts under that project (`<project>/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
+The CLI and Desktop share transcripts under `<project>/.sakana/sessions/`. The CLI lists chats for the current provider and endpoint. Older chats without a provider record appear under Console.
 
 ### Slash Commands
 
@@ -202,9 +205,9 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
 | `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
-| `/usage` | Show plan usage percentages and window/weekly reset times |
-| `/model` | Choose a [provider](#choosing-a-provider), model and reasoning effort for the current chat |
-| `/effort [level]` | Switch reasoning effort (`high`, `xhigh`) |
+| `/usage` | Show usage and reset times when the current provider supports them |
+| `/model` | Choose a [provider](#choosing-a-provider) and model or enter `/model provider/model` |
+| `/effort [level]` | Choose a reasoning effort supported by this model |
 | `/compact` | Compact conversation history to free up context window space |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the current prompt draft in `$VISUAL` or `$EDITOR` |
@@ -213,7 +216,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/fork` | Copy the current session into a new one and continue there; the original stays in `/resume` |
 | `/rename <name>` | Give the current session a memorable name for `/resume` (empty clears the name) |
 | `/login` | Sign in and store an API key |
-| `/logout` | Sign out and remove the stored API key |
+| `/logout` | Remove the current provider’s saved key |
 | `/exit` (alias: `/quit`) | Quit Sakana Code |
 
 ### CLI Keyboard Shortcuts
@@ -295,9 +298,9 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | --- | --- |
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (reads stdin when `PROMPT` is omitted or `-`) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Set the working directory for the session |
-| `--provider <ID>` | Select a [bundled provider](#choosing-a-provider) for this run, overriding saved and global settings. |
-| `--model <NAME>` | Override the model for this run (overrides `SAKANA_MODEL`) |
-| `--effort <NAME>` | Override reasoning effort: `high` or `xhigh` (overrides `SAKANA_REASONING_EFFORT`) |
+| `--provider <ID>` | Select an enabled [provider](#choosing-a-provider) for this run. With `login`, also make it the default. |
+| `--model <NAME>` | Use `model` or `provider/model` for this run, overriding `SAKANA_MODEL` |
+| `--effort <NAME>` | Override `SAKANA_REASONING_EFFORT` with a level supported by this model |
 | `--permission-mode <MODE>` | Sandbox mode: `read-only`, `workspace-write`, or `full-access` |
 | `--yolo` | Shorthand for `--permission-mode full-access` (no sandbox) |
 | `--deny-network` | Block network access inside sandboxed shell commands (in `read-only` and `workspace-write`) |
@@ -315,8 +318,8 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | `SAKANA_PLATFORM_API_KEY` | Workspace API key for `https://api.platform.sakana.ai/v1`. The Platform provider ignores `SAKANA_API_KEY` and `SAKANA_BASE_URL`. |
 | `SAKANA_API_KEY` | API key override for the `sakana` provider |
 | `SAKANA_BASE_URL` | API base URL override for `sakana` (default: `https://api.sakana.ai/v1`) |
-| `SAKANA_MODEL` | Default model identifier |
-| `SAKANA_REASONING_EFFORT` | Default reasoning effort (`high`, `xhigh`) |
+| `SAKANA_MODEL` | Default model name or `provider/model` |
+| `SAKANA_REASONING_EFFORT` | Default reasoning effort, if supported by the model |
 | `SAKANA_HOME` | Base directory for config, sessions, and skills (default: `~/.sakana`) |
 | `SAKANA_THEME` | Force CLI theme palette (`dark` or `light`) |
 | `SAKANA_DISABLE_AUTOUPDATE` | Set to `1` to disable background CLI self-updates |
@@ -327,8 +330,8 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | Path | Purpose |
 | --- | --- |
 | `~/.sakana/config.toml` | User configuration (provider, web search, registered Wasm tool manifests) |
-| `~/.sakana/providers.json` | Optional custom provider definitions. The CLI uses only the first entry. |
-| `~/.sakana/state-providers.json` | CLI preferences for each provider, including model and reasoning effort |
+| `~/.sakana/providers.json` | Optional provider additions, overrides and exclusions |
+| `~/.sakana/state-providers.json` | Saved provider and model preferences by endpoint |
 | `~/.sakana/credentials.json` | Fallback credential file on Linux and unsigned source builds (`0600` permissions; signed macOS builds use macOS Keychain `sakanacode`) |
 | `<project>/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
 | `~/.sakana/skills/<name>/SKILL.md` | User-level skills loaded across all workspaces |
@@ -367,8 +370,8 @@ All configuration sections are organized under `[runtime.<section>]` tables. Sav
 
 | Section | Key | Type | Default | Scope | Description |
 | --- | --- | --- | --- | --- | --- |
-| `[runtime.client]` | `provider` | string | — | Global | [Bundled provider](#choosing-a-provider) ID for CLI startup, e.g. `provider = "sakana-platform"`. |
-| `[runtime.client]` | `web_search` | boolean | `true` | Global | Controls whether the CLI enables the provider-side web search tool by default. Set to `false` to disable web search across CLI runs (can also be disabled per run with `--no-web-search`). |
+| `[runtime.client]` | `provider` | string | — | Global | [Provider](#choosing-a-provider) ID for CLI startup, e.g. `provider = "sakana-platform"`. |
+| `[runtime.client]` | `web_search` | boolean | Per provider | Global | Override provider defaults (on for Console, off for Platform and custom providers unless configured). `--no-web-search` takes precedence. |
 | `[runtime.context]` | `auto_compact_tokens` | integer | Derived from model | Global | Threshold in tokens at which automatic conversation history compaction triggers. When unset, the threshold is automatically calculated from the active model's context window. |
 | `[runtime.tool_activation.modules]` | `"<module-id>"` | boolean | Module default | Global | Explicitly enable (`true`) or disable (`false`) individual tool modules by ID (e.g., `"@std/fs"`, `"@std/shell"`, `"@std/continue"`). Omitted modules keep their own default. |
 | `[runtime.tool_services."<module-id>"]` | `"<service-id>"` | boolean | Manifest default | Global | Granular service toggles for multi-service modules (e.g., enabling or disabling specific Google Workspace services). |
@@ -384,8 +387,8 @@ All configuration sections are organized under `[runtime.<section>]` tables. Sav
 # ~/.sakana/config.toml — Global User Configuration
 
 [runtime.client]
-# Enable or disable server-side web search by default in the CLI
-web_search = true
+# Uncomment to disable web search for every provider
+# web_search = false
 
 [runtime.context]
 # Explicitly set the token threshold for automatic conversation compaction

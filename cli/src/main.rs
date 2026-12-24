@@ -43,7 +43,9 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use sakanacode_core::client::DEFAULT_MODEL;
+pub(crate) use sakanacode_core::model_catalog::resolve_model_spec;
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
+use sakanacode_core::providers::Account;
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{model_catalog, providers};
 
@@ -64,7 +66,7 @@ fn main() -> Result<()> {
         .inspect_err(|error| log::error!("{error:#}"))
 }
 
-async fn run(args: Cli) -> Result<()> {
+fn client_settings(args: &Cli) -> Result<spawn::ClientSettings> {
     #[derive(Default, serde::Deserialize)]
     struct ClientConfig {
         provider: Option<String>,
@@ -79,36 +81,73 @@ async fn run(args: Cli) -> Result<()> {
         .transpose()?
         .flatten()
         .unwrap_or_default();
+    providers::check()?;
     // An explicit override also lets the user recover from unreadable state.
     let provider = match &args.provider {
         Some(id) => Some(id.clone()),
         None => prefs::confirmed_provider()?.or(config.provider),
     };
-    match provider.as_deref() {
-        Some(id) => providers::select_bundled(id)?,
-        None => providers::check()?,
+    let mut account = match provider.as_deref() {
+        Some(id) => Account::by_id(id).ok_or_else(|| {
+            anyhow::anyhow!("unknown provider {id:?}; use --provider to choose an enabled provider")
+        })?,
+        None => Account::default_account(),
+    };
+    // A model override must never redirect a credential operation.
+    let mut sources = [args.model.clone(), std::env::var("SAKANA_MODEL").ok(), None];
+    if matches!(
+        args.command,
+        None | Some(Command::Exec { .. } | Command::Resume { .. } | Command::Doctor)
+    ) {
+        if let Some(spec) = sources.iter_mut().flatten().find(|s| !s.trim().is_empty()) {
+            let (owner, model) = resolve_model_spec(account, spec)?;
+            anyhow::ensure!(
+                args.provider.is_none() || owner == account,
+                "--provider {} conflicts with model {spec:?}",
+                account.id()
+            );
+            account = owner;
+            *spec = model;
+        }
     }
-    let web_search = !args.no_web_search && config.web_search.unwrap_or(true);
+    if provider.is_some() || account != Account::default_account() {
+        providers::select(account.id())?;
+    }
+    let web_search = args.no_web_search.then_some(false).or(config.web_search);
     let saved = prefs::load();
+    sources[2] = saved.model;
+    let listed = model_catalog::model_ids_for(account);
+    if account.provider().static_models().is_some() {
+        sources[2] = sources[2].take().filter(|m| listed.contains(m));
+    }
     let (model, effort, model_named) = resolve_model(
-        [
-            args.model.clone(),
-            std::env::var("SAKANA_MODEL").ok(),
-            saved.model,
-        ],
+        sources,
         [
             args.effort.clone().filter(|e| !e.is_empty()),
             std::env::var("SAKANA_REASONING_EFFORT").ok(),
             saved.reasoning_effort.filter(|e| !e.trim().is_empty()),
         ],
-        &model_catalog::model_ids(),
+        &listed,
     );
-    let client = spawn::ClientSettings {
-        account: providers::Account::active(),
+    Ok(spawn::ClientSettings {
+        account,
         model,
         model_named,
         effort,
         web_search,
+    })
+}
+
+async fn run(args: Cli) -> Result<()> {
+    let client = match client_settings(&args) {
+        Err(error)
+            if args.json
+                && (args.prompt.is_some()
+                    || matches!(args.command, Some(Command::Exec { .. }))) =>
+        {
+            headless::json_failure(error)
+        }
+        settings => settings?,
     };
 
     // `-C/--cwd`: the workspace subcommands report on (and, later, the

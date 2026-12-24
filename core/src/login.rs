@@ -431,7 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn optional_discovery_never_requires_network_during_sign_in() {
-        let default = Account::default_bundled();
+        let default = Account::default_account();
         assert!(!default.provider().requires_model_discovery());
         assert!(validate_login(default, "   ").await.is_err());
         assert_eq!(validate_login(default, "test-key").await.unwrap(), None);

@@ -46,6 +46,39 @@ pub(crate) trait BuiltinModule {
     fn tools(&self) -> Vec<(ToolSpec, Arc<ToolImpl>, Vec<ToolCapability>)>;
 }
 
+pub use crate::ioutils::OutputSink;
+
+/// Name of the platform's shell tool, which also labels a user's own run.
+pub const SHELL_TOOL: &str = if cfg!(target_os = "windows") {
+    "powershell"
+} else {
+    "bash"
+};
+
+/// Run a command the user typed in the platform shell, as the shell tool would.
+///
+/// `sink` receives stdout and stderr text as it arrives, interleaved.
+///
+/// # Errors
+///
+/// Fails when the shell cannot start, and after 30 minutes. Then, and when
+/// the returned future is dropped, the command and everything it started are
+/// killed.
+pub async fn run_user_shell(
+    policy: &crate::policy::Policy,
+    cwd: &std::path::Path,
+    command: &str,
+    sink: OutputSink<'_>,
+) -> anyhow::Result<crate::tools::tooldefs::ToolOutput> {
+    #[cfg(target_os = "windows")]
+    use powershell::run;
+    #[cfg(not(target_os = "windows"))]
+    use shell::run;
+    let timeout = std::time::Duration::from_secs(1800);
+    let never = tokio_util::sync::CancellationToken::new();
+    run(policy, cwd, command, timeout, &never, sink).await
+}
+
 /// Every builtin tool module, in registration order.
 pub(crate) const BUILTIN_MODULES: &[&dyn BuiltinModule] = &[
     #[cfg(not(target_os = "windows"))]
@@ -167,5 +200,22 @@ mod tests {
         dedup.dedup();
         assert_eq!(dedup.len(), ids.len(), "duplicate module id in {ids:?}");
         assert!(ids.iter().all(|id| id.starts_with("@std/")), "{ids:?}");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn user_shell_streams_output() {
+        let cwd = tempfile::tempdir().unwrap();
+        let policy = crate::policy::Policy::full_access();
+        let seen = std::sync::Mutex::new(String::new());
+        let sink = |text: &str| seen.lock().unwrap().push_str(text);
+
+        let ran = super::run_user_shell(&policy, cwd.path(), "echo out; echo err >&2", &sink)
+            .await
+            .unwrap();
+        assert_eq!(ran.exit_code, Some(0));
+        assert!(ran.output.starts_with("exit code 0\n"), "{}", ran.output);
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.contains("out\n") && seen.contains("err\n"), "{seen}");
     }
 }

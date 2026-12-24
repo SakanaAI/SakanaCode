@@ -40,7 +40,7 @@ Sakana Code（サカナコード）は、**macOS デスクトップアプリ（G
 
 ### インストールとサインイン
 
-1. [Releases](https://github.com/SakanaAI/sakanacode/releases) ページの最新 Nightly リリースから `sakanacode-macos-universal.zip`（Apple Silicon および Intel 両対応のユニバーサルバイナリ）をダウンロードし、展開して **`Sakana Code.app`** を `/Applications`（アプリケーションフォルダ）に移動します。
+1. [sakana.ai/code](https://sakana.ai/code/) から macOS 版アプリ（Apple Silicon および Intel 対応）の `Sakana Code.app.tar.gz` をダウンロードし、展開して **`Sakana Code.app`** を `/Applications`（アプリケーションフォルダ）に移動します。
 2. **Sakana Code** を起動します。
 3. Sakana AI アカウントでサインインします：
    - **設定 → アカウント**（`⌘,` / `Ctrl+,`）を開き、**サインイン** をクリックしてブラウザで認証を完了するか、
@@ -177,6 +177,7 @@ sakana resume --last --fork   # セッション（名前・ID・--last で指定
 | `Enter` | プロンプトを送信（末尾が `\` の場合は改行を挿入） |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | 送信せずに改行を挿入 |
 | `Up` / `Down` | 複数行の下書き内を行移動（先頭・末尾で行移動するとプロンプト入力履歴を呼び出し） |
+| `Ctrl+R` | 入力した文字列を含む過去のプロンプトを検索（もう一度 `Ctrl+R` でさらに古い候補、`Enter` で入力欄に取り込んで編集、`Esc` で元の下書きに戻る） |
 | `Shift+Tab` | 権限モードを `workspace-write` と `read-only` で切り替え（`full-access` からは `workspace-write` に戻る） |
 | `Ctrl+G` | 現在の下書きを `$VISUAL` または `$EDITOR` で編集 |
 | `Ctrl+O` | ツール呼び出しビューを開く：このセッションのツール呼び出しを一覧表示し、選択中の呼び出しのコマンドと出力を全文表示（`Esc` でチャットに戻る。実行中のターンは止まらない） |

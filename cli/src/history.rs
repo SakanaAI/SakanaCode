@@ -1,4 +1,5 @@
-//! The workspace's prompt history — what `Up` walks back through.
+//! The workspace's prompt history — what `Up` walks back through and `Ctrl+R`
+//! searches.
 //!
 //! Per workspace, in `.sakana/history.jsonl` beside the transcripts, because
 //! a prompt is about the project it was typed at. JSON Lines rather than
@@ -12,7 +13,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Entries kept in memory, newest last. `Up` is a walk, not a search tool.
+/// Entries kept in memory, newest last: what `Up` and `Ctrl+R` go through.
 const MAX_ENTRIES: usize = 200;
 
 /// How far the on-disk file may run past [`MAX_ENTRIES`] before a load trims it.
@@ -63,8 +64,8 @@ impl History {
         }
     }
 
-    #[cfg(test)]
-    fn entries(&self) -> &[String] {
+    /// The prompts kept in memory, oldest first.
+    pub fn entries(&self) -> &[String] {
         &self.entries
     }
 

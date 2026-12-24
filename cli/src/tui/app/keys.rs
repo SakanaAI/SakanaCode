@@ -95,7 +95,7 @@ impl App {
                     .paste(&s.replace("\r\n", "\n").replace('\r', "\n"));
                 self.palette_selected = 0;
             }
-            CtEvent::Mouse(mouse) => self.on_view_mouse(mouse),
+            CtEvent::Mouse(mouse) => self.on_transcript_view_mouse(mouse),
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
             _ => {}
         }

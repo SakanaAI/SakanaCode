@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use super::super::notice::Notice;
+use super::super::rows::{Rows, Seam};
 use super::super::toolcard::{self, CardStatus, CardView, Detail};
 use super::super::{banner, edits, fish, markdown, theme, ui, working};
 use super::op::Operation;
@@ -84,25 +85,25 @@ fn render_block(
     width: u16,
     recent: &[(String, String)],
     cwd: &Path,
-) -> Vec<Line<'static>> {
-    let mut out = vec![Line::raw("")];
+) -> Rows {
+    let mut out = Rows::default();
+    out.push(Line::raw(""));
     match block {
         Block::Banner => {
-            out.extend(banner::render(
-                width as usize,
-                Some(crate::update::VERSION),
-                recent,
-            ));
+            let version = Some(crate::update::VERSION);
+            let lines = banner::render(width as usize, version, recent);
+            out.append(Rows::from_lines(lines, ui::MARGIN.len()));
         }
         Block::User(text) => {
             // Every user line carries the brand gutter bar, so the user's
             // own words are findable at a glance. WRAP, never clip: painted
             // rows become immutable scrollback, so a clipped long prompt is
             // content lost forever.
-            let wrap_w = (width as usize).saturating_sub(2).max(1);
+            let wrap_w = (width as usize).saturating_sub(GUTTER_W).max(1);
             for l in text.split('\n') {
-                for row in markdown::wrap_plain(&ui::printable(l), wrap_w) {
-                    out.push(Line::from(vec![
+                let rows = markdown::wrap_plain(&ui::printable(l), wrap_w);
+                for (at, row) in rows.into_iter().enumerate() {
+                    let row = Line::from(vec![
                         Span::styled(
                             format!("{} ", theme::glyph::GUTTER),
                             Style::default().fg(theme::brand_soft()),
@@ -113,25 +114,22 @@ fn render_block(
                                 .fg(theme::ink())
                                 .add_modifier(Modifier::BOLD),
                         ),
-                    ]));
+                    ]);
+                    out.push_row(row, GUTTER_W, Seam::nth(at, 0));
                 }
             }
         }
         Block::Assistant(text) => {
             // Markdown wraps to the width left of the 2-col gutter; the
             // reply marker takes the gutter of the first row.
-            let w = (width as usize).saturating_sub(2).max(1);
-            let lines = markdown::render_markdown(text, w);
-            if lines.is_empty() {
+            let w = (width as usize).saturating_sub(GUTTER_W).max(1);
+            let rows = markdown::render_markdown(text, w);
+            if rows.is_empty() {
                 // A comment-only block (a reply's trailing pragma) paints no
                 // row, not even the separator.
-                return Vec::new();
+                return Rows::default();
             }
-            for (i, line) in lines.into_iter().enumerate() {
-                let mut spans = vec![reply_gutter(opens_reply && i == 0)];
-                spans.extend(line.spans);
-                out.push(Line::from(spans));
-            }
+            out.append(rows.behind(|at| reply_gutter(opens_reply && at == 0)));
         }
         Block::Tool {
             tool,
@@ -148,7 +146,7 @@ fn render_block(
             } else {
                 CardStatus::Ok
             };
-            out.extend(tool_card(
+            out.append(tool_card(
                 tool,
                 args,
                 Some(output),
@@ -169,18 +167,16 @@ fn render_block(
             } else {
                 CardStatus::Ok
             };
-            out.extend(search_row(action.as_ref(), status, *duration, width));
+            out.append(search_row(action.as_ref(), status, *duration, width));
         }
         // Notices wrap too — error messages can be long, and clipped
         // columns in scrollback are unrecoverable.
-        Block::Notice(notice) => out.extend(notice.render(width as usize)),
+        Block::Notice(notice) => out.append(notice.render(width as usize)),
         Block::Raw(text) | Block::Stopped(text) => {
             for l in text.split('\n') {
-                for row in markdown::wrap_words(l, (width as usize).max(1)) {
-                    out.push(Line::from(Span::styled(
-                        row,
-                        Style::default().fg(theme::dim()),
-                    )));
+                for (seam, row) in markdown::wrap_words_seamed(l, (width as usize).max(1)) {
+                    let style = Style::default().fg(theme::dim());
+                    out.push_row(Line::from(Span::styled(row, style)), 0, seam);
                 }
             }
         }
@@ -194,7 +190,7 @@ fn search_row(
     status: CardStatus,
     duration: Option<Duration>,
     width: u16,
-) -> Vec<Line<'static>> {
+) -> Rows {
     let (name, input) = crate::web_search::describe(action);
     toolcard::render(CardView {
         tool: name,
@@ -222,7 +218,7 @@ pub(super) fn tool_card(
     width: usize,
     detail: Detail,
     cwd: &Path,
-) -> Vec<Line<'static>> {
+) -> Rows {
     let open = matches!(detail, Detail::Open);
     // The arguments arrive with `ToolCallBegin`, so an edit's diff is on
     // screen while it applies — not only once it lands. The open call's
@@ -255,6 +251,9 @@ pub(super) fn tool_card(
     })
 }
 
+/// Columns of a transcript row's gutter: the user's bar or the reply marker.
+const GUTTER_W: usize = 2;
+
 /// The 2-col gutter of a reply row: the reply marker where the reply opens,
 /// blank on the rest, so a reply is findable among the tool rows around it.
 fn reply_gutter(opens_reply: bool) -> Span<'static> {
@@ -280,7 +279,7 @@ fn render_block_tail(
     max_rows: usize,
     recent: &[(String, String)],
     cwd: &Path,
-) -> Vec<Line<'static>> {
+) -> Rows {
     match block {
         Block::Assistant(text) => {
             // The margin covers blank source lines rendering to no row.
@@ -320,7 +319,7 @@ fn is_ok_read_file(block: &Block) -> bool {
 /// read went through. The files go by name, so a directory they share does
 /// not push the names off the row. No duration: parallel reads overlap, so
 /// their times do not add up.
-fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'static>> {
+fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Rows {
     let mut paths: Vec<String> = Vec::new();
     let mut outputs: Vec<&str> = Vec::new();
     for block in blocks {
@@ -354,8 +353,9 @@ fn render_read_group(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'stat
         }
     };
     let combined = outputs.join("\n");
-    let mut out = vec![Line::raw("")];
-    out.extend(toolcard::render(CardView {
+    let mut out = Rows::default();
+    out.push(Line::raw(""));
+    out.append(toolcard::render(CardView {
         tool: row_name("read_file"),
         input: &input,
         input_is_path: paths.len() == 1,
@@ -480,8 +480,9 @@ impl Transcript {
         &self.blocks
     }
 
-    /// How many blocks, from the first, no later commit can change. The rest
-    /// are the trailing reads, whose row a next read joins.
+    /// How many blocks, from the first, no later commit can change.
+    ///
+    /// The rest are the trailing reads, whose row a next read joins.
     pub(super) fn settled(&self) -> usize {
         self.blocks.len() - self.reads_ending_at(self.blocks.len())
     }
@@ -503,16 +504,16 @@ impl Transcript {
             .count()
     }
 
-    /// Paint-ready lines for blocks `from..to`, a run of reads as one row.
-    pub(super) fn lines(
+    /// Paint-ready rows for blocks `from..to`, a run of reads as one row.
+    pub(super) fn rows(
         &self,
         from: usize,
         to: usize,
         width: u16,
         recent: &[(String, String)],
         cwd: &Path,
-    ) -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
+    ) -> Rows {
+        let mut rows = Rows::default();
         let mut at = from;
         while at < to {
             let reads = self.blocks[at..to]
@@ -520,10 +521,10 @@ impl Transcript {
                 .take_while(|block| is_ok_read_file(block))
                 .count();
             if reads > 1 {
-                lines.extend(render_read_group(&self.blocks[at..at + reads], width, cwd));
+                rows.append(render_read_group(&self.blocks[at..at + reads], width, cwd));
             } else {
                 let opens_reply = self.opens_reply(at);
-                lines.extend(render_block(
+                rows.append(render_block(
                     &self.blocks[at],
                     opens_reply,
                     width,
@@ -533,7 +534,7 @@ impl Transcript {
             }
             at += reads.max(1);
         }
-        lines
+        rows
     }
 
     /// Paint-ready lines for the blocks not yet emitted into the terminal's
@@ -559,7 +560,9 @@ impl Transcript {
             self.blocks.len()
         };
         FlushBatch {
-            lines: self.lines(self.flushed.min(end), end, width, recent, cwd),
+            lines: self
+                .rows(self.flushed.min(end), end, width, recent, cwd)
+                .into_lines(),
             cursor: FlushCursor(end),
         }
     }
@@ -589,12 +592,12 @@ impl Transcript {
         if max == 0 {
             return Vec::new();
         }
-        let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
+        let mut chunks: Vec<Rows> = Vec::new();
         let mut count = 0;
         let mut end = self.flushed.min(self.blocks.len());
         while end > 0 {
             let start = end - self.reads_ending_at(end).max(1);
-            let lines = if end - start > 1 {
+            let rows = if end - start > 1 {
                 render_read_group(&self.blocks[start..end], width, cwd)
             } else {
                 render_block_tail(
@@ -606,14 +609,18 @@ impl Transcript {
                     cwd,
                 )
             };
-            count += lines.len();
-            chunks.push(lines);
+            count += rows.len();
+            chunks.push(rows);
             if count >= max {
                 break;
             }
             end = start;
         }
-        let mut out: Vec<Line<'static>> = chunks.into_iter().rev().flatten().collect();
+        let mut out: Vec<Line<'static>> = chunks
+            .into_iter()
+            .rev()
+            .flat_map(Rows::into_lines)
+            .collect();
         if out.len() > max {
             out.drain(..out.len() - max);
         }
@@ -673,16 +680,17 @@ impl App {
         if let Operation::Turn(turn) = &self.op {
             // The reads held back from the flush: the row a next read joins.
             let transcript = &self.transcript;
-            out.extend(transcript.lines(
+            let reads = transcript.rows(
                 transcript.open_reads_from(),
                 transcript.blocks.len(),
                 width,
                 &self.recent_sessions,
                 &self.cwd,
-            ));
+            );
+            out.extend(reads.into_lines());
             for lt in &turn.tools {
                 out.push(Line::raw(""));
-                out.extend(tool_card(
+                let card = tool_card(
                     &lt.tool,
                     &lt.args,
                     None,
@@ -691,7 +699,8 @@ impl App {
                     width as usize,
                     Detail::Row,
                     &self.cwd,
-                ));
+                );
+                out.extend(card.into_lines());
             }
             for search in turn.searches.live() {
                 out.push(Line::raw(""));
@@ -702,12 +711,8 @@ impl App {
                     Some(_) => CardStatus::Ok,
                     None => CardStatus::Running(self.anim_frame),
                 };
-                out.extend(search_row(
-                    search.action.as_ref(),
-                    status,
-                    search.took,
-                    width,
-                ));
+                let row = search_row(search.action.as_ref(), status, search.took, width);
+                out.extend(row.into_lines());
             }
             let live = markdown::visible_live(&turn.stream.live);
             if !live.trim().is_empty() {

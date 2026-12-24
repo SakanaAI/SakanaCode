@@ -57,7 +57,7 @@ impl Item<'_> {
                     Some(_) if is_error => CardStatus::Error,
                     Some(_) => CardStatus::Ok,
                 };
-                tool_card(tool, args, output, status, duration, width, detail, cwd)
+                tool_card(tool, args, output, status, duration, width, detail, cwd).into_lines()
             }
         }
     }

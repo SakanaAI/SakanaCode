@@ -226,6 +226,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("ctrl+z", "Undo the last edit"),
     ("ctrl+g", "Edit the prompt in $VISUAL or $EDITOR"),
     ("ctrl+o", "Show every tool call in full"),
+    ("ctrl+t", "Show the transcript; drag over text to copy it"),
     ("esc", "Stop the response; twice to clear what you typed"),
     ("ctrl+c", "Stop, clear, then quit"),
 ];

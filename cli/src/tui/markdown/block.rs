@@ -9,17 +9,18 @@ use super::inline::{comment_only_lines, parse_inline};
 use super::line_width;
 use super::table;
 use super::wrap::{cw, wrap_inline, wrap_plain, Indent};
+use crate::tui::rows::{Rows, Seam};
 use crate::tui::theme::{self, glyph};
 
-/// Render Markdown `src` into styled, hard-wrapped `Line`s at `width`
+/// Render Markdown `src` into styled, hard-wrapped rows at `width`
 /// columns. Blocks are separated by a single blank line.
-pub(super) fn render(src: &str, width: usize) -> Vec<Line<'static>> {
+pub(super) fn render(src: &str, width: usize) -> Rows {
     let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
     BlockRenderer {
         lines: normalized.split('\n').collect(),
         i: 0,
         width: width.max(1),
-        out: Vec::new(),
+        out: Rows::default(),
         prev_block: false,
     }
     .run()
@@ -32,12 +33,12 @@ struct BlockRenderer<'a> {
     lines: Vec<&'a str>,
     i: usize,
     width: usize,
-    out: Vec<Line<'static>>,
+    out: Rows,
     prev_block: bool,
 }
 
 impl<'a> BlockRenderer<'a> {
-    fn run(mut self) -> Vec<Line<'static>> {
+    fn run(mut self) -> Rows {
         while self.i < self.lines.len() {
             let raw = self.lines[self.i];
             if raw.trim().is_empty() {
@@ -95,7 +96,7 @@ impl<'a> BlockRenderer<'a> {
             // gutter. Terminates: the body is strictly smaller than the
             // input, so nested fences bottom out.
             let body = body.join("\n");
-            self.out.extend(render(&body, self.width));
+            self.out.append(render(&body, self.width));
         } else {
             if !lang.is_empty() {
                 self.out.push(Line::from(dim(lang)));
@@ -106,11 +107,12 @@ impl<'a> BlockRenderer<'a> {
                 // WRAP, never truncate: painted output can end up in
                 // immutable terminal scrollback, so a clipped code line is
                 // content lost forever, not just content hidden.
-                for row in wrap_plain(line, code_max) {
-                    self.out.push(Line::from(vec![
+                for (at, row) in wrap_plain(line, code_max).into_iter().enumerate() {
+                    let row = Line::from(vec![
                         dim(format!("{} ", glyph::V)),
                         Span::styled(row, Style::default().fg(theme::muted())),
-                    ]));
+                    ]);
+                    self.out.push_row(row, gutter_w, Seam::nth(at, 0));
                 }
             }
         }
@@ -124,26 +126,13 @@ impl<'a> BlockRenderer<'a> {
     fn heading(&mut self, level: usize, text: &str) {
         let spans = parse_inline(text);
         let head_lines = wrap_inline(&spans, self.width, &Indent::default(), &Indent::default());
-        let mut first_w = 0usize;
-        for (idx, hl) in head_lines.into_iter().enumerate() {
-            if idx == 0 {
-                first_w = line_width(&hl);
-            }
-            // Re-paint each span heading-colored + bold.
-            let styled: Vec<Span<'static>> = hl
-                .spans
-                .into_iter()
-                .map(|s| {
-                    Span::styled(
-                        s.content.into_owned(),
-                        Style::default().fg(theme::ink()).add_modifier(
-                            Modifier::BOLD | (s.style.add_modifier & Modifier::UNDERLINED),
-                        ),
-                    )
-                })
-                .collect();
-            self.out.push(Line::from(styled));
-        }
+        let first_w = head_lines.first().map_or(0, line_width);
+        // Re-paint each span heading-colored + bold.
+        self.out.append(head_lines.restyled(|style| {
+            Style::default()
+                .fg(theme::ink())
+                .add_modifier(Modifier::BOLD | (style.add_modifier & Modifier::UNDERLINED))
+        }));
         if level == 1 {
             let ulen = first_w.min(self.width).max(1);
             self.out.push(Line::from(Span::styled(
@@ -175,18 +164,13 @@ impl<'a> BlockRenderer<'a> {
             &Indent::default(),
             &Indent::default(),
         );
-        for ql in wrapped {
-            let mut row = vec![dim(format!("{} ", glyph::V))];
-            for s in ql.spans {
-                row.push(Span::styled(
-                    s.content.into_owned(),
-                    Style::default()
-                        .fg(theme::dim())
-                        .add_modifier(s.style.add_modifier & Modifier::UNDERLINED),
-                ));
-            }
-            self.out.push(Line::from(row));
-        }
+        let quoted = wrapped.restyled(|style| {
+            Style::default()
+                .fg(theme::dim())
+                .add_modifier(style.add_modifier & Modifier::UNDERLINED)
+        });
+        let rail = dim(format!("{} ", glyph::V));
+        self.out.append(quoted.behind(|_| rail.clone()));
     }
 
     /// Consume the contiguous list region (unordered, ordered, tasks).
@@ -258,16 +242,15 @@ impl<'a> BlockRenderer<'a> {
                 spans: vec![Span::raw(format!("{}{}", pad, " ".repeat(marker_w)))],
             };
             let spans = parse_inline(&content);
-            for wl in wrap_inline(&spans, self.width, &first, &cont) {
-                self.out.push(wl);
-            }
+            self.out
+                .append(wrap_inline(&spans, self.width, &first, &cont));
             self.i += 1;
         }
     }
 
     fn table(&mut self) {
         let (lines, used) = table::render(&self.lines[self.i..], self.width);
-        self.out.extend(lines);
+        self.out.append(lines);
         self.i += used;
     }
 
@@ -283,9 +266,9 @@ impl<'a> BlockRenderer<'a> {
             self.i += 1;
         }
         let spans = parse_inline(&para.join(" "));
-        for wl in wrap_inline(&spans, self.width, &Indent::default(), &Indent::default()) {
-            self.out.push(wl);
-        }
+        let plain = Indent::default();
+        self.out
+            .append(wrap_inline(&spans, self.width, &plain, &plain));
     }
 }
 

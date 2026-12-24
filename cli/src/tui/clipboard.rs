@@ -19,10 +19,6 @@ pub(super) fn not_taken(err: &str) -> String {
 /// Hand `text` to the platform's clipboard program; `Err` when none took it.
 /// It also goes out as OSC 52, the one route to the clipboard of a terminal
 /// reached over SSH.
-///
-/// # Errors
-///
-/// What each program tried said, when none of them took the text.
 pub(super) fn copy(text: &str) -> Result<(), String> {
     emit(&format!("\x1b]52;c;{}\x1b\\", BASE64.encode(text)));
 

@@ -19,6 +19,7 @@ mod onboarding;
 pub mod program_resume;
 mod progress;
 mod render;
+mod rows;
 mod runtime;
 mod session_picker;
 mod status;

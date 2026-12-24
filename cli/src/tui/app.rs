@@ -189,7 +189,7 @@ pub struct App {
     model_due: Option<String>,
     /// The latest self-update report, shown at the status line's right end.
     update: Option<crate::update::Status>,
-    /// Where a copy goes.
+    /// Where a copy goes: the system clipboard, or a test's stand-in.
     clipboard: Clipboard,
     /// Where `/rename` writes and `/status` reads the session's name.
     store: Arc<SessionStore>,
@@ -325,7 +325,7 @@ impl App {
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
         self.last_reply = None;
-        // An open view is on the conversation that just went.
+        // An open view holds rows of the conversation that just went.
         self.view = None;
     }
 
@@ -407,6 +407,9 @@ impl App {
         self.anim_frame = self.anim_frame.wrapping_add(1);
         self.swim
             .tick(self.op.is_active(), fish::roam_bound(self.last_width));
+        if let Some(view::View::Transcript(view)) = &mut self.view {
+            view.on_tick();
+        }
         if let Some(modal) = &mut self.modal {
             if modal.usage_due(Instant::now()) {
                 self.request = Some(Request::Usage);
@@ -606,7 +609,6 @@ pub(crate) mod test_support {
             },
             Arc::new(SessionStore::in_memory()),
         );
-        // No test reaches the clipboard or the terminal of whoever runs it.
         app.clipboard = |_| Err("no clipboard in tests".to_owned());
         app
     }

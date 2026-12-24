@@ -67,6 +67,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
+| `Ctrl+T` | Open the transcript view: scroll with the wheel or the keys, and drag over text to copy it to the clipboard without gutters or the line breaks of wrapping (`Esc` returns to the chat; the turn keeps running) |
 | `Ctrl+Z` | Undo the last composer edit |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor by word |
 | `Ctrl+A` / `Ctrl+E` (or `Home` / `End`) | Jump to the start / end of the line |

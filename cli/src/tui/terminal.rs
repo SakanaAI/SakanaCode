@@ -83,10 +83,11 @@ fn draw_synced<F: FnOnce(&mut Frame)>(terminal: &mut Tui, render: F) -> Result<(
 }
 
 /// The alternate screen, borrowed by a view the session keeps running under
-/// (Ctrl+O, Ctrl+T). Raw mode and bracketed paste stay as [`RawGuard`] set them. The
-/// keyboard flags do not carry over: a terminal keeps them per screen, so the
-/// view reads legacy key codes, which cover every key it handles. Dropping it
-/// returns to the chat on the main screen.
+/// (Ctrl+O, Ctrl+T). Raw mode and bracketed paste stay as [`RawGuard`] set
+/// them. The keyboard flags do not carry over: a terminal keeps them per
+/// screen, so the view reads legacy key codes, which cover every key it
+/// handles. Dropping it gives the mouse back to the terminal and returns to
+/// the chat on the main screen.
 pub struct AltScreen {
     terminal: Tui,
 }
@@ -103,12 +104,13 @@ impl AltScreen {
         }
     }
 
-    /// Read the mouse on this screen, or leave it to the terminal. Nothing is
-    /// sent when that is how it is already.
+    /// Read the mouse on this screen, or leave it to the terminal.
+    ///
+    /// Nothing is sent when that is how it is already.
     ///
     /// # Errors
     ///
-    /// When the terminal takes no output.
+    /// When the request to read the mouse cannot be written.
     pub fn capture_mouse(&mut self, on: bool) -> Result<()> {
         if on {
             take_mouse(&mut io::stdout())?;
@@ -231,6 +233,7 @@ fn leave_alt_screen(stdout: &mut impl Write) {
 /// selects nor scrolls on its own, so no way out may leave it on.
 static MOUSE_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Ask the terminal to report the mouse, unless it already does.
 fn take_mouse(stdout: &mut impl Write) -> io::Result<()> {
     use std::sync::atomic::Ordering;
     if !MOUSE_TAKEN.load(Ordering::SeqCst) {
@@ -241,7 +244,9 @@ fn take_mouse(stdout: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-/// Claimed and retried as [`leave_alt_screen`] is.
+/// Give the mouse back to the terminal, if it was taken.
+///
+/// A release that failed to write is sent again by the next call.
 fn release_mouse(stdout: &mut impl Write) {
     use std::sync::atomic::Ordering;
     if MOUSE_TAKEN.swap(false, Ordering::SeqCst) && execute!(stdout, DisableMouseCapture).is_err() {
@@ -409,8 +414,8 @@ mod tests {
         leave_alt_screen(&mut after);
         assert!(after.is_empty());
     }
-    /// The mouse goes back to the terminal once, and only when it was taken:
-    /// a release that failed to write is sent again by the next one.
+
+    /// The mouse is released once, only when taken, and again if that failed.
     ///
     /// One test, because `MOUSE_TAKEN` is shared by every test thread.
     #[test]

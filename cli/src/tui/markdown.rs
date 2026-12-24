@@ -23,10 +23,14 @@ pub(in crate::tui) use fence::tail_source;
 #[cfg(test)]
 pub(in crate::tui) use stream::stream_commit_boundary;
 pub(in crate::tui) use stream::{visible_live, BoundaryScanner};
-pub(in crate::tui) use wrap::{wrap_plain, wrap_words};
+#[cfg(test)]
+pub(in crate::tui) use wrap::wrap_words;
+pub(in crate::tui) use wrap::{wrap_plain, wrap_words_seamed};
 
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
+
+use super::rows::Rows;
 
 // Inline words cannot contain newlines. The terminal unpacks this after wrapping.
 pub(super) fn split_link<'a>(span: &'a Span<'_>) -> (&'a str, Option<&'a str>) {
@@ -44,9 +48,9 @@ fn line_width(line: &Line<'_>) -> usize {
         .sum()
 }
 
-/// Render Markdown `src` into styled, hard-wrapped `Line`s at `width`
+/// Render Markdown `src` into styled, hard-wrapped rows at `width`
 /// columns. Blocks are separated by a single blank line.
-pub fn render_markdown(src: &str, width: usize) -> Vec<Line<'static>> {
+pub(super) fn render_markdown(src: &str, width: usize) -> Rows {
     block::render(src, width)
 }
 

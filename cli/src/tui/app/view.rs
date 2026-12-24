@@ -1,10 +1,9 @@
 //! The views that take the whole screen from the chat: the tool calls
 //! (Ctrl+O) and the transcript (Ctrl+T).
 //!
-//! One is open at a time. The session keeps running under it, so each frame
-//! says what the session is doing in the place of the chat's working line.
+//! One is open at a time, and the session keeps running under it.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -22,12 +21,12 @@ use super::{App, Block};
 pub(super) enum View {
     /// Ctrl+O: every tool call, one of them open.
     Tools(ToolView),
-    /// Ctrl+T: the transcript, scrolled by the app.
+    /// Ctrl+T: the transcript, scrolled and selected by the app.
     Transcript(TranscriptView),
 }
 
 impl View {
-    /// The letter that opens the view with Ctrl, and closes it again.
+    /// The letter that, with Ctrl, closes the view: the one that opened it.
     fn letter(&self) -> char {
         match self {
             View::Tools(_) => 'o',
@@ -39,6 +38,9 @@ impl View {
 /// The rows of a frame the view fills itself.
 pub(super) struct Frame {
     pub(super) body: Rect,
+    /// The row under the body, blank unless the view has something to say
+    /// there.
+    pub(super) under: Rect,
 }
 
 impl App {
@@ -47,8 +49,10 @@ impl App {
         self.view.is_some()
     }
 
-    /// The view owns the keyboard while it is open. Esc, q, Ctrl+C and the
-    /// key that opened it go back to the chat; none of them touches the turn.
+    /// Hand a key to the open view, or close the view.
+    ///
+    /// Esc, q, Ctrl+C and the key that opened it go back to the chat; none of
+    /// them touches the turn.
     pub(super) fn on_view_key(&mut self, key: KeyEvent) {
         let Some(view) = &mut self.view else {
             return;
@@ -69,17 +73,9 @@ impl App {
         }
     }
 
-    /// Whether the open view reads the mouse. Elsewhere the terminal keeps
-    /// it, and with it its own selection and scrolling.
+    /// Whether the open view reads the mouse.
     pub(in crate::tui) fn view_takes_mouse(&self) -> bool {
         matches!(self.view, Some(View::Transcript(_)))
-    }
-
-    /// Hand a mouse event to the view that reads the mouse.
-    pub(super) fn on_view_mouse(&mut self, mouse: MouseEvent) {
-        if let Some(View::Transcript(view)) = &mut self.view {
-            view.on_mouse(mouse);
-        }
     }
 
     /// Paint the open view over the whole screen.
@@ -115,11 +111,13 @@ impl App {
         Paragraph::new(heading).render(chunks[1], buf);
         Paragraph::new(self.session_line(width)).render(chunks[5], buf);
         Paragraph::new(hints).render(chunks[6], buf);
-        Frame { body: chunks[3] }
+        Frame {
+            body: chunks[3],
+            under: chunks[4],
+        }
     }
 
-    /// What the session is doing: the chat's working line is under this
-    /// screen, so the view says it.
+    /// What the session is doing, or how its last turn ended.
     fn session_line(&self, width: usize) -> Line<'static> {
         let elapsed = self
             .op

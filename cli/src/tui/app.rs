@@ -5,10 +5,11 @@
 //! concern lives in its own file: input in `keys`/`composer`, protocol
 //! folding in `events`, painting in `transcript`/`chrome`, permission modes
 //! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`, the
-//! Ctrl+R search in `history_search`.
+//! Ctrl+R search in `history_search`, voice input in `dictation`.
 
 mod chrome;
 mod composer;
+mod dictation;
 mod events;
 mod history_search;
 mod keys;
@@ -37,6 +38,7 @@ use sakanacode_core::session::store::SessionStore;
 use super::fish;
 use super::session_picker;
 use super::status::Status;
+use super::voice::Dictation;
 use crate::cli::PermissionMode;
 use crate::spawn::ClientSettings;
 use chrome::cwd_label;
@@ -178,6 +180,11 @@ pub struct App {
     /// The Ctrl+R prompt history search. While open it owns the keyboard, and
     /// its match paints in place of the draft (see [`history_search`]).
     history_search: Option<history_search::HistorySearch>,
+    /// The voice input in progress. While there is one it owns the keyboard
+    /// and the status line's row (see [`dictation`]).
+    dictation: Option<Dictation>,
+    /// The user-level config whose `[runtime.voice]` turns voice input on.
+    voice_config: Option<PathBuf>,
     /// Models the endpoint offers, fetched once at startup. `None` until
     /// discovery answers; the picker falls back to its static list meanwhile.
     known_models: Option<Vec<String>>,
@@ -243,6 +250,8 @@ impl App {
             modal: None,
             tool_view: None,
             history_search: None,
+            dictation: None,
+            voice_config: None,
             known_models: None,
             model_due: None,
             update: None,

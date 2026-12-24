@@ -201,6 +201,7 @@ impl Runtime {
                     self.app.show_usage(quota);
                 }
             },
+            () = self.app.drive_dictation() => {}
             continued = async { self.continued_rx.as_mut().expect("guarded").recv().await },
                 if self.continued_rx.is_some() => match continued {
                 // Whatever the terminal holds now, it may not be ours.
@@ -680,6 +681,7 @@ pub(super) async fn run(
         settings,
         Arc::clone(&store),
     );
+    app.set_voice_config(sakanacode_core::project_config::global_config_path());
     // Before the notes below: the replay resets the transcript, so anything
     // committed first would be wiped.
     if matches!(resume, super::Resume::Session(_)) {

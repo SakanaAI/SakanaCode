@@ -22,6 +22,7 @@ Sakana Code（サカナコード）は、**macOS デスクトップアプリ（G
    - [セッションの開始と再開](#セッションの開始と再開)
    - [スラッシュコマンド](#スラッシュコマンド)
    - [CLI キーボードショートカット](#cli-キーボードショートカット)
+   - [音声入力](#音声入力)
    - [権限モードとサンドボックス](#権限モードとサンドボックス)
 3. [ヘッドレス実行とスクリプト連携（`sakana exec` / `-p`）](#3-ヘッドレス実行とスクリプト連携sakana-exec---p)
    - [ワンショット実行と標準入力パイプ](#ワンショット実行と標準入力パイプ)
@@ -162,6 +163,7 @@ sakana resume --last --fork   # セッション（名前・ID・--last で指定
 | `/compact` | 会話コンテキストを要約圧縮してトークン容量を確保 |
 | `/copy` | 直前の応答をクリップボードにコピー |
 | `/edit [seed]` | `$VISUAL` または `$EDITOR` でプロンプトを下書き編集 |
+| `/voice` | [音声入力](#音声入力)を開始（設定するまでは無効） |
 | `/clear` | 画面をクリアして新しいチャットセッションを開始 |
 | `/resume` | セッションピッカーを開き、このワークスペースの過去セッションに切り替え |
 | `/fork` | 現在のセッションを新しいセッションにコピーして続行（元のセッションは `/resume` に残る） |
@@ -178,6 +180,7 @@ sakana resume --last --fork   # セッション（名前・ID・--last で指定
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | 送信せずに改行を挿入 |
 | `Up` / `Down` | 複数行の下書き内を行移動（先頭・末尾で行移動するとプロンプト入力履歴を呼び出し） |
 | `Ctrl+R` | 入力した文字列を含む過去のプロンプトを検索（もう一度 `Ctrl+R` でさらに古い候補、`Enter` で入力欄に取り込んで編集、`Esc` で元の下書きに戻る） |
+| `Ctrl+T` | [音声入力](#音声入力)を開始。もう一度押すと録音を終え、認識結果をカーソル位置に挿入（`Esc` でキャンセル） |
 | `Shift+Tab` | 権限モードを `workspace-write` と `read-only` で切り替え（`full-access` からは `workspace-write` に戻る） |
 | `Ctrl+G` | 現在の下書きを `$VISUAL` または `$EDITOR` で編集 |
 | `Ctrl+O` | ツール呼び出しビューを開く：このセッションのツール呼び出しを一覧表示し、選択中の呼び出しのコマンドと出力を全文表示（`Esc` でチャットに戻る。実行中のターンは止まらない） |
@@ -189,6 +192,36 @@ sakana resume --last --fork   # セッション（名前・ID・--last で指定
 | `Esc` | 実行中の応答を中断、開いているモーダルパネルを閉じる、または 2 回押すと下書きを消去 |
 | `Ctrl+C` | 実行中の中断、下書きの消去、入力欄が空の状態で 2 回押すと終了 |
 | `Ctrl+D` | 実行中の中断、入力欄が空のときは直ちに終了 |
+
+### 音声入力
+
+話した内容を文字にして入力欄に挿入します。設定するまでは無効です。`Ctrl+T` を押すか `/voice` を実行すると録音が始まります。応答の実行中でも使えます。マイクがオンの間は、入力欄の下の行に `● Recording` と表示されます。
+
+- **`Ctrl+T`** で録音を終えます。認識結果は、編集できるテキストとしてカーソル位置に入ります。自動で送信されることはなく、`Ctrl+Z` で取り消せます。
+- **`Esc`** または **`Ctrl+C`** で録音や文字起こしをキャンセルします。下書きは変わらず、実行中の応答も止まりません。
+
+Sakana Code 自体は録音も音声認識も行いません。`~/.sakana/config.toml` に書かれた 2 つのコマンドを実行します。次の例では [SoX](https://sourceforge.net/projects/sox/) と [whisper.cpp](https://github.com/ggml-org/whisper.cpp) を使います。Whisper のモデルをダウンロードしておけば、オフラインで動作します。
+
+```toml
+[runtime.voice]
+record = 'rec -q -c 1 -r 16000 -b 16 "$SAKANA_VOICE_FILE"'
+transcribe = 'whisper-cli -m ~/models/ggml-large-v3-turbo.bin -l auto -nt -np -sns -f "$SAKANA_VOICE_FILE"'
+```
+
+`-l auto` は言語を自動で判定します。英語の技術用語が混ざる日本語では、`-l ja` を指定すると結果が安定します。`--prompt "Rust, cargo clippy, Policy"` のように用語を並べて渡すと、表記の誤りが減ります。モデルは、名前が `.en` で終わるものではなく、多言語対応のものを使ってください。
+
+**音声の送信先：** 設定したコマンドによって決まります。上の例では、音声はこのマシンの外に出ません。`transcribe` がクラウドサービスを呼び出す場合、音声はそのサービスに送られます。認識結果はプロンプトの一部なので、`Enter` を押すとモデルに送信されます。録音ファイルは、文字起こしの完了後、キャンセル後、失敗後のいずれでも削除されます。
+
+コマンドの仕様は次のとおりです。
+
+- どちらのコマンドも `sh -c` で、端末なしで実行されます。作業ディレクトリは専用の一時ディレクトリで、終了後に削除されます。自分のファイルは絶対パスか `~` で指定してください。
+- `record` は、`SIGINT`（端末で `Ctrl+C` を押したときのシグナル）を受け取るまで `$SAKANA_VOICE_FILE`（末尾が `.wav` のパス）に音声を書き込みます。受け取ってから 3 秒以内にファイルを完成させる必要があります。無音の検出などで自分から正常終了した場合は、そのまま文字起こしに進みます。
+- `transcribe` は `$SAKANA_VOICE_FILE` を読み、テキストを標準出力に書き出します。改行は取り除かれ、1 行につながります。
+- コマンドが失敗すると、そのコマンドが標準エラー出力に書いた最後の行が表示されます。
+
+これらのコマンドは、ユーザー共通の設定ファイルでのみ指定できます。プロジェクトの `.sakana/config.toml` に `[runtime.voice]` を書いても無視されます。
+
+macOS では、**システム設定 → プライバシーとセキュリティ → マイク** で、使用しているターミナルアプリを許可してください。許可がないと、エラーにならずに無音が録音されることがあります。Windows ではまだ利用できません。
 
 ### 権限モードとサンドボックス
 
@@ -306,7 +339,7 @@ Sakana Code は、ユーザー共通およびプロジェクト個別で、手�
 
 | スコープ | 配置パス | 用途と動作 |
 | --- | --- | --- |
-| **グローバル / ユーザ** | `~/.sakana/config.toml`<br>（または `$SAKANA_HOME/config.toml`） | すべてのワークスペース共通。主な設定は `[runtime.client]`、`[runtime.context]`、`[runtime.tool_activation]`、`[runtime.tool_services]`、`[runtime.component_parameters]` です。 |
+| **グローバル / ユーザ** | `~/.sakana/config.toml`<br>（または `$SAKANA_HOME/config.toml`） | すべてのワークスペース共通。主な設定は `[runtime.client]`、`[runtime.voice]`、`[runtime.context]`、`[runtime.tool_activation]`、`[runtime.tool_services]`、`[runtime.component_parameters]` です。 |
 | **プロジェクト / ワークスペース** | `<workspace>/.sakana/config.toml` | リポジトリにコミットして共有できます。そのワークスペースの `[runtime.middleware_activation]` を制御します。全体設定が有効であれば、明示的に無効化していないミドルウェアは有効です。 |
 
 > **セキュリティに関する注意：** API キーや秘密情報を `config.toml` に記述しないでください。認証情報は macOS キーチェーン（`sakanacode`）またはアクセス権限が制限された `~/.sakana/credentials.json`（`0600`）に安全に保存されます。
@@ -318,6 +351,8 @@ Sakana Code は、ユーザー共通およびプロジェクト個別で、手�
 | セクション | キー | 型 | デフォルト値 | スコープ | 説明 |
 | --- | --- | --- | --- | --- | --- |
 | `[runtime.client]` | `web_search` | boolean | `true` | グローバル | CLI におけるプロバイダー側 Web 検索ツールの既定の利用可否。`false` にすると CLI 実行時の Web 検索を無効化します（実行時に `--no-web-search` で一時的に無効化も可能）。 |
+| `[runtime.voice]` | `record` | string | 未設定（音声入力は無効） | グローバル | `SIGINT` を受け取るまでマイクの音声を `$SAKANA_VOICE_FILE` に録音するシェルコマンド。CLI 専用。[音声入力](#音声入力)を参照してください。 |
+| `[runtime.voice]` | `transcribe` | string | 未設定（音声入力は無効） | グローバル | `$SAKANA_VOICE_FILE` のテキストを標準出力に書き出すシェルコマンド。音声がマシンの外に出るかどうかは、このコマンドで決まります。両方のキーを設定すると音声入力が有効になります。CLI 専用。 |
 | `[runtime.context]` | `auto_compact_tokens` | integer | モデルから自動算出 | グローバル | 会話履歴の自動要約（コンパクション）を開始するトークン数閾値。未設定の場合は選択中のモデルのコンテキスト長から自動算出されます。 |
 | `[runtime.tool_activation.modules]` | `"<module-id>"` | boolean | モジュール既定値 | グローバル | ツールモジュール ID（`"@std/fs"`、`"@std/shell"`、`"@std/continue"` など）ごとに有効（`true`）または無効（`false`）を指定します。未指定のモジュールは各モジュールの既定値に従います。 |
 | `[runtime.tool_services."<module-id>"]` | `"<service-id>"` | boolean | マニフェスト既定値 | グローバル | 複数サービスを持つツールモジュール（Google Workspace 等）のサービス単位での有効／無効切り替え。 |

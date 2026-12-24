@@ -40,7 +40,7 @@ Sakana Code（サカナコード）は、**macOS デスクトップアプリ（G
 
 ### インストールとサインイン
 
-1. [Releases](https://github.com/SakanaAI/sakanacode/releases) ページの最新 Nightly リリースから `sakanacode-macos-universal.zip`（Apple Silicon および Intel 両対応のユニバーサルバイナリ）をダウンロードし、展開して **`Sakana Code.app`** を `/Applications`（アプリケーションフォルダ）に移動します。
+1. [sakana.ai/code](https://sakana.ai/code/) から macOS 版アプリ（Apple Silicon および Intel 対応）の `Sakana Code.app.tar.gz` をダウンロードし、展開して **`Sakana Code.app`** を `/Applications`（アプリケーションフォルダ）に移動します。
 2. **Sakana Code** を起動します。
 3. Sakana AI アカウントでサインインします：
    - **設定 → アカウント**（`⌘,` / `Ctrl+,`）を開き、**サインイン** をクリックしてブラウザで認証を完了するか、

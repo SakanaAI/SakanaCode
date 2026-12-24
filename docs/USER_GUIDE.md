@@ -40,7 +40,7 @@ Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop A
 
 ### Installation & Sign-In
 
-1. From the newest nightly on the [Releases](https://github.com/SakanaAI/sakanacode/releases) page, download `sakanacode-macos-universal.zip` (universal build for Apple Silicon and Intel), unzip it, and move **`Sakana Code.app`** to `/Applications`.
+1. Download the macOS app from [sakana.ai/code](https://sakana.ai/code/) (Apple Silicon and Intel), extract `Sakana Code.app.tar.gz`, and move **`Sakana Code.app`** to `/Applications`.
 2. Open **Sakana Code**.
 3. Sign in with your Sakana AI account:
    - Open **Settings → Account** (`⌘,` / `Ctrl+,`) and click **Sign in** to authenticate in your browser, or

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-const COMMAND: &str = "echo $$ > pid.tmp; mv pid.tmp pid; \
-     for _ in $(seq 600); do [ -e finish ] && exit; sleep 0.1; done";
+const COMMAND: &str =
+    "for _ in $(seq 600); do [ -e finish ] && exit; echo >> beat; sleep 0.1; done";
 
 fn serve_model() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -47,6 +47,8 @@ fn answer(stream: TcpStream) {
         let text = json!({"type": "response.output_text.delta", "delta": "done"});
         ("200 OK", vec![text, json!({"type": "response.completed"})])
     } else {
+        // More than a pipe holds, for the test that never reads stdout.
+        let text = json!({"type": "response.output_text.delta", "delta": "x".repeat(100_000)});
         let call = json!({
             "type": "response.output_item.done",
             "output_index": 0,
@@ -57,7 +59,10 @@ fn answer(stream: TcpStream) {
                 "arguments": json!({"command": COMMAND}).to_string(),
             },
         });
-        ("200 OK", vec![call, json!({"type": "response.completed"})])
+        (
+            "200 OK",
+            vec![text, call, json!({"type": "response.completed"})],
+        )
     };
     let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
     let _ = write!(
@@ -100,14 +105,24 @@ fn wait_for<T>(limit: Duration, mut ready: impl FnMut() -> Option<T>) -> Option<
     }
 }
 
-fn command_group(dir: &Path) -> libc::pid_t {
+fn wait_for_command(dir: &Path) {
     wait_for(Duration::from_secs(30), || {
-        std::fs::read_to_string(dir.join("pid")).ok()
+        dir.join("beat").exists().then_some(())
     })
-    .expect("the command never started")
-    .trim()
-    .parse()
-    .unwrap()
+    .expect("the command never started");
+}
+
+/// Whether the command stops writing. A check for its process would also find
+/// a zombie, which stays where nothing reaps orphans, as in some containers.
+fn command_stops(dir: &Path) -> bool {
+    let written = || std::fs::metadata(dir.join("beat")).unwrap().len();
+    let stopped = wait_for(Duration::from_secs(5), || {
+        let before = written();
+        std::thread::sleep(Duration::from_millis(500));
+        (written() == before).then_some(())
+    });
+    std::fs::write(dir.join("finish"), "").unwrap();
+    stopped.is_some()
 }
 
 fn send(signal: libc::c_int, sakana: &Child) {
@@ -132,22 +147,47 @@ fn a_stop_signal_stops_the_running_command() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut sakana = sakana_exec(dir.path()).spawn().unwrap();
-        let command = command_group(dir.path());
+        wait_for_command(dir.path());
 
         send(signal, &sakana);
         let status = exit_status(&mut sakana);
-        // SAFETY: a plain syscall. It fails once the group is empty.
-        let stopped = wait_for(Duration::from_secs(5), || {
-            (unsafe { libc::kill(-command, 0) } == -1).then_some(())
-        });
-        std::fs::write(dir.path().join("finish"), "").unwrap();
 
         assert!(
-            stopped.is_some(),
+            command_stops(dir.path()),
             "signal {signal} left the command running"
         );
         assert_eq!(status.code(), Some(code), "signal {signal}: {status}");
     }
+}
+
+/// A terminal that closes sends SIGHUP and takes stderr away.
+#[test]
+fn a_closed_stderr_keeps_the_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut sakana = sakana_exec(dir.path()).stderr(writer).spawn().unwrap();
+    wait_for_command(dir.path());
+
+    drop(reader);
+    send(libc::SIGHUP, &sakana);
+    let status = exit_status(&mut sakana);
+
+    assert!(command_stops(dir.path()), "the command is still running");
+    assert_eq!(status.code(), Some(129), "{status}");
+}
+
+#[test]
+fn a_run_whose_output_nobody_reads_still_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut exec = sakana_exec(dir.path());
+    let mut sakana = exec.stdout(Stdio::piped()).spawn().unwrap();
+    wait_for_command(dir.path());
+
+    send(libc::SIGTERM, &sakana);
+    let status = exit_status(&mut sakana);
+
+    assert!(command_stops(dir.path()), "the command is still running");
+    assert_eq!(status.code(), Some(143), "{status}");
 }
 
 #[test]
@@ -162,7 +202,7 @@ fn an_ignored_hangup_does_not_stop_the_run() {
         });
     }
     let mut sakana = exec.spawn().unwrap();
-    command_group(dir.path());
+    wait_for_command(dir.path());
 
     send(libc::SIGHUP, &sakana);
     std::thread::sleep(Duration::from_millis(500));

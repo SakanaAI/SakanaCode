@@ -50,10 +50,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
+    # Installs the toolchain that `rust-toolchain.toml` pins.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: wasm32-wasip1
+      run: rustup toolchain install --no-self-update
     - name: Install cargo-component
       uses: taiki-e/install-action@v2
       with:
@@ -135,10 +134,9 @@ jobs:
         # apt writes the .deb files back as root; the cache save step runs as
         # the runner user and needs to read them.
         sudo chown -R "$(id -u):$(id -g)" "$APT_ARCHIVES"
+    # Installs the toolchain that `rust-toolchain.toml` pins.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: x86_64-unknown-linux-gnu,wasm32-wasip1
+      run: rustup toolchain install --no-self-update
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@v2
       with:
@@ -245,10 +243,9 @@ jobs:
         # apt writes the .deb files back as root; the cache save step runs as
         # the runner user and needs to read them.
         sudo chown -R "$(id -u):$(id -g)" "$APT_ARCHIVES"
+    # Installs the toolchain that `rust-toolchain.toml` pins.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: x86_64-unknown-linux-gnu,wasm32-wasip1
+      run: rustup toolchain install --no-self-update
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@v2
       with:
@@ -296,10 +293,9 @@ jobs:
         shell: bash
     steps:
     - uses: actions/checkout@v7
+    # Installs the toolchain that `rust-toolchain.toml` pins.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: clippy, rustfmt
+      run: rustup toolchain install --no-self-update
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@v2
       with:

@@ -132,14 +132,17 @@ pub async fn drain_turn(
         report_searches(out, opts, &mut items, settled).await;
         let json_line: Option<Value> = match &ev.msg {
             EventMsg::TurnStarted => Some(json!({"type": "turn.started"})),
-            // Tool-call-only steps carry an EMPTY message — skip them, or
-            // they would pollute the item stream and clobber `-o`.
-            EventMsg::AgentMessage { text, .. } if text.is_empty() => None,
-            // The JSON item stays as stored.
-            EventMsg::AgentMessage { text, .. } => Some(json!({
-                "type": "item.completed",
-                "item": {"id": items.next(), "type": "agent_message", "text": text},
-            })),
+            // Tool-call-only steps carry an EMPTY message, and a reply can be
+            // only a pragma — skip both, or they would pollute the item stream.
+            EventMsg::AgentMessage { text, .. } => {
+                let text = without_pragmas(text);
+                (!text.is_empty()).then(|| {
+                    json!({
+                        "type": "item.completed",
+                        "item": {"id": items.next(), "type": "agent_message", "text": text},
+                    })
+                })
+            }
             EventMsg::ToolCallBegin {
                 call_id,
                 tool,

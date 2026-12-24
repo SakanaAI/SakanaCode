@@ -105,7 +105,7 @@ pub fn resolve_model_spec(account: Account, spec: &str) -> anyhow::Result<(Accou
             owner.id()
         );
     }
-    Ok((owner, model.to_string()))
+    Ok((owner, model.to_owned()))
 }
 
 /// Fetch the active provider's models, then store and cache them. Returns the

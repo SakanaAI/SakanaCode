@@ -277,7 +277,9 @@ impl LlmClient {
         match self {
             Self::Http(client) => client.account.unwrap_or_else(Account::active),
             Self::Retryable(client) => client.inner.account(),
-            _ => Account::active(),
+            Self::Null => Account::active(),
+            #[cfg(test)]
+            Self::Mock(_) => Account::active(),
         }
     }
 

@@ -32,18 +32,22 @@ pub(crate) use drain::without_pragmas;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use sakanacode_core::providers;
+use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Stdout};
 
 use crate::cli::PermissionMode;
 use crate::spawn::{self, ClientSettings};
 use event_log::EventLog;
 use schema::{outcome_word, turn_failed};
+
+/// How long an interrupted run may take to write its last output.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Headless run options.
 pub struct Options {
@@ -184,13 +188,48 @@ async fn run_inner(
     // a signal's default action would leave running.
     let signals = stop::listen();
     let sub_id = convo.submitter().user_input(prompt);
-    let started = Instant::now();
-    let stop_code = stop::interrupt_on_first(signals, convo.submitter());
-    let (mut exit_code, last_message, metrics) =
-        drain::drain_turn(&mut convo, &sub_id, opts, &mut out, &mut log).await;
+    let interrupter = convo.submitter();
+    let mut stop_code = None;
+    let mut exit_code = tokio::select! {
+        code = settle(&mut convo, &sub_id, &cwd, opts, &mut out, &mut log) => code,
+        () = async {
+            stop_code = Some(stop::first(signals).await);
+            interrupter.interrupt();
+            tokio::time::sleep(STOP_GRACE).await;
+        } => {
+            // Give up on the output, which may have no reader, but not on the
+            // turn. A slow middleware hook can delay the interrupt, and exiting
+            // before the turn is gone would leave its command running.
+            convo.shutdown().await;
+            130
+        }
+    };
     if exit_code == 130 {
-        exit_code = stop_code.get().copied().unwrap_or(exit_code);
+        exit_code = stop_code.unwrap_or(exit_code);
     }
+
+    // Drop the conversation explicitly (cascades core shutdown) before exit.
+    drop(convo);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+    Ok(())
+}
+
+/// Drain the turn, then write the output file and the footer.
+///
+/// Returns the exit code, which is 130 for every interrupt.
+async fn settle(
+    convo: &mut Conversation,
+    sub_id: &str,
+    cwd: &Path,
+    opts: &Options,
+    out: &mut Stdout,
+    log: &mut EventLog,
+) -> i32 {
+    let started = Instant::now();
+    let (mut exit_code, last_message, metrics) =
+        drain::drain_turn(convo, sub_id, opts, out, log).await;
 
     // `-o/--output-last-message`: persist the final assistant text — only
     // when there is one, so file presence is a meaningful success signal.
@@ -198,16 +237,22 @@ async fn run_inner(
     if let Some(path) = opts.output_last_message.as_deref() {
         if last_message.is_empty() {
             if !opts.json {
-                eprintln!("no assistant message; {} not written", path.display());
+                note(&format!(
+                    "no assistant message; {} not written",
+                    path.display()
+                ))
+                .await;
             }
-        } else if let Err(e) = write_last_message(&cwd, path, &last_message)
+        } else if let Err(e) = write_last_message(cwd, path, &last_message)
             .with_context(|| format!("writing last message to {}", path.display()))
         {
             log::error!("{e:#}");
             if opts.json {
-                println!("{}", json!({"type": "error", "message": format!("{e:#}")}));
+                let line = json!({"type": "error", "message": format!("{e:#}")});
+                let _ = out.write_all(format!("{line}\n").as_bytes()).await;
+                let _ = out.flush().await;
             } else {
-                eprintln!("error: {e:#}");
+                note(&format!("error: {e:#}")).await;
             }
             if exit_code == 0 {
                 exit_code = 1;
@@ -218,19 +263,19 @@ async fn run_inner(
     // The metrics footer outlives the pipe (the log file holds the rest).
     // Silent in `--json`: `turn.completed` already carried the usage.
     if !opts.json {
-        eprintln!("tokens used");
-        eprintln!(
-            "{}",
-            metrics.footer(outcome_word(exit_code), started.elapsed().as_secs_f32())
-        );
+        note("tokens used").await;
+        note(&metrics.footer(outcome_word(exit_code), started.elapsed().as_secs_f32())).await;
     }
+    exit_code
+}
 
-    // Drop the conversation explicitly (cascades core shutdown) before exit.
-    drop(convo);
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
-    Ok(())
+/// Write a line to stderr, if stderr still takes it.
+async fn note(line: &str) {
+    // `eprintln!` would panic once the terminal is gone. While nobody reads
+    // stderr it would also block this thread, which waits for the signals.
+    let mut err = tokio::io::stderr();
+    let _ = err.write_all(format!("{line}\n").as_bytes()).await;
+    let _ = err.flush().await;
 }
 
 /// The CLI's kebab name for a sandbox mode.

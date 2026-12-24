@@ -840,9 +840,10 @@ pub(super) fn row_name(tool: &str) -> &str {
     }
 }
 
-/// The input of a sub-agent tool call: the agent's name and the first line
-/// of its task, or the agents a wait is for.
-fn sub_agent_summary(tool: &str, args: &str) -> Option<String> {
+/// The input of a tool call that names an agent or a skill: the agent's name
+/// and the first line of its task, the agents a wait is for, or the skill's
+/// id.
+fn named_summary(tool: &str, args: &str) -> Option<String> {
     let args: Value = serde_json::from_str(args).ok()?;
     match tool {
         "spawn_sub_agent" | "run_sub_agent" => {
@@ -863,15 +864,20 @@ fn sub_agent_summary(tool: &str, args: &str) -> Option<String> {
                 .collect();
             Some(ids.join(", "))
         }
+        // The skills module takes either spelling from the model.
+        "read_skill" => {
+            let id = args.get("id").or_else(|| args.get("skill_id"))?;
+            Some(id.as_str()?.to_owned())
+        }
         _ => None,
     }
 }
 
-/// A tool's input as one line: what a sub-agent call names, else the first
-/// common field a JSON call carries (see [`lead_field`]), else the raw
+/// A tool's input as one line: the agent or skill the call names, else the
+/// first common field a JSON call carries (see [`lead_field`]), else the raw
 /// arguments.
 fn summarize_args(tool: &str, args: &str) -> String {
-    let lead = sub_agent_summary(tool, args).or_else(|| {
+    let lead = named_summary(tool, args).or_else(|| {
         let fields = serde_json::from_str::<Value>(args).ok()?;
         lead_field(fields.as_object()?).map(|(_, value)| value.to_owned())
     });
@@ -1158,6 +1164,52 @@ mod tests {
         assert_eq!(row_name("read_skill"), "Read skill");
         // Arguments that do not parse fall back to the plain summary.
         assert_eq!(summarize_args("spawn_sub_agent", "not json"), "not json");
+    }
+
+    /// A skill read names its skill in the skill color, running and done. A
+    /// failed one stays plain: the id may be no skill at all.
+    #[tokio::test]
+    async fn a_skill_read_names_its_skill() {
+        let mut app = mk();
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        let begin = |args: &str| {
+            ev(
+                "s",
+                EventMsg::ToolCallBegin {
+                    call_id: "c1".into(),
+                    tool: "read_skill".into(),
+                    args: args.into(),
+                },
+            )
+        };
+        let end = |exit_code| {
+            ev(
+                "s",
+                EventMsg::ToolCallEnd {
+                    call_id: "c1".into(),
+                    output: String::new(),
+                    exit_code: Some(exit_code),
+                    images: Vec::new(),
+                },
+            )
+        };
+        let row = |lines: &[Line]| flat(lines).into_iter().find(|r| r.contains("Read skill"));
+
+        app.on_core_event(begin(r#"{"id":"poteto-mode"}"#));
+        let running = app.live_lines_capped(80, usize::MAX);
+        assert_eq!(row(&running).unwrap(), "○ Read skill  poteto-mode");
+        assert_eq!(in_skill_color(&running), ["  poteto-mode"]);
+
+        app.on_core_event(end(0));
+        let done = app.take_unflushed_lines(80);
+        assert_eq!(row(&done).unwrap(), "● Read skill  poteto-mode  <0.1s");
+        assert_eq!(in_skill_color(&done), ["  poteto-mode"]);
+
+        app.on_core_event(begin(r#"{"skill_id":"nope"}"#));
+        app.on_core_event(end(1));
+        let failed = app.take_unflushed_lines(80);
+        assert_eq!(row(&failed).unwrap(), "● Read skill  failed  nope  <0.1s");
+        assert!(in_skill_color(&failed).is_empty());
     }
 
     #[test]

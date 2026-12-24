@@ -235,6 +235,7 @@ fn status(app: &mut App, _args: &str) {
     app.modal = Some(Modal::new(Panel::Status(StatusInfo {
         model: app.model.clone(),
         effort: app.effort.clone(),
+        context: app.context.clone(),
         session: transcript::short_id(&app.session_id),
         name: crate::sessions::read_name(&app.store, &app.session_id),
         workspace: app.cwd_label.clone(),
@@ -257,7 +258,7 @@ fn usage(app: &mut App, _args: &str) {
 /// hard-wipe the terminal and spawn a new chat.
 fn clear(app: &mut App, _args: &str) {
     app.reset_transcript();
-    app.context_tokens = None;
+    app.context = None;
     app.request = Some(Request::Clear);
 }
 

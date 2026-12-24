@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use sakanacode_core::protocol::{Event, EventMsg, QueueMessageState};
 
+use super::context::ContextUsage;
 use super::op::{Finish, Operation, TurnState};
 use super::{usage, App, Block, LiveTool};
 use crate::web_search::Search;
@@ -108,8 +109,17 @@ impl App {
             // The core's own numbers: the context signal gates /compact, so
             // the CLI never re-derives sizes from UI state (which diverges
             // from the history after /clear, respawns, and resumes).
-            EventMsg::TokenUsage { context_tokens, .. } => {
-                self.context_tokens = Some(context_tokens);
+            EventMsg::TokenUsage {
+                context_tokens,
+                context_window,
+                compact_limit,
+                ..
+            } => {
+                self.context = Some(ContextUsage::new(
+                    context_tokens,
+                    context_window,
+                    compact_limit,
+                ));
             }
             // Names are persisted in the shared index; the picker reads them when opened.
             EventMsg::TitleUpdated { .. } => {}
@@ -1368,24 +1378,14 @@ mod tests {
         assert!(live_text(&app).contains("another prompt"));
     }
 
-    /// The TokenUsage event records the core's context signal on the app.
+    /// Each TokenUsage event replaces the context size on the status line.
     #[tokio::test]
     async fn token_usage_updates_the_context_signal() {
         let mut app = mk();
-        assert_eq!(app.context_tokens, None);
-        app.on_core_event(ev(
-            "s",
-            EventMsg::TokenUsage {
-                context_tokens: 42_000,
-                context_window: 120_000,
-                compact_limit: 100_000,
-                last_output_tokens: 10,
-                total_input_tokens: 42_000,
-                total_output_tokens: 10,
-                total_cached_input_tokens: 0,
-            },
-        ));
-        assert_eq!(app.context_tokens, Some(42_000));
+        app.on_core_event(token_usage(42_000, 120_000, 100_000));
+        assert!(status_row(&mut app, 200).contains(" · 42k / 120k (35%) · "));
+        app.on_core_event(token_usage(1_500, 120_000, 100_000));
+        assert!(status_row(&mut app, 200).contains(" · 1.5k / 120k (1%) · "));
     }
 
     /// If the core settles a cancelled compaction with TurnAborted, the

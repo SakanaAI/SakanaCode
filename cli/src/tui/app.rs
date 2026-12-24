@@ -9,6 +9,7 @@
 
 mod chrome;
 mod composer;
+mod context;
 mod events;
 mod history_search;
 mod keys;
@@ -41,6 +42,7 @@ use crate::cli::PermissionMode;
 use crate::spawn::ClientSettings;
 use chrome::cwd_label;
 use composer::Composer;
+use context::ContextUsage;
 use modal::Modal;
 pub use transcript::Block;
 
@@ -127,8 +129,8 @@ pub struct App {
     /// (`/logout` closes the app; its outcome must outlive the alt screen).
     exit_notes: Vec<String>,
     /// The context size the core last reported (`TokenUsage`), if any turn
-    /// has settled yet. The exact number that drives auto-compaction.
-    context_tokens: Option<u64>,
+    /// has settled yet. The exact numbers that drive auto-compaction.
+    context: Option<ContextUsage>,
     /// The latest reply in the transcript, as the model wrote it (`/copy`).
     last_reply: Option<String>,
     /// The submission id of a continuation the host announced but has not
@@ -219,7 +221,7 @@ impl App {
             mode,
             request: None,
             exit_notes: Vec::new(),
-            context_tokens: None,
+            context: None,
             last_reply: None,
             continuation_pending: None,
             steering: Vec::new(),
@@ -606,6 +608,43 @@ pub(crate) mod test_support {
             sender_id: "test-agent".to_owned(),
             msg,
         }
+    }
+
+    /// The core's context report, as it ends every turn.
+    pub(crate) fn token_usage(tokens: u64, window: u64, compact_limit: u64) -> Event {
+        ev(
+            "usage",
+            EventMsg::TokenUsage {
+                context_tokens: tokens,
+                context_window: window,
+                compact_limit,
+                last_output_tokens: 0,
+                total_input_tokens: tokens,
+                total_output_tokens: 0,
+                total_cached_input_tokens: 0,
+            },
+        )
+    }
+
+    /// The rows under the transcript as painted `width` columns wide, without
+    /// their trailing blanks: the last one is the status line, unless a modal
+    /// is open.
+    pub(crate) fn painted(app: &mut App, width: u16) -> Vec<String> {
+        let height = app.tail_height(width, u16::MAX);
+        let area = ratatui::layout::Rect::new(0, 0, width, height);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        app.render_tail_into(&mut buf);
+        (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    /// The status line as painted `width` columns wide.
+    pub(crate) fn status_row(app: &mut App, width: u16) -> String {
+        painted(app, width).pop().unwrap()
     }
 
     pub(crate) fn k(code: KeyCode) -> CtEvent {

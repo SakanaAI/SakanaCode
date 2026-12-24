@@ -1091,12 +1091,14 @@ mod tests {
     #[tokio::test]
     async fn slash_clear_resets_and_requests_a_new_chat() {
         let mut app = mk();
+        let fresh = status_row(&mut app, 200);
         app.commit(Block::User("hi".to_string()));
-        app.context_tokens = Some(5_000);
+        app.on_core_event(token_usage(5_000, 120_000, 100_000));
+        assert_ne!(status_row(&mut app, 200), fresh);
         app.composer.text = "/clear".to_string();
         app.submit();
         assert!(matches!(app.transcript.blocks()[..], [Block::Banner]));
-        assert_eq!(app.context_tokens, None);
+        assert_eq!(status_row(&mut app, 200), fresh);
         assert_eq!(app.take_request(), Some(Request::Clear));
         assert_eq!(app.take_request(), None, "the flag is consumed");
     }

@@ -41,7 +41,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | Command | Description |
 | --- | --- |
 | `/help` | List the commands and keyboard shortcuts |
-| `/status` | Show the session, model, reasoning effort, workspace, permissions, network, and web search state |
+| `/status` | Show the session, model, reasoning effort, context usage, workspace, permissions, network, and web search state |
 | `/usage` | Show plan usage percentages and when limits reset |
 | `/model [name]` | Switch the model and reasoning effort |
 | `/effort [level]` | Switch the reasoning effort (`high`, `xhigh`) |

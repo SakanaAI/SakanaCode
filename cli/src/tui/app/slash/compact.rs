@@ -1,5 +1,6 @@
 //! `/compact` — compact the conversation context.
 
+use super::super::context::ContextUsage;
 use super::super::op::{CompactState, Operation};
 use super::App;
 
@@ -15,7 +16,7 @@ const MIN_COMPACT_TOKENS: u64 = 1024;
 /// The compaction is tracked like a turn: the working line shows its
 /// progress, submits are held off, and Esc cancels it.
 pub(super) fn run(app: &mut App, _args: &str) {
-    if let Some(note) = refusal(app.context_tokens) {
+    if let Some(note) = refusal(app.context.as_ref().map(ContextUsage::tokens)) {
         app.note(note);
         return;
     }

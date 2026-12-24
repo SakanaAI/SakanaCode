@@ -81,8 +81,8 @@ impl App {
             // Release/Repeat, which would double-fire every keystroke.
             CtEvent::Key(k) if k.kind == KeyEventKind::Press => self.on_key(control_key(k)),
             CtEvent::Key(_) => {}
-            // The modal and the tool view own the input while open.
-            CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
+            // The modal and a view own the input while open.
+            CtEvent::Paste(_) if self.modal.is_some() || self.view.is_some() => {}
             CtEvent::Paste(s) if self.history_search.is_some() => self.on_history_search_paste(&s),
             CtEvent::Paste(s) => {
                 // An edit like any other: it ends the history walk.
@@ -95,6 +95,7 @@ impl App {
                     .paste(&s.replace("\r\n", "\n").replace('\r', "\n"));
                 self.palette_selected = 0;
             }
+            CtEvent::Mouse(mouse) => self.on_view_mouse(mouse),
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
             _ => {}
         }
@@ -112,9 +113,9 @@ impl App {
         let clear_armed = std::mem::take(&mut self.clear_armed);
         self.transient_note = None;
 
-        // The Ctrl+O view owns the keyboard, history walk included.
-        if self.tool_view.is_some() {
-            self.on_tool_view_key(key);
+        // An open view owns the keyboard, history walk included.
+        if self.view.is_some() {
+            self.on_view_key(key);
             return;
         }
 
@@ -166,6 +167,9 @@ impl App {
             }
             KeyCode::Char('r') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_history_search()
+            }
+            KeyCode::Char('t') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.open_transcript_view()
             }
             // While the slash palette is open, the arrow keys and Tab/Enter drive
             // the selection instead of the composer or a turn — unless a

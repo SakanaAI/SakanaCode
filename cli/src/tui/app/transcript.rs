@@ -480,13 +480,18 @@ impl Transcript {
         &self.blocks
     }
 
+    /// How many blocks, from the first, no later commit can change. The rest
+    /// are the trailing reads, whose row a next read joins.
+    pub(super) fn settled(&self) -> usize {
+        self.blocks.len() - self.reads_ending_at(self.blocks.len())
+    }
+
     /// Where the reads a running turn may still add to start: the trailing
     /// successful `read_file` blocks not yet flushed. A flushed row is the
     /// terminal's, so these wait in the live region and a turn's run of reads
     /// is one row whatever frames were drawn between its calls.
     fn open_reads_from(&self) -> usize {
-        let open = self.reads_ending_at(self.blocks.len());
-        (self.blocks.len() - open).max(self.flushed)
+        self.settled().max(self.flushed)
     }
 
     /// How many consecutive successful reads end just before block `end`.
@@ -499,7 +504,7 @@ impl Transcript {
     }
 
     /// Paint-ready lines for blocks `from..to`, a run of reads as one row.
-    fn lines(
+    pub(super) fn lines(
         &self,
         from: usize,
         to: usize,

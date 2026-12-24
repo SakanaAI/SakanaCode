@@ -4,8 +4,8 @@
 //! private fields) and the small public surface `tui::run` drives. Each
 //! concern lives in its own file: input in `keys`/`composer`, protocol
 //! folding in `events`, painting in `transcript`/`chrome`, permission modes
-//! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`, the
-//! Ctrl+R search in `history_search`.
+//! in `modes`, slash commands in `slash`, the full-screen views in `view`,
+//! the Ctrl+R search in `history_search`.
 
 mod chrome;
 mod composer;
@@ -22,7 +22,9 @@ mod stream;
 mod tool;
 mod tool_view;
 mod transcript;
+mod transcript_view;
 mod usage;
+mod view;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +36,7 @@ use sakanacode_core::providers::{self, Quota};
 use sakanacode_core::session::client::Submitter;
 use sakanacode_core::session::store::SessionStore;
 
+use super::clipboard::{self, Clipboard};
 use super::fish;
 use super::session_picker;
 use super::status::Status;
@@ -172,9 +175,9 @@ pub struct App {
     /// The bottom modal (`/usage`, `/status`, `/help`, `/model`). While open it owns
     /// the keyboard and paints in place of the composer and status line.
     modal: Option<Modal>,
-    /// The Ctrl+O tool call view. While open it owns the keyboard and the
-    /// whole screen (see [`tool_view`]).
-    tool_view: Option<tool_view::ToolView>,
+    /// The view over the chat, if one is open. It owns the keyboard and the
+    /// whole screen (see [`view`]).
+    view: Option<view::View>,
     /// The Ctrl+R prompt history search. While open it owns the keyboard, and
     /// its match paints in place of the draft (see [`history_search`]).
     history_search: Option<history_search::HistorySearch>,
@@ -186,6 +189,8 @@ pub struct App {
     model_due: Option<String>,
     /// The latest self-update report, shown at the status line's right end.
     update: Option<crate::update::Status>,
+    /// Where a copy goes.
+    clipboard: Clipboard,
     /// Where `/rename` writes and `/status` reads the session's name.
     store: Arc<SessionStore>,
 }
@@ -241,11 +246,12 @@ impl App {
             palette_selected: 0,
             ext_cmds: Vec::new(),
             modal: None,
-            tool_view: None,
+            view: None,
             history_search: None,
             known_models: None,
             model_due: None,
             update: None,
+            clipboard: clipboard::copy,
             store,
         }
     }
@@ -319,6 +325,8 @@ impl App {
     pub(super) fn reset_transcript(&mut self) {
         self.transcript.reset();
         self.last_reply = None;
+        // An open view is on the conversation that just went.
+        self.view = None;
     }
 
     /// Push a quiet notice line into the transcript (used by `tui::run` to
@@ -584,7 +592,7 @@ pub(crate) mod test_support {
             .with_cwd(&cwd)
             .with_policy(Policy::full_access());
         let convo = Conversation::spawn_unchecked(agent_state);
-        App::new(
+        let mut app = App::new(
             convo.submitter(),
             cwd,
             PermissionMode::WorkspaceWrite,
@@ -597,7 +605,10 @@ pub(crate) mod test_support {
                 web_search: true,
             },
             Arc::new(SessionStore::in_memory()),
-        )
+        );
+        // No test reaches the clipboard or the terminal of whoever runs it.
+        app.clipboard = |_| Err("no clipboard in tests".to_owned());
+        app
     }
 
     pub(crate) fn ev(id: &str, msg: EventMsg) -> Event {

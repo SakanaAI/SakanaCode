@@ -38,7 +38,7 @@ struct Runtime {
     app: App,
     convo: Conversation,
     screen: Screen,
-    /// The alternate screen while the Ctrl+O view is open.
+    /// The alternate screen while a view is open over the chat.
     alt: Option<AltScreen>,
     guard: RawGuard,
     input: super::input::InputHandle,
@@ -105,14 +105,13 @@ enum Flow {
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
-    /// One frame: the Ctrl+O view on the alternate screen while it is open,
-    /// else the chat.
+    /// One frame: the open view on the alternate screen, else the chat.
     ///
     /// The chat's committed rows are only printed by its own frames, so the
     /// rows a turn commits under the view wait in the transcript and print,
     /// in order, on the first frame after it closes.
     fn draw(&mut self) -> Result<()> {
-        match (self.app.tool_view_open(), self.alt.is_some()) {
+        match (self.app.view_open(), self.alt.is_some()) {
             (true, false) => {
                 // The `/resume` move: the tail leaves with the screen and is
                 // repainted from the same row when the chat comes back.
@@ -125,9 +124,10 @@ impl Runtime {
         match &mut self.alt {
             Some(alt) => {
                 let app = &mut self.app;
+                alt.capture_mouse(app.view_takes_mouse())?;
                 alt.draw(|frame| {
                     let area = frame.area();
-                    app.render_tool_view(area, frame.buffer_mut());
+                    app.render_view(area, frame.buffer_mut());
                 })
             }
             None => self.draw_if_ready(),
@@ -550,8 +550,8 @@ impl Runtime {
 ///
 /// The chat itself never touches the alternate screen — onboarding still
 /// borrows one (a short, genuinely full-screen flow) and drops it before
-/// this loop starts, and the Ctrl+O view borrows one the loop keeps running
-/// under. Every flow that takes the screen erases the tail first.
+/// this loop starts, and a view (Ctrl+O, Ctrl+T) borrows one the loop keeps
+/// running under. Every flow that takes the screen erases the tail first.
 pub(super) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,

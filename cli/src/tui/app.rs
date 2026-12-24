@@ -10,6 +10,7 @@
 mod chrome;
 mod composer;
 mod events;
+mod git_branch;
 mod history_search;
 mod keys;
 mod modal;

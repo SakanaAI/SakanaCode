@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WidgetBlock, Borders, Paragraph, Widget};
 
 use super::super::{theme, ui};
+use super::git_branch::git_branch;
 use super::modes::mode_status;
 use super::slash;
 use super::App;
@@ -326,19 +327,6 @@ pub(super) fn cwd_label(cwd: &Path) -> String {
         Some(branch) => format!("{name} ({branch})"),
         None => name,
     }
-}
-
-fn git_branch(cwd: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!branch.is_empty()).then_some(branch)
 }
 
 #[cfg(test)]

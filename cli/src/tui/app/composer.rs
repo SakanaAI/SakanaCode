@@ -617,9 +617,7 @@ fn cols(text: &str) -> usize {
 /// Byte offset of the `col`-th char of `line`, clamped to its end — a short
 /// line parks the cursor at its end rather than past it.
 fn col_offset(line: &str, col: usize) -> usize {
-    line.char_indices()
-        .nth(col)
-        .map_or_else(|| line.len(), |(i, _)| i)
+    line.char_indices().nth(col).map_or(line.len(), |(i, _)| i)
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────

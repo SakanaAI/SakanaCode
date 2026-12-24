@@ -3,6 +3,7 @@
 //! session, and the flows that take the whole screen (sign-in, the session
 //! selector, the external editor).
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -673,6 +674,21 @@ pub(super) async fn run(
 
     // Raw mode WITHOUT the alternate screen; restored on drop and panic.
     let guard = RawGuard::new()?;
+    // With the input thread parked, or it would take the terminal's reply.
+    if let Some(input) = &input {
+        input.pause();
+    }
+    let mut screen = Screen::new();
+    // On macOS crossterm cannot read keys unless stdin is the terminal, and
+    // would wait for the reply forever.
+    if std::io::stdin().is_terminal() {
+        if let Ok((_, row)) = crossterm::cursor::position() {
+            screen.start_at(row);
+        }
+    }
+    if let Some(input) = &input {
+        input.resume();
+    }
     let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
 
     let mut app = App::new(
@@ -711,7 +727,7 @@ pub(super) async fn run(
     let mut rt = Runtime {
         app,
         convo,
-        screen: Screen::new(),
+        screen,
         alt: None,
         guard,
         input,

@@ -22,9 +22,10 @@ use super::esc;
 ///
 /// Tracks the rows painted last frame and the row the hardware cursor was
 /// parked on, so each frame starts by climbing back to the tail's first row.
-/// All coordinates are RELATIVE to the tail — the renderer never needs to
-/// know where on the screen it sits, which is what makes natural scrolling
-/// (committed lines pushing everything up) free.
+/// All coordinates are RELATIVE to the tail, which is what makes natural
+/// scrolling (committed lines pushing everything up) free. Where the tail
+/// sits is only estimated, to tell whether an overlay has empty rows to open
+/// into.
 pub(in crate::tui) struct Screen {
     /// Painted tail rows as of the last frame, as escape strings.
     prev: Vec<String>,
@@ -34,6 +35,13 @@ pub(in crate::tui) struct Screen {
     height: u16,
     /// The shortest the terminal has been since the last paint.
     lowest: u16,
+    /// The height last seen, painted or not; `u16::MAX` before the first.
+    seen: u16,
+    /// Rows the terminal grew by since the last paint, every step counted.
+    grown: u16,
+    /// The lowest screen row the tail's first row can be on; `u16::MAX` when
+    /// that is unknown.
+    top: u16,
     /// Committed rows known to be on screen right above the tail, the ones
     /// an overlay covers included.
     above: Vec<Line<'static>>,
@@ -48,10 +56,18 @@ impl Screen {
             cursor_row: 0,
             width: 0,
             height: 0,
-            lowest: 0,
+            lowest: u16::MAX,
+            seen: u16::MAX,
+            grown: 0,
+            top: u16::MAX,
             above: Vec::new(),
             covered: 0,
         }
+    }
+
+    /// Note that the cursor is on screen row `row`, before the first draw.
+    pub(in crate::tui) fn start_at(&mut self, row: u16) {
+        self.top = row;
     }
 
     /// Forget everything painted. The next draw repaints the whole tail from
@@ -64,6 +80,10 @@ impl Screen {
         self.prev.clear();
         self.cursor_row = 0;
         self.height = 0;
+        self.lowest = u16::MAX;
+        self.seen = u16::MAX;
+        self.grown = 0;
+        self.top = u16::MAX;
         self.above.clear();
         self.covered = 0;
     }
@@ -73,12 +93,36 @@ impl Screen {
     /// kept: they are on no screen, and still have to be printed back.
     pub(in crate::tui) fn forget_above(&mut self) {
         self.above.drain(..self.above.len() - self.covered);
+        self.top = u16::MAX;
     }
 
     /// Note a resize to `th` rows. Paints are held back while a resize or a
     /// full-screen view lasts, so the next one may see only the final size.
     pub(in crate::tui) fn resized(&mut self, th: u16) {
         self.lowest = self.lowest.min(th);
+        self.grown = self.grown.saturating_add(th.saturating_sub(self.seen));
+        self.seen = th;
+    }
+
+    /// Fold the resizes since the last paint into what is known about the
+    /// screen, now `th` rows tall. Returns whether there were any, a resize
+    /// and back included.
+    fn settle_resizes(&mut self, th: u16) -> bool {
+        self.resized(th);
+        let resized = self.grown > 0 || self.lowest != self.height;
+        // A terminal that got shorter may have pushed as many rows into
+        // scrollback, out of the cursor's reach, and growing again does not
+        // bring them back everywhere.
+        let shown = self.above.len() - self.covered;
+        let lost = shown.min(self.height.saturating_sub(self.lowest) as usize);
+        self.above.drain(..lost);
+        // Where growing does bring them back, they push the tail down.
+        let last = self.lowest.saturating_sub(1 + self.cursor_row as u16);
+        self.top = self.top.min(last).saturating_add(self.grown);
+        self.height = th;
+        self.lowest = th;
+        self.grown = 0;
+        resized
     }
 
     /// Whether `tw` differs from the width of the last paint. The terminal
@@ -97,10 +141,11 @@ impl Screen {
     /// `flush` is committed transcript lines to emit into scrollback (each
     /// exactly once); `tail` is the full live tail painted into a buffer;
     /// `cursor` is the composer's cursor within that buffer; `overlay` is how
-    /// many of the tail's rows a palette or modal adds. Those cover committed
-    /// rows instead of scrolling them away, and the covered rows are printed
-    /// back in place as the overlay shrinks. Width-CHANGED
-    /// frames follow a [`Self::hard_clear`] (see [`Self::needs_reflow`]).
+    /// many of the tail's rows a palette or modal adds. Those take the empty
+    /// rows below the tail, then cover committed rows instead of scrolling
+    /// them away, and the covered rows are printed back in place as the
+    /// overlay shrinks. Width-CHANGED frames follow a [`Self::hard_clear`]
+    /// (see [`Self::needs_reflow`]).
     pub(super) fn draw<W: Write>(
         &mut self,
         w: &mut W,
@@ -113,22 +158,22 @@ impl Screen {
         let (tw, th) = size;
         let (rows, cursor) = clip_rows(tail, th, cursor);
 
-        // A terminal that got shorter may have pushed as many rows into
-        // scrollback, out of the cursor's reach, and growing again does not
-        // bring them back everywhere.
+        let resized = self.settle_resizes(th);
+
         let mut above = self.above.clone();
         let shown = above.len() - self.covered;
-        let lost = shown.min(self.height.saturating_sub(self.lowest.min(th)) as usize);
-        above.drain(..lost);
-        let shown = shown - lost;
         above.extend_from_slice(flush);
-        let covered = overlay.min(above.len());
+        // Where the tail would start with nothing covered, and the empty rows
+        // it would leave below without the overlay.
+        let start = self.top as usize + above.len() - shown;
+        let empty = (th as usize).saturating_sub(start + rows.len().saturating_sub(overlay));
+        let covered = overlay.saturating_sub(empty).min(above.len());
         let keep = above.len() - covered;
 
         let full = !flush.is_empty()
             || covered != self.covered
             || tw != self.width
-            || th != self.height
+            || resized
             || rows.len() != self.prev.len();
 
         let mut out = String::new();
@@ -162,9 +207,10 @@ impl Screen {
         };
 
         let room = (th as usize).saturating_sub(rows.len());
-        self.park_and_store(&mut out, cur, rows, cursor, tw, th);
+        self.park_and_store(&mut out, cur, rows, cursor, tw);
         w.write_all(out.as_bytes())?;
         w.flush()?;
+        self.top = (self.top as usize + keep).saturating_sub(shown).min(room) as u16;
         above.drain(..keep.saturating_sub(room));
         self.above = above;
         self.covered = covered;
@@ -184,7 +230,6 @@ impl Screen {
         rows: Vec<String>,
         cursor: Option<Position>,
         tw: u16,
-        th: u16,
     ) {
         let park = cursor.unwrap_or(Position::new(0, rows.len().saturating_sub(1) as u16));
         move_rows(out, cur, park.y as usize);
@@ -200,8 +245,6 @@ impl Screen {
         self.cursor_row = park.y as usize;
         self.prev = rows;
         self.width = tw;
-        self.height = th;
-        self.lowest = th;
     }
 
     /// `/clear` and a width change: hard-wipe the terminal — visible screen
@@ -211,6 +254,7 @@ impl Screen {
         w.write_all(esc::HARD_CLEAR.as_bytes())?;
         w.flush()?;
         self.reset();
+        self.top = 0;
         Ok(())
     }
 
@@ -226,6 +270,7 @@ impl Screen {
         if self.prev.is_empty() {
             return Ok(());
         }
+        self.settle_resizes(self.seen);
         let mut out = String::new();
         move_rows(&mut out, self.cursor_row, 0);
         out.push('\r');
@@ -236,6 +281,11 @@ impl Screen {
         }
         w.write_all(out.as_bytes())?;
         w.flush()?;
+        // The cursor's row is on screen, so at most the rest are above it:
+        // printing the covered rows may have scrolled the first ones off.
+        let room = self.height.saturating_sub(1) as usize;
+        self.top = (self.top as usize + self.covered).min(room) as u16;
+        self.above.drain(..self.above.len().saturating_sub(room));
         self.prev.clear();
         self.cursor_row = 0;
         self.covered = 0;
@@ -440,7 +490,10 @@ mod tests {
         let mut out = Vec::new();
         s.erase_tail(&mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
-        assert_eq!(out, "\x1b[1A\r\x1b[0J", "up from row 1 to row 0, then ED");
+        assert_eq!(
+            out, "\x1b[1A\r\x1b[2K\x1b[1C\x1b[0J\r",
+            "up from row 1 to row 0, then that row, then ED past its first cell"
+        );
 
         let next = draw_str(&mut s, (40, 12), &[], &["live", "composer", "status"], None);
         assert!(next.contains("\x1b[0J"), "state forgotten: full repaint");

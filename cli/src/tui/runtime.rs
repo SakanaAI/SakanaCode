@@ -57,8 +57,6 @@ struct Runtime {
     /// repaint (Codex debounces its reflow the same way).
     resize_hold: Option<std::time::Instant>,
     cwd: PathBuf,
-    /// `dir (branch)` for the selector's title row.
-    workspace_label: String,
     allow_network: bool,
     engine: spawn::EngineChoice,
     /// The session index every (re)spawn registers in and the selector lists.
@@ -364,7 +362,7 @@ impl Runtime {
                 sessions,
                 Some(self.convo.session_id().to_string()),
                 session_picker::Context::InSession,
-                &self.workspace_label,
+                self.app.workspace_label(),
             )
             .await
         };
@@ -569,7 +567,6 @@ pub(super) async fn run(
     // behind a repainting tail.
     let engine = spawn::resolve_engine(engine.as_deref(), &cwd)?;
     let middleware_notes = super::middleware_notes(&cwd);
-    let workspace_label = super::app::workspace_label(&cwd);
 
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<CtEvent>();
     let mut input: Option<super::input::InputHandle> = None;
@@ -612,7 +609,7 @@ pub(super) async fn run(
                     sessions,
                     None,
                     session_picker::Context::Launch,
-                    &workspace_label,
+                    &super::app::workspace_label(&cwd),
                 )
                 .await;
                 drop(picker_guard);
@@ -720,7 +717,6 @@ pub(super) async fn run(
         advertised: None,
         continued_rx: Some(program_resume::continued()),
         cwd,
-        workspace_label,
         allow_network,
         engine,
         store,

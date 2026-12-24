@@ -11,6 +11,7 @@ use std::path::Path;
 use anyhow::Result;
 use sakanacode_core::attachments;
 use sakanacode_core::protocol::UserInputPayload;
+use sakanacode_core::providers::Account;
 use sakanacode_core::session::store::{SessionRow, SessionStore};
 pub use sakanacode_core::transcript::PreviewLine;
 use sakanacode_core::transcript::{self, session_file_path, Record, TranscriptSummary};
@@ -41,6 +42,44 @@ impl SessionSummary {
     }
 }
 
+/// Associate a chat with the provider that most recently ran it.
+pub fn record_provider(cwd: &Path, id: &str, account: Account) -> Result<()> {
+    let Some(provider) = account.bundled_id() else {
+        return Ok(());
+    };
+    let path = session_file_path(cwd, id).with_extension("provider");
+    // Keep ordinary console chats unchanged. Once a chat has switched providers,
+    // record an explicit switch back so it cannot be mistaken for a custom chat.
+    if account == Account::default_bundled() && !path.try_exists()? {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("provider.{}.tmp", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    let result = file.write_all(provider.as_bytes()).and_then(|()| {
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(Into::into)
+}
+
+/// Whether the active endpoint may reopen this conversation.
+pub fn belongs_to(cwd: &Path, id: &str, account: Account) -> bool {
+    match std::fs::read_to_string(session_file_path(cwd, id).with_extension("provider")) {
+        Ok(owner) => account.bundled_id() == Some(owner.as_str()),
+        // Untagged transcripts use the original user-file or default route.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            account == Account::default_bundled() || account == Account::Custom
+        }
+        Err(_) => false,
+    }
+}
+
 /// Every resumable session in `cwd`, newest activity first.
 ///
 /// Transcripts the store does not know yet are indexed first, with their
@@ -48,11 +87,21 @@ impl SessionSummary {
 /// never fatal. Sessions with no user message are omitted, since every launch
 /// writes a system prompt.
 pub fn list_sessions(store: &SessionStore, cwd: &Path) -> Vec<SessionSummary> {
+    list_sessions_for(store, cwd, Account::active())
+}
+
+/// List conversations that can be resumed on a specific provider.
+pub fn list_sessions_for(
+    store: &SessionStore,
+    cwd: &Path,
+    account: Account,
+) -> Vec<SessionSummary> {
     let _ = store.backfill(cwd);
     let mut sessions: Vec<SessionSummary> = store
         .list(Some(cwd))
         .unwrap_or_default()
         .into_iter()
+        .filter(|row| belongs_to(cwd, &row.id, account))
         .filter_map(|row| {
             let transcript = transcript::summarize(&session_file_path(cwd, &row.id))?;
             (transcript.turns > 0).then_some(SessionSummary {
@@ -161,6 +210,10 @@ pub fn fork_session(store: &SessionStore, cwd: &Path, source_id: &str) -> Result
             file.write_all(b"\n")?;
         }
         file.into_inner()?.sync_all()?;
+        let owner = session_file_path(cwd, source_id).with_extension("provider");
+        if owner.try_exists()? {
+            std::fs::copy(owner, path.with_extension("provider"))?;
+        }
         std::fs::rename(&partial, &path)?;
         // Indexed from the transcript, so the row has its title and turns
         // before the respawn registers it.
@@ -316,6 +369,35 @@ mod tests {
         let mut lines = vec![message("system", "you are sakanacode")];
         lines.extend(turns.iter().map(|(role, text)| message_at(ts, role, text)));
         fixture::write(cwd, id, &lines);
+    }
+
+    #[test]
+    fn resume_follows_the_last_provider_while_a_fork_keeps_its_own() {
+        let cwd = tmp_dir("providers");
+        let store = store_in(&cwd);
+        let first = Account::default_bundled();
+        let other = Account::bundled().nth(1).unwrap();
+        let id = "0000000001000-aaaaaaaa";
+        seed_session(&cwd, id, &[("user", "keep this conversation")]);
+        record_provider(&cwd, id, first).unwrap();
+        assert!(!session_file_path(&cwd, id)
+            .with_extension("provider")
+            .exists());
+        assert!(!belongs_to(&cwd, id, other));
+        record_provider(&cwd, id, other).unwrap();
+        assert!(list_sessions_for(&store, &cwd, first).is_empty());
+        assert_eq!(list_sessions_for(&store, &cwd, other).len(), 1);
+        let fork = fork_session(&store, &cwd, id).unwrap();
+        assert!(belongs_to(&cwd, &fork, other));
+        assert!(!belongs_to(&cwd, &fork, first));
+        record_provider(&cwd, id, first).unwrap();
+        let resumed = list_sessions_for(&store, &cwd, first);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].transcript.id, id);
+        assert_eq!(resumed[0].label(), "keep this conversation");
+        assert!(!belongs_to(&cwd, id, Account::Custom));
+        assert!(!belongs_to(&cwd, id, other));
+        assert!(belongs_to(&cwd, &fork, other));
     }
 
     /// The listing carries what a picker row needs — title from the first

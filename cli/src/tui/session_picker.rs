@@ -804,13 +804,19 @@ const BANNER_RECENT: usize = 4;
 
 /// The latest sessions of `project` other than `current`, as `(title, age)`
 /// for the banner. A store that cannot be read lists nothing.
-pub(super) fn recent(store: &SessionStore, project: &Path, current: &str) -> Vec<(String, String)> {
+pub(super) fn recent(
+    store: &SessionStore,
+    project: &Path,
+    current: &str,
+    account: sakanacode_core::providers::Account,
+) -> Vec<(String, String)> {
     let now_ms = now_millis();
     store
         .list(Some(project))
         .unwrap_or_default()
         .into_iter()
         .filter(|row| row.id != current && !row.label().trim().is_empty())
+        .filter(|row| crate::sessions::belongs_to(project, &row.id, account))
         .take(BANNER_RECENT)
         .map(|row| {
             (

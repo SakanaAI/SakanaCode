@@ -18,6 +18,7 @@
 //!   - `show-license`                → print the license texts to stdout.
 //!   - `show-third-party-licenses`   → page the license texts the build
 //!     embedded (release builds only).
+//!   - `--provider <ID>`             → bundled provider for this run.
 //!   - `--model <name>`              → model override (over SAKANA_MODEL).
 //!   - `--effort <name>`             → reasoning effort override (over
 //!     SAKANA_REASONING_EFFORT).
@@ -29,6 +30,17 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use sakanacode_core::providers::Account;
+
+fn provider_help() -> String {
+    let ids = Account::bundled()
+        .filter_map(Account::bundled_id)
+        .collect::<Vec<_>>();
+    format!(
+        "Choose a bundled provider for this run ({})",
+        ids.join(", ")
+    )
+}
 
 /// `sakana` — a terminal coding agent over sakanacode-core.
 #[derive(Debug, Parser)]
@@ -41,13 +53,16 @@ use clap::{Parser, Subcommand, ValueEnum};
     after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana login                 sign in and store an API key\n  sakana doctor                check config + auth\n  sakana update                install the latest release"
 )]
 pub struct Cli {
+    /// Choose a bundled provider by ID for this run.
+    #[arg(long, value_name = "ID", global = true, help = provider_help())]
+    pub provider: Option<String>,
+
     /// Override the model for this run (over SAKANA_MODEL).
     #[arg(long, value_name = "NAME", global = true)]
     pub model: Option<String>,
 
     /// Override the reasoning effort for this run (over
-    /// SAKANA_REASONING_EFFORT): high or xhigh. Omit for the model's
-    /// first level (high).
+    /// SAKANA_REASONING_EFFORT). Omit for the model's first level.
     #[arg(long, value_name = "NAME", global = true)]
     pub effort: Option<String>,
 

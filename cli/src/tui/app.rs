@@ -15,7 +15,7 @@ mod keys;
 mod modal;
 mod modes;
 mod op;
-mod picker;
+pub(super) mod picker;
 mod replay;
 mod slash;
 mod stream;
@@ -29,8 +29,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sakanacode_core::middleware::ExtCmd;
-use sakanacode_core::model_catalog;
-use sakanacode_core::providers::{self, Quota};
+use sakanacode_core::providers::{Account, Quota};
 use sakanacode_core::session::client::Submitter;
 use sakanacode_core::session::store::SessionStore;
 
@@ -63,6 +62,14 @@ pub enum Request {
     Restart,
     /// Run the sign-in picker, which takes the whole screen.
     Login,
+    /// Load the other accounts for the grouped model picker.
+    DiscoverProviders,
+    /// Retry one provider's model list.
+    RetryModels(Account),
+    /// Sign in to a provider while keeping the current chat open.
+    ProviderLogin(Account),
+    /// Reopen the current conversation on the selected provider and model.
+    SwitchProvider(Account, String, Option<String>),
     /// Hard-wipe the terminal and start a new chat (`/clear`).
     Clear,
     /// Run the session selector, which takes the whole screen.
@@ -77,6 +84,7 @@ pub enum Request {
 
 /// The TUI state: composer, transcript, and the live turn.
 pub struct App {
+    pub(super) account: Account,
     // ── seam ──
     submitter: Submitter,
 
@@ -143,7 +151,7 @@ pub struct App {
     /// `dir (branch)` label for the status line.
     cwd_label: String,
     /// The workspace's latest other sessions as `(title, age)`, for the banner.
-    /// Re-read only when the session changes, so repaints of one banner agree.
+    /// Re-read when the session or provider changes.
     recent_sessions: Vec<(String, String)>,
 
     // ── input ──
@@ -201,14 +209,16 @@ impl App {
         store: Arc<SessionStore>,
     ) -> Self {
         let ClientSettings {
+            account,
             model,
             model_named,
             effort,
             web_search,
         } = client;
-        let recent_sessions = session_picker::recent(&store, &cwd, &session_id);
+        let recent_sessions = session_picker::recent(&store, &cwd, &session_id, account);
         Self {
             submitter,
+            account,
             model,
             model_named,
             effort,
@@ -282,9 +292,45 @@ impl App {
         if !self.known_models.as_ref().is_some_and(listed) {
             self.note(format!("· {} is no longer available", self.model));
         }
-        let offered = model_catalog::reasoning_efforts(&model);
+        let offered = self.account.provider().efforts_for(&model);
         let effort = self.effort.take().filter(|e| offered.contains(e));
         self.switch_model(model, effort.or_else(|| offered.first().cloned()));
+    }
+
+    /// Open the grouped model picker on the running chat.
+    fn open_model_picker(&mut self) {
+        self.modal = Some(Modal::new(modal::Panel::Model(
+            picker::ModelPicker::grouped(
+                self.account,
+                &self.model,
+                self.effort.as_deref(),
+                self.known_models.as_deref(),
+            ),
+        )));
+    }
+
+    /// Focus a provider after sign-in, or refresh a group in an open picker.
+    pub(super) fn show_provider_models(
+        &mut self,
+        account: Account,
+        models: picker::ProviderModels,
+        focus: bool,
+    ) {
+        // `/login` starts outside the picker. Late discovery results must
+        // never open a picker that the user already dismissed.
+        if focus && self.modal.is_none() {
+            self.open_model_picker();
+        }
+        if let Some(Modal {
+            panel: modal::Panel::Model(picker),
+            ..
+        }) = &mut self.modal
+        {
+            picker.set_models(account, models);
+            if focus {
+                picker.focus(account);
+            }
+        }
     }
 
     /// Take the background updater's latest report.
@@ -331,11 +377,30 @@ impl App {
     /// latest `/model` pick.
     pub fn client_settings(&self) -> ClientSettings {
         ClientSettings {
+            account: self.account,
             model: self.model.clone(),
             model_named: self.model_named,
             effort: self.effort.clone(),
             web_search: self.web_search,
         }
+    }
+
+    /// Reflect a successful provider switch in the current chat.
+    pub(super) fn apply_provider(&mut self, settings: ClientSettings, models: Vec<String>) {
+        self.account = settings.account;
+        self.model = settings.model;
+        self.effort = settings.effort;
+        self.model_named = settings.model_named;
+        self.model_due = None;
+        self.known_models = Some(models);
+        self.recent_sessions =
+            session_picker::recent(&self.store, &self.cwd, &self.session_id, self.account);
+        self.note(format!(
+            "· Model → {} · effort {} · {}",
+            self.model,
+            picker::effort_label(self.effort.as_deref()),
+            self.account.provider().display_name(),
+        ));
     }
 
     /// Point the app at the submitter of a freshly respawned session.
@@ -364,7 +429,8 @@ impl App {
         self.session_id = id;
         self.ext_cmds.clear();
         self.has_turns = false;
-        self.recent_sessions = session_picker::recent(&self.store, &self.cwd, &self.session_id);
+        self.recent_sessions =
+            session_picker::recent(&self.store, &self.cwd, &self.session_id, self.account);
     }
 
     /// The session `resume` can reopen, once it has a turn to come back to.
@@ -470,8 +536,17 @@ impl App {
         if notes.is_empty() {
             if let Some(id) = self.resumable_session() {
                 let handle = resume_handle(&self.store, id);
+                let provider = self
+                    .account
+                    .bundled_id()
+                    .filter(|_| {
+                        self.account != Account::default_bundled()
+                            || sakanacode_core::providers::selected_id().is_some()
+                    })
+                    .map(|id| format!(" --provider {id}"))
+                    .unwrap_or_default();
                 notes.push(format!(
-                    "Resume this session with:\n  sakana resume {handle}"
+                    "Resume this session with:\n  sakana{provider} resume {handle}"
                 ));
             }
         }
@@ -509,13 +584,65 @@ pub fn workspace_label(cwd: &std::path::Path) -> String {
     cwd_label(cwd)
 }
 
-/// A notice when an environment key shadows the stored key: `HttpClient::from_env`
-/// prefers `SAKANA_API_KEY` over the stored key, so login and logout do not change
-/// what sessions actually use until it is unset.
-pub fn env_key_note() -> Option<String> {
-    providers::active().api_key_from_env().map(|_| {
-        "Note: the environment variable for the API key is set and takes precedence over the stored key".to_string()
-    })
+fn active_key_env(account: Account) -> Option<&'static str> {
+    let provider = account.provider();
+    provider.api_key_from_env()?;
+    provider.api_key_env()
+}
+
+/// A notice when the active provider's environment key shadows the stored key.
+pub fn env_key_note(account: Account) -> Option<String> {
+    let source = active_key_env(account)?;
+    Some(format!(
+        "Note: {source} is set and takes precedence over the stored key"
+    ))
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn switching_providers_keeps_the_transcript_draft_and_session() {
+        let mut app = test_support::mk();
+        app.has_turns = true;
+        app.commit(Block::User("keep this prompt".into()));
+        app.commit(Block::Assistant("keep this answer".into()));
+        app.last_reply = Some("keep this answer".into());
+        app.set_composer("unfinished draft".into());
+        app.take_unflushed_lines(100);
+        let session_id = app.session_id.clone();
+        let account = Account::bundled().nth(1).unwrap();
+        let settings = ClientSettings {
+            account,
+            model: "workspace-model".into(),
+            effort: Some("high".into()),
+            ..app.client_settings()
+        };
+
+        app.apply_provider(settings, vec!["workspace-model".into()]);
+
+        assert_eq!(app.resumable_session(), Some(session_id.as_str()));
+        assert_eq!(app.composer.text, "unfinished draft");
+        assert_eq!(app.last_reply.as_deref(), Some("keep this answer"));
+        assert_eq!(app.account, account);
+        assert_eq!(app.client_settings().model, "workspace-model");
+        assert!(app.take_request().is_none());
+        let pending = app.take_unflushed_lines(100);
+        assert!(pending
+            .iter()
+            .any(|line| line.to_string().contains("Model → workspace-model")));
+        assert!(!pending
+            .iter()
+            .any(|line| line.to_string().contains("keep this")));
+        let transcript = app.recent_committed_lines(100, 100);
+        assert!(transcript
+            .iter()
+            .any(|line| line.to_string().contains("keep this prompt")));
+        assert!(transcript
+            .iter()
+            .any(|line| line.to_string().contains("keep this answer")));
+    }
 }
 
 #[cfg(test)]
@@ -591,6 +718,7 @@ pub(crate) mod test_support {
             "test-session-id".to_string(),
             true,
             ClientSettings {
+                account: Account::default_bundled(),
                 model: "fugu".to_string(),
                 model_named: false,
                 effort: None,

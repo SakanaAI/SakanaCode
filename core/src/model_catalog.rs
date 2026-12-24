@@ -16,13 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::client::LlmError;
 use crate::constants::agent::{AUTO_COMPACT_WINDOW_PERCENT, FALLBACK_AUTO_COMPACT_TOKEN_LIMIT};
 use crate::constants::path::MODELS_CACHE_FILE;
-use crate::providers;
+use crate::providers::{self, Account};
 
-static MODELS: LazyLock<RwLock<Vec<ModelMetadata>>> = LazyLock::new(|| {
-    let cached =
-        cache_path().map_or_default(|path| CacheFile::read(&path).take(&providers::active().id));
-    RwLock::new(cached)
-});
+static MODELS: LazyLock<RwLock<CacheFile>> =
+    LazyLock::new(|| RwLock::new(cache_path().map_or_default(|path| CacheFile::read(&path))));
 
 /// One model from `/models`, including local overrides, stored in `models.json`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -80,27 +77,44 @@ const fn limit_for_window(context_window: u64) -> u64 {
 /// Fetch the active provider's models, then store and cache them. Returns the
 /// ids in listing order.
 pub async fn refresh(api_key: &str) -> Result<Vec<String>, LlmError> {
-    let fetched = providers::active().list_models(api_key).await?;
+    refresh_for(Account::active(), api_key).await
+}
+
+/// Fetch and cache only this account's models.
+///
+/// # Errors
+/// Returns the provider's discovery error without falling back to cached IDs.
+pub async fn refresh_for(account: Account, api_key: &str) -> Result<Vec<String>, LlmError> {
+    let fetched = account.provider().list_models(api_key).await?;
     let ids = fetched.iter().map(|m| m.id.clone()).collect();
-    update(fetched);
+    let id = &account.provider().id;
+    let mut cache = MODELS.write().unwrap();
+    if let Some(path) = cache_path() {
+        save(&path, id, &fetched);
+    }
+    cache.replace(id, fetched);
     Ok(ids)
 }
 
-/// Replace the active provider's models with a fetched list. The write lock
-/// spans the cache update, so two refreshes can't interleave it.
+#[cfg(test)]
 pub(crate) fn update(fetched: Vec<ModelMetadata>) {
-    let mut models = MODELS.write().unwrap();
-    if let Some(path) = cache_path() {
-        save(&path, &providers::active().id, &fetched);
-    }
-    *models = fetched;
+    MODELS
+        .write()
+        .unwrap()
+        .replace(&providers::active().id, fetched);
 }
 
 /// The active provider's model ids, cached or fetched, in listing order.
 pub fn model_ids() -> Vec<String> {
+    model_ids_for(Account::active())
+}
+
+/// The cached model ids for an account, in the provider's listing order.
+pub fn model_ids_for(account: Account) -> Vec<String> {
     MODELS
         .read()
         .unwrap()
+        .models(&account.provider().id)
         .iter()
         .map(|m| m.id.clone())
         .collect()
@@ -120,13 +134,29 @@ pub fn is_representative(model_id: &str) -> bool {
 /// Exact-id lookup. `None` for models not in the catalog; callers use the
 /// `FALLBACK_*` constants.
 pub fn lookup(model_id: &str) -> Option<ModelMetadata> {
-    read_model(model_id, |model| Some(model.clone()))
+    lookup_for(Account::active(), model_id)
+}
+
+/// Look up an exact model ID in one account's catalog.
+pub fn lookup_for(account: Account, model_id: &str) -> Option<ModelMetadata> {
+    MODELS
+        .read()
+        .unwrap()
+        .models(&account.provider().id)
+        .iter()
+        .find(|m| m.id == model_id)
+        .cloned()
 }
 
 /// Get the model's reported context window, or zero when it is unknown.
 pub fn context_window(model_id: Option<&str>) -> u64 {
+    context_window_for(Account::active(), model_id)
+}
+
+/// Context window in the session client's own catalog.
+pub(crate) fn context_window_for(account: Account, model_id: Option<&str>) -> u64 {
     model_id
-        .and_then(|id| read_model(id, |model| model.context_window.filter(|&w| w > 0)))
+        .and_then(|id| lookup_for(account, id)?.context_window)
         .unwrap_or(0)
 }
 
@@ -140,6 +170,7 @@ fn read_model<T>(model_id: &str, f: impl FnOnce(&ModelMetadata) -> Option<T>) ->
     MODELS
         .read()
         .unwrap()
+        .models(&providers::active().id)
         .iter()
         .find(|m| m.id == model_id)
         .and_then(f)
@@ -147,8 +178,9 @@ fn read_model<T>(model_id: &str, f: impl FnOnce(&ModelMetadata) -> Option<T>) ->
 
 /// The default auto-compaction limit for a model: a share of its window, or the
 /// conservative fallback when that's unknown.
-fn default_auto_compact_limit(model_id: &str) -> u64 {
-    read_model(model_id, |model| model.context_window.filter(|&w| w > 0))
+fn default_auto_compact_limit(account: Account, model_id: &str) -> u64 {
+    lookup_for(account, model_id)
+        .and_then(|model| model.context_window.filter(|&w| w > 0))
         .map_or(FALLBACK_AUTO_COMPACT_TOKEN_LIMIT, limit_for_window)
 }
 
@@ -161,12 +193,20 @@ fn default_auto_compact_limit(model_id: &str) -> u64 {
 /// would overflow instead of compacting. A `None` model id (a client with no
 /// model notion) resolves to the conservative fallback.
 pub fn auto_compact_limit(model_id: Option<&str>, user_override: Option<u64>) -> u64 {
+    auto_compact_limit_for(Account::active(), model_id, user_override)
+}
+
+/// Auto-compaction threshold for this client's model.
+pub(crate) fn auto_compact_limit_for(
+    account: Account,
+    model_id: Option<&str>,
+    user_override: Option<u64>,
+) -> u64 {
     static CLAMP_WARNING: Once = Once::new();
 
-    let ceiling = model_id.map_or(
-        FALLBACK_AUTO_COMPACT_TOKEN_LIMIT,
-        default_auto_compact_limit,
-    );
+    let ceiling = model_id.map_or(FALLBACK_AUTO_COMPACT_TOKEN_LIMIT, |id| {
+        default_auto_compact_limit(account, id)
+    });
     match user_override {
         Some(n) if n > ceiling => {
             CLAMP_WARNING.call_once(|| {
@@ -190,11 +230,7 @@ fn cache_path() -> Option<PathBuf> {
 /// other providers' lists.
 fn save(path: &Path, provider: &str, fetched: &[ModelMetadata]) {
     let mut file = CacheFile::read(path);
-    file.take(provider);
-    file.providers.push(CachedProvider {
-        id: provider.to_owned(),
-        models: fetched.to_vec(),
-    });
+    file.replace(provider, fetched.to_vec());
     if let Err(e) = file.write(path) {
         log::warn!("sakanacode: can't write {}: {e}", path.display());
     }
@@ -213,6 +249,21 @@ struct CachedProvider {
 }
 
 impl CacheFile {
+    fn models(&self, provider: &str) -> &[ModelMetadata] {
+        self.providers
+            .iter()
+            .find(|p| p.id == provider)
+            .map_or(&[], |p| &p.models)
+    }
+
+    fn replace(&mut self, provider: &str, models: Vec<ModelMetadata>) {
+        self.take(provider);
+        self.providers.push(CachedProvider {
+            id: provider.to_owned(),
+            models,
+        });
+    }
+
     /// The file at `path`; empty when missing, and logged when malformed.
     fn read(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -301,7 +352,7 @@ mod tests {
     fn unknown_ids_fall_back_conservatively() {
         assert!(lookup("no-such-model").is_none(), "no prefix inheritance");
         assert_eq!(
-            default_auto_compact_limit("no-such-model"),
+            default_auto_compact_limit(Account::active(), "no-such-model"),
             FALLBACK_AUTO_COMPACT_TOKEN_LIMIT
         );
     }

@@ -109,17 +109,20 @@ async fn run_inner(
         builder: engine,
         label: engine_label,
     } = spawn::resolve_engine(engine.as_deref(), &cwd)?;
-    let model = client.model.clone();
+    let mut settings = client;
+    let client = settings.client()?;
+    if settings.discover_required_models().await?.is_none() {
+        drop(crate::tui::spawn_model_discovery(settings.account));
+    }
+    let client = settings.configure(client);
+    let model = settings.model;
     let client = client
-        .client()?
         .with_metadata([("client", "Sakana Code (headless)")])
         .with_client_name(&format!(
             "sakana-code-cli-headless/{}",
             crate::update::VERSION
         ))
         .with_retry();
-    // Only for the model catalog; no picker reads the answer.
-    drop(crate::tui::spawn_model_discovery());
     // The permission mode binds as the session policy at spawn — the same
     // seam the TUI and the GUI use.
     let mut convo = spawn::spawn(
@@ -130,6 +133,7 @@ async fn run_inner(
         engine,
         Arc::clone(&opts.store),
     );
+    crate::sessions::record_provider(&cwd, convo.session_id(), settings.account)?;
     let mut log = EventLog::beside(convo.transcript_path());
     let mut out = tokio::io::stdout();
 

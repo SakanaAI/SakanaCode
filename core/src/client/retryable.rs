@@ -47,7 +47,7 @@ fn from_env() -> StdSchedule {
 /// Retriable client type implementing LlmClient.
 #[derive(Clone, Debug)]
 pub struct Retryable {
-    inner: Box<LlmClient>,
+    pub(super) inner: Box<LlmClient>,
     retry_schedule: StdSchedule,
 }
 

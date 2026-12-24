@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use sakanacode_core::middleware::ExtCmd;
-use sakanacode_core::providers::Quota;
+use sakanacode_core::providers::{Account, Quota};
 
 use crate::cli::PermissionMode;
 
@@ -90,7 +90,7 @@ impl Modal {
             Panel::Usage(_) => "Usage".to_string(),
             Panel::Status(_) => "Status".to_string(),
             Panel::Help(_) => "Help".to_string(),
-            Panel::Model(picker) => picker.title(),
+            Panel::Model(picker) => picker.title_at(self.top.get()),
         }
     }
 
@@ -189,6 +189,7 @@ impl Modal {
 
 /// The facts shown by the `/status` panel, captured when the command runs.
 pub struct StatusInfo {
+    pub account: Account,
     /// Active model label.
     pub model: String,
     /// The reasoning effort sent with requests; `None` when the model offers none.
@@ -377,6 +378,11 @@ fn status_lines(info: &StatusInfo, width: usize) -> Vec<Line<'static>> {
             label,
         ),
     });
+    out.extend(row(
+        "Provider",
+        info.account.provider().display_name().to_owned(),
+        value,
+    ));
     out.extend(row("Model", info.model.clone(), value));
     out.extend(row(
         "Effort",
@@ -416,6 +422,7 @@ mod tests {
 
     fn status() -> StatusInfo {
         StatusInfo {
+            account: Account::default_bundled(),
             model: "fugu".to_string(),
             effort: None,
             session: "a1b2c3d4".to_string(),
@@ -583,6 +590,7 @@ mod tests {
     #[test]
     fn status_panel_is_aligned_rows_with_colored_permission() {
         let info = StatusInfo {
+            account: Account::default_bundled(),
             model: "fugu".to_string(),
             effort: Some("xhigh".to_string()),
             session: "a1b2c3d4".to_string(),
@@ -601,6 +609,10 @@ mod tests {
         // An unnamed session says so first; its short id stays, quietly.
         assert_eq!(flat[0], "    Session     Untitled · a1b2c3d4");
         assert_eq!(lines[0].spans[1].style.fg, Some(theme::dim()));
+        assert_eq!(
+            flat[1],
+            format!("    Provider    {}", info.account.provider().display_name())
+        );
         assert!(flat
             .iter()
             .any(|l| l.contains("Model") && l.contains("fugu")));
@@ -651,6 +663,7 @@ mod tests {
     #[test]
     fn status_values_wrap_without_losing_columns() {
         let info = StatusInfo {
+            account: Account::default_bundled(),
             model: "q".repeat(60),
             effort: None,
             session: "a1b2c3d4".to_string(),
@@ -687,6 +700,7 @@ mod tests {
     #[test]
     fn status_narrow_terminal_uses_compact_rows() {
         let info = StatusInfo {
+            account: Account::default_bundled(),
             model: "q".repeat(30),
             effort: None,
             session: "a1b2c3d4".to_string(),

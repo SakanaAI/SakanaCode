@@ -17,6 +17,7 @@ pub(crate) mod protocol;
 pub(crate) mod retryable;
 pub(crate) mod sse_handler;
 
+use crate::providers::Account;
 use crate::retry::StdSchedule;
 use message::{Message, Reply};
 use protocol::ToolSpec;
@@ -220,19 +221,45 @@ impl LlmClient {
         }
     }
 
-    /// Build from env: SAKANA_BASE_URL (else the active provider's),
-    /// SAKANA_API_KEY, SAKANA_MODEL, and SAKANA_REASONING_EFFORT. Falls back
-    /// to the key saved by `sakana login`.
+    /// Build from the active provider's environment and model settings.
+    /// Falls back to the key saved by `sakana login` for that provider.
     pub fn from_env() -> Result<Self, anyhow::Error> {
-        let provider = crate::providers::active();
+        Self::for_account(Account::active())
+    }
+
+    /// Build a client with the selected account's endpoint and credentials.
+    ///
+    /// # Errors
+    /// Returns an error if this account has no API key.
+    pub fn for_account(account: Account) -> Result<Self, anyhow::Error> {
+        let provider = account.provider();
         let base_url = provider.resolved_base_url();
-        let api_key = provider
-            .api_key_from_env()
-            .or_else(crate::credentials::load_api_key)
-            .context("no API key: run `sakana login` or set SAKANA_API_KEY")?;
+        let api_key = account.api_key().with_context(|| {
+            let flag = account
+                .bundled_id()
+                .map_or_else(String::new, |id| format!(" --provider {id}"));
+            let env = provider
+                .api_key_env()
+                .map_or_else(String::new, |key| format!(" or set {key}"));
+            format!(
+                "no API key for {}: run `sakana{flag} login`{env}",
+                provider.display_name()
+            )
+        })?;
         let model = std::env::var("SAKANA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
         let effort = std::env::var("SAKANA_REASONING_EFFORT").unwrap_or_default();
-        Ok(Self::new_http(base_url, api_key, model).with_reasoning_effort(&effort))
+        let mut client = HttpClient::new(base_url, api_key, model);
+        client.account = Some(account);
+        Ok(Self::Http(client.with_reasoning_effort(&effort)))
+    }
+
+    /// The account whose model catalog this client uses.
+    pub(crate) fn account(&self) -> Account {
+        match self {
+            Self::Http(client) => client.account.unwrap_or_else(Account::active),
+            Self::Retryable(client) => client.inner.account(),
+            _ => Account::active(),
+        }
     }
 
     pub fn with_retry_schedule(self, retry_schedule: StdSchedule) -> Self {

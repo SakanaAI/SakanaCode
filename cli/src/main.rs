@@ -65,19 +65,30 @@ fn main() -> Result<()> {
 }
 
 async fn run(args: Cli) -> Result<()> {
-    providers::check()?;
-
-    // Web search is on unless the flag or `[runtime.client] web_search =
-    // false` in the user config turns it off.
     #[derive(Default, serde::Deserialize)]
     struct ClientConfig {
+        provider: Option<String>,
         web_search: Option<bool>,
     }
-    let web_search = !args.no_web_search
-        && global_config_path()
-            .and_then(|path| load_runtime_section::<ClientConfig>(&path, "client").ok()?)
-            .and_then(|config| config.web_search)
-            .unwrap_or(true);
+    // Never let workspace config decide where a conversation goes.
+    let config = global_config_path()
+        .map(|path| {
+            load_runtime_section::<ClientConfig>(&path, "client")
+                .map_err(|error| anyhow::anyhow!("{} [runtime.client]: {error}", path.display()))
+        })
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
+    // An explicit override also lets the user recover from unreadable state.
+    let provider = match &args.provider {
+        Some(id) => Some(id.clone()),
+        None => prefs::confirmed_provider()?.or(config.provider),
+    };
+    match provider.as_deref() {
+        Some(id) => providers::select_bundled(id)?,
+        None => providers::check()?,
+    }
+    let web_search = !args.no_web_search && config.web_search.unwrap_or(true);
     let saved = prefs::load();
     let (model, effort, model_named) = resolve_model(
         [
@@ -93,6 +104,7 @@ async fn run(args: Cli) -> Result<()> {
         &model_catalog::model_ids(),
     );
     let client = spawn::ClientSettings {
+        account: providers::Account::active(),
         model,
         model_named,
         effort,
@@ -150,8 +162,25 @@ async fn run(args: Cli) -> Result<()> {
                      Pass `--browser` to use the browser flow anyway.\n"
                 );
             }
-            let extra =
-                sakanacode_core::login::login(manual || no_browser_flow || no_browser_here).await?;
+            let account = client.account;
+            let extra = sakanacode_core::login::login_with_details(
+                manual || no_browser_flow || no_browser_here,
+            )
+            .await?;
+            if args.provider.is_some() {
+                prefs::select_provider(account)?;
+                eprintln!(
+                    "Default provider set to {}.",
+                    account.provider().display_name()
+                );
+            }
+            let provider = account.provider();
+            if let Some(env) = provider
+                .api_key_env()
+                .filter(|_| provider.api_key_from_env().is_some())
+            {
+                eprintln!("Unset {env} to use the saved key.");
+            }
             if let Some(credit) = promotion_credit::PromotionCredit::from_callback(&extra) {
                 eprintln!("{}", credit.grant_message(&jiff::tz::TimeZone::system()));
             }
@@ -184,11 +213,6 @@ async fn run(args: Cli) -> Result<()> {
             } => module::build_plugins(&cwd, &manifests, all, check),
         },
         Some(Command::Doctor) => {
-            if let Some(path) = global_config_path() {
-                load_runtime_section::<ClientConfig>(&path, "client").map_err(|error| {
-                    anyhow::anyhow!("{} [runtime.client]: {error}", path.display())
-                })?;
-            }
             doctor::run(&cwd, mode, allow_network, &client, engine.as_deref()).await
         }
         Some(Command::Update) => update::update().await,
@@ -349,8 +373,22 @@ fn resolve_model(
     let model = named
         .or(saved)
         .unwrap_or_else(|| unnamed_model(None, listed));
-    let offered = model_catalog::reasoning_efforts(&model);
     let effort = effort.into_iter().flatten().find(|e| !e.trim().is_empty());
+    // A live list may choose a model with different effort levels.
+    let provider = providers::active();
+    if !model_named && provider.requires_model_discovery() {
+        return (model, effort, false);
+    }
+    let effort = resolve_effort(provider, &model, effort);
+    (model, effort, model_named)
+}
+
+fn resolve_effort(
+    provider: &providers::Provider,
+    model: &str,
+    effort: Option<String>,
+) -> Option<String> {
+    let offered = provider.efforts_for(model);
     // An effort the model doesn't accept would fail every request, as a saved
     // pick can after switching providers; drop it for the model's first level.
     let effort = effort.filter(|effort| {
@@ -365,8 +403,7 @@ fn resolve_model(
         accepted
     });
     // Always explicit: `None` only for a model that offers no efforts.
-    let effort = effort.or_else(|| offered.first().cloned());
-    (model, effort, model_named)
+    effort.or_else(|| offered.first().cloned())
 }
 
 #[cfg(test)]

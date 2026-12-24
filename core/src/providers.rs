@@ -1,13 +1,14 @@
-//! The model provider: the first entry of `~/.sakana/providers.json`, or the
-//! bundled default when that file is missing.
+//! Select a bundled provider at startup, or use the first entry of
+//! `~/.sakana/providers.json` (the bundled default when missing).
 //!
 //! The app never writes that file, so a change to the bundled default still
 //! reaches everyone who didn't make one.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::client::LlmError;
 use crate::constants::llm_api::{LIST_MODELS_TIMEOUT, QUERY_QUOTA_TIMEOUT};
 use crate::constants::path::PROVIDERS_FILE;
+use crate::credentials::{self, KeyStore};
 use crate::model_catalog::ModelMetadata;
 
 const BUNDLED_FILE: &str = include_str!("../providers.json");
@@ -24,11 +26,52 @@ struct ProvidersFile {
     providers: Vec<Provider>,
 }
 
+impl ProvidersFile {
+    fn bundled(text: &str) -> anyhow::Result<Self> {
+        let mut file: Self = serde_json::from_str(text)?;
+        anyhow::ensure!(!file.providers.is_empty(), "missing default provider");
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for provider in &mut file.providers {
+            let id = &provider.id;
+            anyhow::ensure!(
+                !id.is_empty()
+                    && id != "custom"
+                    && id.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                    }),
+                "invalid bundled provider id {id:?}"
+            );
+            anyhow::ensure!(ids.insert(id.as_str()), "duplicate provider id {id:?}");
+            // Legacy vault slots must survive provider reordering and renames.
+            let key = provider
+                .credential_key
+                .get_or_insert_with(|| format!("api_key_{id}"));
+            anyhow::ensure!(
+                !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic() && b != b'/'),
+                "invalid credential key for {id:?}"
+            );
+            anyhow::ensure!(
+                keys.insert(key.as_str()),
+                "duplicate credential key {key:?}"
+            );
+        }
+        Ok(file)
+    }
+
+    fn index_for(&self, id: &str) -> Option<usize> {
+        self.providers.iter().position(|provider| provider.id == id)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(tag = "method", rename_all = "snake_case")]
 enum Login {
     #[default]
     NotSupported,
+    ApiKey {
+        api_key_url: Option<String>,
+    },
     Sakana {
         console_url: String,
     },
@@ -49,6 +92,8 @@ enum ModelListOp {
     ModelsApi {
         #[serde(default)]
         extra_headers: Vec<(String, String)>,
+        #[serde(default)]
+        required: bool,
     },
 }
 
@@ -56,6 +101,7 @@ impl Default for ModelListOp {
     fn default() -> Self {
         Self::ModelsApi {
             extra_headers: Vec::default(),
+            required: false,
         }
     }
 }
@@ -136,6 +182,9 @@ impl Default for Quota {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct Provider {
     pub id: String,
+    display_name: Option<String>,
+    /// Bundled providers only. User-file entries always use the legacy slot.
+    credential_key: Option<String>,
     pub base_url: String,
     /// The efforts this provider's models accept.
     pub reasoning_efforts: Vec<String>,
@@ -148,9 +197,7 @@ pub struct Provider {
     /// Method for model listing
     #[serde(default)]
     model_list: ModelListOp,
-    /// Provider specific method for obtaining a key.
-    ///
-    /// Currently only supported for sakana providers.
+    /// Method for obtaining a key.
     #[serde(default)]
     login: Login,
     /// Method for querying the user's quota.
@@ -159,6 +206,31 @@ pub struct Provider {
 }
 
 impl Provider {
+    /// Return the provider's display name, falling back to its id.
+    pub fn display_name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.id)
+    }
+
+    /// Return the page where a user can create a manual API key, if configured.
+    pub fn api_key_url(&self) -> Option<&str> {
+        match &self.login {
+            Login::ApiKey { api_key_url } => api_key_url.as_deref(),
+            Login::NotSupported | Login::Sakana { .. } => None,
+        }
+    }
+
+    /// Whether startup needs a live model list before choosing a model.
+    pub fn requires_model_discovery(&self) -> bool {
+        match self.model_list {
+            ModelListOp::ModelsApi { required, .. } => required,
+        }
+    }
+
+    /// Return the name of the environment variable used for the API key.
+    pub fn api_key_env(&self) -> Option<&str> {
+        self.env_keys.api_key.as_deref()
+    }
+
     /// The efforts `model_id` accepts: its own list, else the provider's.
     pub fn efforts_for(&self, model_id: &str) -> Cow<'_, [String]> {
         self.model_override
@@ -195,7 +267,7 @@ impl Provider {
     /// the caller decides whether to fall back to its default choices.
     pub async fn list_models(&self, api_key: &str) -> Result<Vec<ModelMetadata>, LlmError> {
         match &self.model_list {
-            ModelListOp::ModelsApi { extra_headers } => {
+            ModelListOp::ModelsApi { extra_headers, .. } => {
                 self.list_models_by_models_api(api_key, extra_headers).await
             }
         }
@@ -310,9 +382,7 @@ impl Provider {
 
     /// Return API key from the environment variable, if configured.
     pub fn api_key_from_env(&self) -> Option<String> {
-        self.env_keys
-            .api_key
-            .as_ref()
+        self.api_key_env()
             .and_then(|k| std::env::var(k).ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -333,16 +403,143 @@ impl Provider {
     }
 }
 
+const SYSTEM_NAMESPACE: &str = "system";
+
+// None locks in the original user-file/default resolution, not an explicit pick.
+static SELECTED: OnceLock<Option<Account>> = OnceLock::new();
+static CUSTOM: LazyLock<Option<Provider>> =
+    LazyLock::new(|| file_path().and_then(|path| first_provider(&path).ok()));
+static BUNDLED: LazyLock<ProvidersFile> =
+    LazyLock::new(|| ProvidersFile::bundled(BUNDLED_FILE).expect("valid bundled providers.json"));
+
+/// An account to use without changing the process's startup selection.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Account {
+    /// A provider resolved from the bundled registry.
+    #[non_exhaustive]
+    Bundled(usize),
+    /// The first user-file entry, even when its id matches a bundled provider.
+    Custom,
+}
+
+impl Account {
+    /// All bundled accounts in configuration order.
+    pub fn bundled() -> impl Iterator<Item = Self> {
+        (0..BUNDLED.providers.len()).map(Self::Bundled)
+    }
+
+    /// Return the first bundled account.
+    pub fn default_bundled() -> Self {
+        Self::Bundled(0)
+    }
+
+    /// Find a bundled account by id without selecting it.
+    pub fn by_id(id: &str) -> Option<Self> {
+        BUNDLED.index_for(id).map(Self::Bundled)
+    }
+
+    /// Return the selected account, user-file account or bundled default.
+    pub fn active() -> Self {
+        match SELECTED.get_or_init(|| None) {
+            Some(account) => *account,
+            None if CUSTOM.is_some() => Self::Custom,
+            None => Self::default_bundled(),
+        }
+    }
+
+    /// Return this account's provider, independent of the startup selection.
+    ///
+    /// # Panics
+    /// For `Custom` without a usable user file. Use `active()` to resolve it.
+    pub fn provider(self) -> &'static Provider {
+        match self {
+            Self::Bundled(index) => &BUNDLED.providers[index],
+            Self::Custom => CUSTOM.as_ref().expect("Custom requires a user provider"),
+        }
+    }
+
+    /// Return the id accepted by `select_bundled`, or None for a user file.
+    pub fn bundled_id(self) -> Option<&'static str> {
+        match self {
+            Self::Bundled(_) => Some(&self.provider().id),
+            Self::Custom => None,
+        }
+    }
+
+    /// Resolve this account's environment key before its saved credential.
+    pub fn api_key(self) -> Option<String> {
+        self.provider()
+            .api_key_from_env()
+            .or_else(|| self.load_api_key())
+    }
+
+    fn system_key(self) -> &'static str {
+        match self {
+            // User files predate separate accounts and retain the original slot.
+            Self::Custom => "api_key",
+            Self::Bundled(_) => self
+                .provider()
+                .credential_key
+                .as_deref()
+                .expect("validated bundled credential key"),
+        }
+    }
+
+    /// Read this account's saved key, ignoring environment overrides.
+    pub fn load_api_key(self) -> Option<String> {
+        credentials::get(SYSTEM_NAMESPACE, self.system_key())
+    }
+
+    /// Save a key for this account.
+    ///
+    /// # Errors
+    /// When the store is not writable.
+    pub fn store_api_key(self, key: &str) -> anyhow::Result<KeyStore> {
+        credentials::set(SYSTEM_NAMESPACE, self.system_key(), key)
+    }
+
+    /// Remove this account's saved key, returning whether it existed.
+    ///
+    /// # Errors
+    /// When the store cannot be updated.
+    pub fn delete_api_key(self) -> anyhow::Result<bool> {
+        credentials::delete(SYSTEM_NAMESPACE, self.system_key())
+    }
+}
+
+/// Select a bundled provider by id before the first use of the client.
+///
+/// # Errors
+/// An unknown id or a provider already in use.
+pub fn select_bundled(id: &str) -> anyhow::Result<()> {
+    let account = Account::by_id(id).with_context(|| {
+        let ids = BUNDLED
+            .providers
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>();
+        format!(
+            "unknown bundled provider {id:?} (expected one of {})",
+            ids.join(", ")
+        )
+    })?;
+    SELECTED
+        .set(Some(account))
+        .map_err(|_| anyhow::anyhow!("provider already selected"))
+}
+
+/// The explicitly selected bundled provider, if any.
+pub fn selected_id() -> Option<&'static str> {
+    SELECTED
+        .get()
+        .copied()
+        .flatten()
+        .and_then(Account::bundled_id)
+}
+
 /// The active provider, read once per process.
 pub fn active() -> &'static Provider {
-    static ACTIVE: LazyLock<Provider> = LazyLock::new(|| {
-        file_path()
-            .and_then(|path| first_provider(&path).ok())
-            .unwrap_or_else(|| {
-                parse_first_provider(BUNDLED_FILE).expect("bundled providers.json parses")
-            })
-    });
-    &ACTIVE
+    Account::active().provider()
 }
 
 /// The API-key variables of every provider in the user's file and the bundled
@@ -411,7 +608,8 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn provider_for(server: &MockServer) -> Provider {
-        let mut provider = parse_first_provider(BUNDLED_FILE).unwrap();
+        let mut provider = Account::default_bundled().provider().clone();
+        provider.env_keys.base_url = None;
         provider.base_url = server.uri();
         provider
     }
@@ -420,6 +618,146 @@ mod tests {
         let path = dir.path().join(PROVIDERS_FILE);
         std::fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn extra_bundled_provider_needs_only_a_json_entry() {
+        let config = serde_json::json!({"providers": [
+            {"id": "first", "base_url": "https://first.invalid", "reasoning_efforts": []},
+            {"id": "second", "base_url": "https://second.invalid", "reasoning_efforts": []},
+            {
+                "id": "example",
+                "base_url": "https://api.example.com/v1",
+                "reasoning_efforts": ["high"],
+                "env_keys": {"api_key": "EXAMPLE_API_KEY"},
+                "login": {"method": "api_key", "api_key_url": "https://example.com/keys"},
+                "model_list": {"method": "models_api", "required": true}
+            }
+        ]});
+        let file = ProvidersFile::bundled(&config.to_string()).unwrap();
+        let provider = &file.providers[file.index_for("example").unwrap()];
+        assert_eq!(provider.display_name(), "example");
+        assert_eq!(provider.credential_key.as_deref(), Some("api_key_example"));
+        assert_eq!(provider.api_key_env(), Some("EXAMPLE_API_KEY"));
+        assert_eq!(provider.api_key_url(), Some("https://example.com/keys"));
+        assert!(provider.requires_model_discovery());
+        assert!(provider.sakana_console_url().is_none());
+        let default = &file.providers[0];
+        assert!(!default.requires_model_discovery());
+        assert!(default.api_key_url().is_none());
+    }
+
+    #[test]
+    fn bundled_accounts_reject_ambiguous_ids_and_credentials() {
+        assert!(ProvidersFile::bundled(r#"{"providers":[]}"#).is_err());
+        for (id, key) in [
+            ("a", "other_key"),
+            ("b", "api_key_a"),
+            ("custom", "other_key"),
+            ("../bad", "other_key"),
+            ("b", "bad/key"),
+        ] {
+            let config = serde_json::json!({"providers": [
+                {"id": "a", "base_url": "https://a.invalid", "reasoning_efforts": []},
+                {"id": id, "base_url": "https://b.invalid", "reasoning_efforts": [],
+                 "credential_key": key}
+            ]});
+            assert!(
+                ProvidersFile::bundled(&config.to_string()).is_err(),
+                "{config}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "keychain"))]
+    #[test]
+    fn startup_and_credentials_are_scoped_by_account() {
+        // Isolate the startup OnceLock, environment and file vault from other tests.
+        const CASE: &str = "SAKANACODE_TEST_ACCOUNT_CASE";
+        const CODE_ID: &str = "sakana";
+        const PLATFORM_ID: &str = "sakana-platform";
+        let Ok(case) = std::env::var(CASE) else {
+            for case in ["default", "custom", CODE_ID, PLATFORM_ID] {
+                let home = tempfile::tempdir().unwrap();
+                if case != "default" {
+                    write(
+                        &home,
+                        r#"{"providers":[{"id":"sakana-platform","base_url":"https://custom.invalid","reasoning_efforts":[],"credential_key":"api_key_sakana_platform"}]}"#,
+                    );
+                }
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env_clear()
+                    .env(CASE, case)
+                    .env("SAKANA_HOME", home.path())
+                    .env("SAKANA_BASE_URL", "https://code.invalid")
+                    .env("SAKANA_API_KEY", "code-env");
+                if case == PLATFORM_ID {
+                    child.env("SAKANA_PLATFORM_API_KEY", " platform-env ");
+                }
+                let output = child.output().unwrap();
+                assert!(output.status.success(), "{case}: {output:?}");
+                let vault = home.path().join(crate::constants::path::CREDENTIALS_FILE);
+                assert!(vault.is_file(), "{case}: child did not exercise the vault");
+            }
+            return;
+        };
+
+        let code = Account::default_bundled();
+        let platform = Account::by_id(PLATFORM_ID).unwrap();
+        let (selection, expected) = match case.as_str() {
+            "default" => (None, code),
+            "custom" => (None, Account::Custom),
+            CODE_ID => (Some(CODE_ID), code),
+            PLATFORM_ID => (Some(PLATFORM_ID), platform),
+            _ => panic!("unexpected account case"),
+        };
+        assert!(select_bundled("unknown").is_err());
+        if let Some(id) = selection {
+            select_bundled(id).unwrap();
+        }
+        assert_eq!(Account::active(), expected);
+        assert_eq!(selected_id(), selection);
+        assert!(select_bundled(PLATFORM_ID).is_err());
+        assert_eq!(code.provider().resolved_base_url(), "https://code.invalid");
+        assert_eq!(
+            platform.provider().resolved_base_url(),
+            "https://api.platform.sakana.ai/v1"
+        );
+
+        code.store_api_key("individual").unwrap();
+        assert_eq!(code.api_key().as_deref(), Some("code-env"));
+        assert_eq!(
+            credentials::get("system", "api_key").as_deref(),
+            Some("individual")
+        );
+        if expected == Account::Custom {
+            assert_eq!(active().base_url, "https://custom.invalid");
+            assert_eq!(expected.bundled_id(), None);
+            assert_eq!(expected.api_key().as_deref(), Some("individual"));
+        }
+        let platform_env = (expected == platform).then_some("platform-env");
+        assert_eq!(platform.api_key().as_deref(), platform_env);
+        platform.store_api_key("workspace").unwrap();
+        assert_eq!(
+            credentials::get("system", "api_key_sakana_platform").as_deref(),
+            Some("workspace")
+        );
+        assert_eq!(
+            platform.api_key().as_deref(),
+            platform_env.or(Some("workspace"))
+        );
+        assert_eq!(Account::active(), expected);
+        credentials::store_api_key("replacement").unwrap();
+        assert_eq!(credentials::load_api_key().as_deref(), Some("replacement"));
+        assert!(credentials::delete_api_key().unwrap());
+        assert_eq!(expected.load_api_key(), None);
+        if expected == platform {
+            assert_eq!(code.load_api_key().as_deref(), Some("individual"));
+        } else {
+            assert_eq!(platform.load_api_key().as_deref(), Some("workspace"));
+        }
     }
 
     #[test]
@@ -432,7 +770,12 @@ mod tests {
             {"id": "c", "base_url": "https://c.invalid", "reasoning_efforts": []}
         ]}"#;
         assert_eq!(api_key_envs_in(listed), ["A_API_KEY", "B_API_KEY"]);
-        assert_eq!(api_key_envs_in(BUNDLED_FILE), ["SAKANA_API_KEY"]);
+        let bundled = api_key_envs_in(BUNDLED_FILE);
+        for account in Account::bundled() {
+            if let Some(key) = account.provider().api_key_env() {
+                assert!(bundled.iter().any(|name| name == key));
+            }
+        }
         assert!(api_key_envs_in("{ not json").is_empty());
     }
 
@@ -515,6 +858,47 @@ mod tests {
             with_sakana_login.sakana_console_url().as_deref(),
             Some("https://console.example.test")
         );
+    }
+
+    #[tokio::test]
+    async fn platform_lists_workspace_ids_without_code_overrides_or_fallbacks() {
+        let server = MockServer::start().await;
+        let mut platform = Account::by_id("sakana-platform")
+            .unwrap()
+            .provider()
+            .clone();
+        assert_eq!(platform.env_keys.base_url, None);
+        platform.base_url = format!("{}/v1", server.uri());
+        for (key, response) in [
+            (
+                "workspace",
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{"id": "workspace/model"}, {"id": "fugu"}]
+                })),
+            ),
+            (
+                "empty",
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})),
+            ),
+            ("denied", ResponseTemplate::new(403)),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .and(header("authorization", format!("Bearer {key}")))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let models = platform.list_models("workspace").await.unwrap();
+        let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["workspace/model", "fugu"]);
+        assert!(platform.list_models("empty").await.unwrap().is_empty());
+        assert!(matches!(
+            platform.list_models("denied").await,
+            Err(LlmError::Http { status: 403, .. })
+        ));
     }
 
     #[tokio::test]

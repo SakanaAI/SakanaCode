@@ -21,7 +21,8 @@ pub async fn run(
     client: &ClientSettings,
     engine: Option<&str>,
 ) -> Result<()> {
-    let base = providers::active().resolved_base_url();
+    let provider = client.account.provider();
+    let base = provider.resolved_base_url();
     let ClientSettings {
         model,
         effort,
@@ -29,10 +30,11 @@ pub async fn run(
         ..
     } = client;
 
-    // Mirror `Client::from_env`'s key resolution: SAKANA_API_KEY first, then the
-    // key stored by `login`.
-    let has_env_key = providers::active().api_key_from_env().is_some();
-    let has_key = has_env_key || sakanacode_core::credentials::load_api_key().is_some();
+    let login = providers::selected_id()
+        .map(|id| format!("sakana --provider {id} login"))
+        .unwrap_or_else(|| "sakana login".to_string());
+    let has_env_key = provider.api_key_from_env().is_some();
+    let has_key = has_env_key || client.account.load_api_key().is_some();
     let in_git = cwd.ancestors().any(|p| p.join(".git").exists());
 
     // Stop writing after the first error, but finish the preflight checks
@@ -50,10 +52,20 @@ pub async fn run(
     report!("  version    {}", crate::update::VERSION);
     report!("  install    {}", crate::update::describe());
     report!("  cwd        {}", cwd.display());
+    report!("  provider   {}", provider.id);
     report!("  base url   {base}");
-    report!("  model      {model}");
-    report!("  effort     {}", effort.as_deref().unwrap_or("none"));
+    if provider.requires_model_discovery() && !client.model_named {
+        report!("  model      selected from /models at startup");
+        report!(
+            "  effort     {}",
+            effort.as_deref().unwrap_or("model default")
+        );
+    } else {
+        report!("  model      {model}");
+        report!("  effort     {}", effort.as_deref().unwrap_or("none"));
+    }
     report!("  web search {}", if *web_search { "on" } else { "off" });
+    let missing = format!("MISSING — run `{login}`");
     report!(
         "  api key    {}",
         if has_key {
@@ -63,7 +75,7 @@ pub async fn run(
                 "found (login)"
             }
         } else {
-            "MISSING — run `sakana login`"
+            &missing
         }
     );
     // The same resolution a run performs, so doctor gates on it too.
@@ -117,6 +129,6 @@ pub async fn run(
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => (),
         result => result?,
     }
-    anyhow::ensure!(has_key, "no API key configured (run `sakana login`)");
+    anyhow::ensure!(has_key, "no API key configured (run `{login}`)");
     engine_check.map(drop)
 }

@@ -1,11 +1,13 @@
-//! The sign-in screen: shown when the CLI starts without an API key, and
-//! by `/login`.
+//! Sign in at launch, from `/login`, or for another provider in `/model`.
 //!
-//! Three screens: pick a method, wait for the browser round-trip, or paste
-//! a key. Key events fold into the pure [`Onboarding`] state machine, which
+//! Key events fold into the [`Onboarding`] state machine, which
 //! answers with an [`Action`]; the [`run`] loop performs the IO — loopback
-//! bind, browser open, abortable wait, key store. That split keeps
+//! bind, browser open, abortable wait, validation and storage. That split keeps
 //! every transition testable without a terminal or a stored key.
+
+use std::borrow::Cow;
+use std::future::Future;
+use std::pin::Pin;
 
 use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Modifier, Style};
@@ -14,8 +16,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use sakanacode_core::credentials::KeyStore;
 use sakanacode_core::login;
+use sakanacode_core::providers::{Account, Provider};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 use super::banner;
 use super::fish;
@@ -25,11 +27,55 @@ use super::theme;
 use super::ui;
 use crate::promotion_credit::PromotionCredit;
 
+/// The command that opened the sign-in screen.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Entry {
+    /// Startup uses the configured provider, including when retrying a key.
+    Launch(Account),
+    /// `/login` offers the main sign-in methods for any bundled account.
+    Login(Account),
+    /// `/model` has already selected a specific provider.
+    Provider(Account),
+}
+
+impl Entry {
+    fn initial(self) -> Account {
+        match self {
+            Self::Login(account) if account != Account::Custom => Account::default_bundled(),
+            Self::Launch(account) | Self::Login(account) | Self::Provider(account) => account,
+        }
+    }
+}
+
+/// The provider's position in the sign-in menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Menu {
+    Direct,
+    Main,
+    Additional,
+}
+
 /// The screen being shown.
 enum Screen {
     Pick { selected: usize },
+    More { selected: usize },
     Browser { url: String },
     Manual { input: String },
+    Existing,
+    EnvOverride,
+    Checking { existing: bool },
+}
+
+impl Screen {
+    fn first(has_browser_login: bool) -> Self {
+        if has_browser_login {
+            Self::Pick { selected: 0 }
+        } else {
+            Self::Manual {
+                input: String::new(),
+            }
+        }
+    }
 }
 
 /// IO a transition asks [`run`] to perform.
@@ -37,48 +83,105 @@ enum Screen {
 enum Action {
     /// Bind the loopback, open the browser, start the wait.
     StartBrowser,
-    /// Abort the in-flight browser wait (the user went back).
-    CancelBrowser,
-    /// Persist this key and finish.
+    /// Cancel the pending browser callback or model discovery.
+    CancelWait,
+    OpenProvider(Account),
+    BackToProviders,
+    UseExisting,
+    /// Check this key before saving it.
     StoreKey {
         key: String,
         promotion_credit: Option<PromotionCredit>,
     },
+    SignedIn(SignedIn),
     /// Leave without signing in.
     Quit,
 }
 
-/// A completed sign-in: where the key was stored, and the credit granted on
-/// it (browser sign-in only).
-#[derive(Clone, Debug)]
+/// A completed sign-in and the models offered by the verified key.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedIn {
-    pub store: KeyStore,
+    pub account: Account,
+    /// Absent when the user continued with an existing key.
+    pub store: Option<KeyStore>,
+    pub models: Option<Vec<String>>,
     pub promotion_credit: Option<PromotionCredit>,
 }
 
 /// The onboarding state machine: current screen plus a sticky error line.
-struct Onboarding {
+struct Onboarding<'a> {
     screen: Screen,
+    provider: &'a Provider,
+    console: Option<Cow<'a, str>>,
+    key_url: Option<String>,
     error: Option<String>,
     /// The drifting fish's position; cruised by the run loop's tick.
     swim: fish::Swim,
     /// Last rendered width; sizes the fish's roam on the next tick.
     last_width: u16,
-    /// Where the screen was opened from: Esc on the picker ends the app at
+    /// Where the screen was opened from: Esc on the first screen ends the app at
     /// launch (`quit`) and returns to the chat from `/login` (`cancel`).
     context: Context,
+    menu: Menu,
 }
 
 // ── transitions ──
 
-impl Onboarding {
-    fn new(context: Context) -> Self {
+impl<'a> Onboarding<'a> {
+    fn new(context: Context, provider: &'a Provider) -> Self {
+        let console = provider.sakana_console_url();
+        let key_url = provider
+            .api_key_url()
+            .map(str::to_owned)
+            .or_else(|| console.as_ref().map(|url| format!("{url}/api-keys")));
         Self {
-            screen: Screen::Pick { selected: 0 },
+            screen: Screen::first(console.is_some()),
+            provider,
+            console,
+            key_url,
             error: None,
             swim: fish::Swim::default(),
             last_width: 80,
             context,
+            menu: Menu::Direct,
+        }
+    }
+
+    fn menu_for(entry: Entry, account: Account) -> Onboarding<'static> {
+        let context = match entry {
+            Entry::Launch(_) => Context::Launch,
+            Entry::Login(_) | Entry::Provider(_) => Context::InSession,
+        };
+        let mut ob = Onboarding::new(context, account.provider());
+        if !matches!(entry, Entry::Provider(_)) && account != Account::Custom {
+            if account != Account::default_bundled() {
+                ob.menu = Menu::Additional;
+            } else if ob.console.is_some() && additional_providers().next().is_some() {
+                ob.menu = Menu::Main;
+            }
+        }
+        ob
+    }
+
+    fn for_account(entry: Entry, account: Account, error: Option<String>) -> Onboarding<'static> {
+        let mut ob = Self::menu_for(entry, account);
+        if let Some(error) = error {
+            ob.fail(error);
+        } else if ob.context == Context::Launch && account.api_key().is_some() {
+            ob.screen = Screen::Existing;
+        } else if ob.console.is_none() && ob.provider.api_key_from_env().is_some() {
+            ob.screen = Screen::EnvOverride;
+        } else if ob.console.is_some() && crate::browser_unavailable() {
+            ob.screen = Screen::Pick { selected: 1 };
+        }
+        ob
+    }
+
+    fn leave(&self) -> Action {
+        if self.menu == Menu::Additional {
+            Action::BackToProviders
+        } else {
+            Action::Quit
         }
     }
 
@@ -88,10 +191,16 @@ impl Onboarding {
         self.screen = Screen::Browser { url };
     }
 
-    /// Report a failed step and return to the picker.
+    /// Report a failed step and return to the first screen.
     fn fail(&mut self, message: String) {
         self.error = Some(message);
-        self.screen = Screen::Pick { selected: 0 };
+        self.screen = if self.provider.api_key_from_env().is_some()
+            && (self.console.is_none() || self.context == Context::Launch)
+        {
+            Screen::EnvOverride
+        } else {
+            Screen::first(self.console.is_some())
+        };
     }
 
     fn on_term_event(&mut self, ev: CtEvent) -> Option<Action> {
@@ -114,16 +223,18 @@ impl Onboarding {
             return Some(Action::Quit);
         }
         match &mut self.screen {
+            Screen::Existing | Screen::EnvOverride if key.code == KeyCode::Esc => {
+                Some(self.leave())
+            }
+            Screen::Existing if key.code == KeyCode::Enter => Some(Action::UseExisting),
+            Screen::Existing | Screen::EnvOverride => None,
             Screen::Pick { selected } => match key.code {
-                KeyCode::Up | KeyCode::Down => {
-                    *selected = 1 - *selected;
-                    None
-                }
-                KeyCode::Char(c @ ('1' | '2')) => {
-                    *selected = c as usize - '1' as usize;
-                    None
-                }
                 KeyCode::Enter if *selected == 0 => Some(Action::StartBrowser),
+                KeyCode::Enter if *selected == 2 => {
+                    self.error = None;
+                    self.screen = Screen::More { selected: 0 };
+                    None
+                }
                 KeyCode::Enter => {
                     self.error = None;
                     self.screen = Screen::Manual {
@@ -131,14 +242,35 @@ impl Onboarding {
                     };
                     None
                 }
-                KeyCode::Esc => Some(Action::Quit),
-                _ => None,
+                KeyCode::Esc => Some(self.leave()),
+                code => {
+                    let count = if self.menu == Menu::Main { 3 } else { 2 };
+                    navigate(selected, count, code);
+                    None
+                }
             },
-            Screen::Browser { .. } => match key.code {
+            Screen::More { selected } => match key.code {
+                KeyCode::Enter => additional_providers()
+                    .nth(*selected)
+                    .map(Action::OpenProvider),
+                KeyCode::Esc => {
+                    self.screen = Screen::Pick { selected: 2 };
+                    None
+                }
+                code => {
+                    navigate(selected, additional_providers().count(), code);
+                    None
+                }
+            },
+            Screen::Browser { .. } | Screen::Checking { .. } => match key.code {
                 KeyCode::Esc => {
                     self.error = None;
-                    self.screen = Screen::Pick { selected: 0 };
-                    Some(Action::CancelBrowser)
+                    self.screen = if matches!(self.screen, Screen::Checking { existing: true }) {
+                        Screen::Existing
+                    } else {
+                        Screen::first(self.console.is_some())
+                    };
+                    Some(Action::CancelWait)
                 }
                 _ => None,
             },
@@ -159,6 +291,7 @@ impl Onboarding {
                     input.pop();
                     None
                 }
+                KeyCode::Esc if self.console.is_none() => Some(self.leave()),
                 KeyCode::Esc => {
                     self.error = None;
                     self.screen = Screen::Pick { selected: 0 };
@@ -174,39 +307,124 @@ impl Onboarding {
     }
 }
 
+fn additional_providers() -> impl Iterator<Item = Account> {
+    Account::bundled().skip(1)
+}
+
+fn navigate(selected: &mut usize, count: usize, code: KeyCode) {
+    match code {
+        KeyCode::Up => *selected = (*selected + count - 1) % count,
+        KeyCode::Down => *selected = (*selected + 1) % count,
+        KeyCode::Char(c @ '1'..='9') => {
+            let index = c as usize - '1' as usize;
+            if index < count {
+                *selected = index;
+            }
+        }
+        _ => {}
+    }
+}
+
 // ── render ──
 
-impl Onboarding {
+impl Onboarding<'_> {
     fn render(&mut self, f: &mut Frame) {
         self.last_width = f.area().width;
-        // Mirrors the chat banner's shape — fish, wordmark, tagline — so
-        // the first screen and the chat read as one brand; the fish is the
-        // same live one the chat swims, so the hand-off feels continuous.
-        let mut lines = vec![
+        let name = self.provider.display_name();
+        let mut lines = vec![heading("  Sign in to Sakana Code")];
+        match &self.screen {
+            Screen::More { .. } => lines.extend([blank(), heading("  More sign-in options")]),
+            Screen::Existing | Screen::EnvOverride | Screen::Checking { .. } => {
+                lines.push(line(&format!("  {name}"), theme::muted()));
+            }
+            Screen::Manual { .. } if self.menu == Menu::Additional => {}
+            _ => {
+                let hint = match (&self.console, self.provider.api_key_env()) {
+                    (Some(_), _) => {
+                        "  Sakana Code talks to the model with your Sakana AI API key".to_owned()
+                    }
+                    (None, Some(env)) => format!("  Set {env} or paste a key below."),
+                    (None, None) => {
+                        format!("  Sakana Code talks to the model with your {name} API key")
+                    }
+                };
+                lines.push(line(&hint, theme::muted()));
+            }
+        }
+        lines.push(blank());
+        match &self.screen {
+            Screen::Existing => {
+                let source = self
+                    .provider
+                    .api_key_from_env()
+                    .and_then(|_| self.provider.api_key_env())
+                    .unwrap_or("your saved key");
+                lines.push(heading(&format!("  Continue with {source}?")));
+                lines.push(blank());
+                lines.extend(ui::hints(
+                    &[("enter", "continue"), ("esc", self.leave_label())],
+                    self.last_width as usize,
+                ));
+            }
+            Screen::EnvOverride => {
+                let env = self
+                    .provider
+                    .api_key_env()
+                    .expect("environment override has a name");
+                lines.push(line(
+                    &format!("  {env} overrides your saved key."),
+                    theme::ink(),
+                ));
+                lines.push(line(
+                    &format!("  Run `unset {env}` and restart to sign in."),
+                    theme::muted(),
+                ));
+                lines.push(blank());
+                lines.extend(ui::hints(
+                    &[("esc", self.leave_label())],
+                    self.last_width as usize,
+                ));
+                self.error_line(&mut lines);
+            }
+            Screen::Checking { .. } => {
+                lines.push(line("  Checking API key…  ·  esc back", theme::muted()));
+            }
+            Screen::Pick { selected } => self.pick_lines(*selected, &mut lines),
+            Screen::More { selected } => self.more_lines(*selected, &mut lines),
+            Screen::Browser { url } => browser_lines(url, &mut lines),
+            Screen::Manual { input } => self.manual_lines(input, &mut lines),
+        }
+        // In a short split, keep every choice, hint and error above the fold.
+        let height = usize::from(f.area().height);
+        let banner = [
             blank(),
             fish::line(&self.swim, self.last_width),
             blank(),
             banner::wordmark(Some(crate::update::VERSION)),
             banner::tagline(),
             blank(),
-            heading("  Sign in to Sakana Code"),
-            line(
-                "  Sakana Code talks to the model with your Sakana AI API key",
-                theme::muted(),
-            ),
-            blank(),
         ];
-        match &self.screen {
-            Screen::Pick { selected } => self.pick_lines(*selected, &mut lines),
-            Screen::Browser { url } => browser_lines(url, &mut lines),
-            Screen::Manual { input } => self.manual_lines(input, &mut lines),
+        if lines.len() + banner.len() <= height {
+            lines.splice(..0, banner);
+        } else if lines.len() > height {
+            lines.retain(|line| line.width() > 0);
         }
         f.render_widget(Paragraph::new(lines), f.area());
     }
 
+    fn leave_label(&self) -> &'static str {
+        if self.menu == Menu::Additional {
+            return "back";
+        }
+        match self.context {
+            Context::Launch => "quit",
+            Context::InSession => "cancel",
+        }
+    }
+
     fn pick_lines(&self, selected: usize, lines: &mut Vec<Line>) {
-        let paste_desc = match sakanacode_core::providers::active().sakana_console_url() {
-            Some(console) => format!("Create one at {console}/api-keys"),
+        let paste_desc = match &self.key_url {
+            Some(url) => format!("Create one at {url}"),
             None => "Enter an API key for the current provider".to_string(),
         };
         let items = [
@@ -226,10 +444,11 @@ impl Onboarding {
             ]));
             lines.push(blank());
         }
-        let leave = match self.context {
-            Context::Launch => "quit",
-            Context::InSession => "cancel",
-        };
+        if self.menu == Menu::Main {
+            lines.push(pick_row(selected == 2, "3. More sign-in options…"));
+            lines.push(blank());
+        }
+        let leave = self.leave_label();
         lines.extend(ui::hints(
             &[("↑↓", "browse"), ("enter", "continue"), ("esc", leave)],
             self.last_width as usize,
@@ -237,23 +456,56 @@ impl Onboarding {
         self.error_line(lines);
     }
 
+    fn more_lines(&self, selected: usize, lines: &mut Vec<Line>) {
+        for (i, account) in additional_providers().enumerate() {
+            let provider = account.provider();
+            let name = provider.display_name();
+            let title = if provider.sakana_console_url().is_some() {
+                format!("Sign in with {name}")
+            } else {
+                format!("Use a key from {name}")
+            };
+            lines.push(pick_row(i == selected, &title));
+        }
+        lines.push(blank());
+        let mut hints = vec![("enter", "continue"), ("esc", "back")];
+        if additional_providers().nth(1).is_some() {
+            hints.insert(0, ("↑↓", "browse"));
+        }
+        lines.extend(ui::hints(&hints, self.last_width as usize));
+    }
+
     fn manual_lines(&self, input: &str, lines: &mut Vec<Line>) {
-        lines.push(heading("  Paste your API key"));
-        if let Some(console) = sakanacode_core::providers::active().sakana_console_url() {
-            lines.push(line(
-                &format!("  Create one at {console}/api-keys"),
-                theme::dim(),
-            ));
+        let esc = if self.console.is_none() {
+            lines.push(heading(&format!(
+                "  Paste an API key for {}",
+                self.provider.display_name()
+            )));
+            self.leave_label()
+        } else {
+            lines.push(heading("  Paste your API key"));
+            "back"
+        };
+        if let Some(url) = &self.key_url {
+            lines.push(line(&format!("  Create one at {url}"), theme::dim()));
         }
         lines.push(blank());
         lines.push(Line::from(vec![
             Span::styled("  › ", link()),
-            Span::styled(input.to_owned(), Style::default().fg(theme::ink())),
+            Span::styled(
+                "•".repeat(
+                    input
+                        .chars()
+                        .count()
+                        .min(self.last_width.saturating_sub(5) as usize),
+                ),
+                Style::default().fg(theme::ink()),
+            ),
             Span::styled("▌", link()),
         ]));
         lines.push(blank());
         lines.extend(ui::hints(
-            &[("enter", "save"), ("esc", "back")],
+            &[("enter", "save"), ("esc", esc)],
             self.last_width as usize,
         ));
         self.error_line(lines);
@@ -321,29 +573,48 @@ fn link() -> Style {
 
 // ── run loop ──
 
-/// Run the onboarding screen until a key is stored or the user leaves.
+async fn sign_in(
+    account: Account,
+    new_key: Option<String>,
+    promotion_credit: Option<PromotionCredit>,
+) -> anyhow::Result<Action> {
+    let key = match new_key.as_ref() {
+        Some(key) => Cow::Borrowed(key.as_str()),
+        None => Cow::Owned(
+            account
+                .api_key()
+                .ok_or_else(|| anyhow::anyhow!("No saved API key"))?,
+        ),
+    };
+    let models = crate::spawn::validate_login(account, &key).await?;
+    let store = new_key
+        .as_ref()
+        .map(|key| account.store_api_key(key))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("Could not save the key: {e:#}"))?;
+    Ok(Action::SignedIn(SignedIn {
+        account,
+        store,
+        models,
+        promotion_credit,
+    }))
+}
+
+/// Prompt for sign-in, returning `None` if the user cancels.
 ///
-/// Returns the completed sign-in, or `None` when the user quit. Performs
-/// the IO the state machine requests; the browser wait runs as an abortable
-/// task so Esc can cancel it without blocking the screen. `context` says
-/// whether leaving ends the app (launch) or returns to the chat (`/login`).
-pub async fn run(
+/// Launch and `/login` offer additional providers. A sign-in from
+/// `/model` stays on the selected provider.
+pub(super) async fn run(
     guard: &mut TerminalGuard,
     term_rx: &mut mpsc::UnboundedReceiver<CtEvent>,
-    context: Context,
+    entry: Entry,
+    initial_error: Option<String>,
 ) -> anyhow::Result<Option<SignedIn>> {
-    let mut ob = Onboarding::new(context);
-    if crate::browser_unavailable()
-        || sakanacode_core::providers::active()
-            .sakana_console_url()
-            .is_none()
-    {
-        // Preselect paste-a-key: the browser round-trip cannot reach this host
-        // or the active provider has no browser sign-in flow.
-        ob.screen = Screen::Pick { selected: 1 };
-    }
-    let mut wait: Option<JoinHandle<anyhow::Result<login::BrowserCallback>>> = None;
-    // Same cadence as the chat's animation; only the fish moves on a tick.
+    let mut account = entry.initial();
+    let mut ob = Onboarding::for_account(entry, account, initial_error.clone());
+    // Dropping the future closes the loopback listener or cancels validation.
+    type Pending = Pin<Box<dyn Future<Output = anyhow::Result<Action>> + Send>>;
+    let mut wait: Option<Pending> = None;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(90));
     loop {
         guard.draw(|f| ob.render(f))?;
@@ -351,7 +622,7 @@ pub async fn run(
         let action = tokio::select! {
             maybe_ev = term_rx.recv() => match maybe_ev {
                 Some(ev) => ob.on_term_event(ev),
-                None => return Ok(None), // input thread ended
+                None => return Ok(None),
             },
             _ = tick.tick() => {
                 ob.swim.tick(true, fish::roam_bound(ob.last_width));
@@ -362,59 +633,68 @@ pub async fn run(
             {
                 wait = None;
                 match res {
-                    Ok(Ok(callback)) => Some(Action::StoreKey {
-                        key: callback.api_key,
-                        promotion_credit: PromotionCredit::from_callback(&callback.extra),
-                    }),
-                    Ok(Err(e)) => {
-                        ob.fail(format!("Sign-in failed: {e:#}"));
+                    Ok(action) => Some(action),
+                    Err(error) => {
+                        ob.fail(error.to_string());
                         None
                     }
-                    Err(_) => None, // aborted: the user already went back
                 }
             }
         };
 
         match action {
-            Some(Action::StartBrowser) => {
-                match sakanacode_core::providers::active().sakana_console_url() {
-                    Some(console) => match login::BrowserLogin::start(&console).await {
-                        Ok(login) => {
-                            login::open_browser(&login.url);
-                            ob.browser(login.url.clone());
-                            wait = Some(tokio::spawn(login.finish()));
-                        }
-                        Err(e) => ob.fail(format!("Could not start sign-in: {e:#}")),
-                    },
-                    None => ob.fail(format!(
-                        "Could not start sign-in: {}",
-                        login::LoginError::ProviderNotSupported
-                    )),
+            Some(Action::OpenProvider(next)) => {
+                account = next;
+                let error = initial_error.clone().filter(|_| account == entry.initial());
+                ob = Onboarding::for_account(entry, account, error);
+            }
+            Some(Action::BackToProviders) => {
+                let selected = additional_providers()
+                    .position(|a| a == account)
+                    .unwrap_or(0);
+                account = Account::default_bundled();
+                ob = Onboarding::for_account(entry, account, None);
+                if matches!(ob.screen, Screen::Pick { .. }) {
+                    ob.screen = Screen::More { selected };
                 }
             }
-            Some(Action::CancelBrowser) => {
-                if let Some(handle) = wait.take() {
-                    handle.abort();
-                }
+            Some(Action::StartBrowser) => match ob.console.as_deref() {
+                Some(console) => match login::BrowserLogin::start(console).await {
+                    Ok(login) => {
+                        login::open_browser(&login.url);
+                        ob.browser(login.url.clone());
+                        wait = Some(Box::pin(async move {
+                            let callback = login
+                                .finish()
+                                .await
+                                .map_err(|e| anyhow::anyhow!("Sign-in failed: {e:#}"))?;
+                            Ok(Action::StoreKey {
+                                key: callback.api_key,
+                                promotion_credit: PromotionCredit::from_callback(&callback.extra),
+                            })
+                        }));
+                    }
+                    Err(e) => ob.fail(format!("Could not start sign-in: {e:#}")),
+                },
+                None => ob.fail(format!(
+                    "Could not start sign-in: {}",
+                    login::LoginError::ProviderNotSupported
+                )),
+            },
+            Some(Action::CancelWait) => wait = None,
+            Some(Action::UseExisting) => {
+                ob.screen = Screen::Checking { existing: true };
+                wait = Some(Box::pin(sign_in(account, None, None)));
             }
             Some(Action::StoreKey {
                 key,
                 promotion_credit,
-            }) => match sakanacode_core::credentials::store_api_key(&key) {
-                Ok(store) => {
-                    return Ok(Some(SignedIn {
-                        store,
-                        promotion_credit,
-                    }))
-                }
-                Err(e) => ob.fail(format!("Could not save the key: {e:#}")),
-            },
-            Some(Action::Quit) => {
-                if let Some(handle) = wait.take() {
-                    handle.abort();
-                }
-                return Ok(None);
+            }) => {
+                ob.screen = Screen::Checking { existing: false };
+                wait = Some(Box::pin(sign_in(account, Some(key), promotion_credit)));
             }
+            Some(Action::SignedIn(result)) => return Ok(Some(result)),
+            Some(Action::Quit) => return Ok(None),
             None => {}
         }
     }
@@ -424,13 +704,144 @@ pub async fn run(
 mod tests {
     use super::*;
 
+    fn onboarding(context: Context) -> Onboarding<'static> {
+        Onboarding::new(context, Account::default_bundled().provider())
+    }
+
     fn k(code: KeyCode) -> CtEvent {
         CtEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     #[test]
+    fn more_sign_in_options_are_available_at_launch_and_from_login() {
+        let primary = Account::default_bundled();
+        let other = additional_providers().next().unwrap();
+        for entry in [
+            Entry::Launch(primary),
+            Entry::Login(primary),
+            Entry::Login(other),
+        ] {
+            assert_eq!(entry.initial(), primary);
+            let mut ob = Onboarding::menu_for(entry, primary);
+            let main = content(&mut ob);
+            assert!(main.contains("3. More sign-in options…"), "{main}");
+            assert!(!main.contains(other.provider().display_name()));
+            assert!(!main.contains("change provider"));
+            ob.on_term_event(k(KeyCode::Char('3')));
+            ob.on_term_event(k(KeyCode::Enter));
+            let submenu = content(&mut ob);
+            assert!(submenu.contains(&format!(
+                "Use a key from {}",
+                other.provider().display_name()
+            )));
+            assert!(!submenu.contains("console.sakana.ai/api-keys"));
+            assert_eq!(
+                ob.on_term_event(k(KeyCode::Enter)),
+                Some(Action::OpenProvider(other))
+            );
+            assert_eq!(ob.on_term_event(k(KeyCode::Esc)), None);
+            assert!(matches!(ob.screen, Screen::Pick { selected: 2 }));
+            ob.on_term_event(k(KeyCode::Down));
+            assert_eq!(
+                ob.on_term_event(k(KeyCode::Enter)),
+                Some(Action::StartBrowser)
+            );
+        }
+    }
+
+    #[test]
+    fn additional_key_entry_backs_out_without_submitting_or_changing_providers() {
+        let primary = Account::default_bundled();
+        let other = additional_providers().next().unwrap();
+        let mut ob = Onboarding::menu_for(Entry::Login(primary), other);
+        let prompt = content(&mut ob);
+        assert!(prompt.contains("Paste an API key for platform.sakana.ai"));
+        assert!(prompt.contains("https://platform.sakana.ai"));
+        assert!(!prompt.contains("console.sakana.ai"));
+        assert!(prompt.contains("esc back"));
+        ob.on_term_event(CtEvent::Paste("unsaved".into()));
+        assert_eq!(ob.on_term_event(k(KeyCode::Left)), None);
+        assert_eq!(
+            ob.on_term_event(k(KeyCode::Esc)),
+            Some(Action::BackToProviders)
+        );
+    }
+
+    #[test]
+    fn model_picker_sign_in_stays_on_the_requested_provider() {
+        for account in Account::bundled() {
+            let entry = Entry::Provider(account);
+            assert_eq!(entry.initial(), account);
+            let mut ob = Onboarding::menu_for(entry, account);
+            assert!(!content(&mut ob).contains("More sign-in options"));
+            ob.on_term_event(k(KeyCode::Char('3')));
+            assert_eq!(ob.on_term_event(k(KeyCode::Esc)), Some(Action::Quit));
+        }
+        assert_eq!(Entry::Login(Account::Custom).initial(), Account::Custom);
+    }
+
+    #[test]
+    fn checking_an_existing_key_can_be_cancelled_without_storing_it() {
+        let mut ob = onboarding(Context::Launch);
+        ob.screen = Screen::Existing;
+        assert_eq!(
+            ob.on_term_event(k(KeyCode::Enter)),
+            Some(Action::UseExisting)
+        );
+        ob.screen = Screen::Checking { existing: true };
+        assert_eq!(ob.on_term_event(k(KeyCode::Enter)), None);
+        assert_eq!(ob.on_term_event(k(KeyCode::Esc)), Some(Action::CancelWait));
+        assert!(matches!(ob.screen, Screen::Existing));
+    }
+
+    #[test]
+    fn rejected_key_clears_the_prompt_for_retry_and_never_renders_plaintext() {
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "id": "test", "base_url": "https://example.invalid", "reasoning_efforts": []
+        }))
+        .unwrap();
+        let mut ob = Onboarding::new(Context::Launch, &provider);
+        ob.menu = Menu::Additional;
+        ob.on_term_event(CtEvent::Paste("secret-key".into()));
+        assert!(!content(&mut ob).contains("secret-key"));
+        assert_eq!(ob.on_term_event(k(KeyCode::Right)), None);
+        ob.fail("Invalid API key".into());
+        assert!(matches!(&ob.screen, Screen::Manual { input } if input.is_empty()));
+        let rendered = content(&mut ob);
+        assert!(rendered.contains("Invalid API key") && rendered.contains("esc back"));
+        ob.on_term_event(CtEvent::Paste("replacement".into()));
+        assert_eq!(
+            ob.on_term_event(k(KeyCode::Enter)),
+            Some(Action::StoreKey {
+                key: "replacement".into(),
+                promotion_credit: None,
+            })
+        );
+    }
+
+    #[test]
+    fn rejected_environment_override_explains_how_to_unset_and_allows_switching() {
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "id": "test", "base_url": "https://example.invalid", "reasoning_efforts": [],
+            "env_keys": {"api_key": "EXAMPLE_TEST_KEY"}
+        }))
+        .unwrap();
+        let mut ob = Onboarding::new(Context::Launch, &provider);
+        ob.menu = Menu::Additional;
+        ob.error = Some("Rejected".into());
+        ob.screen = Screen::EnvOverride;
+        let rendered = content(&mut ob);
+        assert!(rendered.contains("unset EXAMPLE_TEST_KEY") && rendered.contains("Rejected"));
+        assert_eq!(ob.on_term_event(k(KeyCode::Enter)), None);
+        assert_eq!(
+            ob.on_term_event(k(KeyCode::Esc)),
+            Some(Action::BackToProviders)
+        );
+    }
+
+    #[test]
     fn picker_confirms_browser_and_switches_to_manual() {
-        let mut ob = Onboarding::new(Context::Launch);
+        let mut ob = onboarding(Context::Launch);
         assert_eq!(
             ob.on_term_event(k(KeyCode::Enter)),
             Some(Action::StartBrowser)
@@ -443,7 +854,7 @@ mod tests {
 
     #[test]
     fn manual_edits_pastes_and_saves_the_trimmed_key() {
-        let mut ob = Onboarding::new(Context::Launch);
+        let mut ob = onboarding(Context::Launch);
         ob.on_term_event(k(KeyCode::Char('2')));
         ob.on_term_event(k(KeyCode::Enter));
         // Empty submit: an error, no action.
@@ -463,15 +874,12 @@ mod tests {
 
     #[test]
     fn esc_quits_the_picker_but_backs_out_of_the_other_screens() {
-        let mut ob = Onboarding::new(Context::Launch);
+        let mut ob = onboarding(Context::Launch);
         assert_eq!(ob.on_term_event(k(KeyCode::Esc)), Some(Action::Quit));
 
-        let mut ob = Onboarding::new(Context::Launch);
+        let mut ob = onboarding(Context::Launch);
         ob.browser("http://x".to_string());
-        assert_eq!(
-            ob.on_term_event(k(KeyCode::Esc)),
-            Some(Action::CancelBrowser)
-        );
+        assert_eq!(ob.on_term_event(k(KeyCode::Esc)), Some(Action::CancelWait));
         assert!(matches!(ob.screen, Screen::Pick { .. }));
 
         ob.on_term_event(k(KeyCode::Char('2')));
@@ -483,33 +891,49 @@ mod tests {
     #[test]
     fn ctrl_c_quits_from_any_screen() {
         let ctrl_c = CtEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        let mut ob = Onboarding::new(Context::Launch);
+        let mut ob = onboarding(Context::Launch);
         assert_eq!(ob.on_term_event(ctrl_c.clone()), Some(Action::Quit));
         ob.browser("http://x".to_string());
         assert_eq!(ob.on_term_event(ctrl_c.clone()), Some(Action::Quit));
     }
 
-    /// Each screen renders its key facts (smoke-level, via TestBackend).
-    #[test]
-    fn screens_render_their_essentials() {
+    fn content(ob: &mut Onboarding<'_>) -> String {
+        content_at_height(ob, 24)
+    }
+
+    fn content_at_height(ob: &mut Onboarding<'_>, height: u16) -> String {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
-        let content = |ob: &mut Onboarding| {
-            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-            term.draw(|f| ob.render(f)).unwrap();
-            let buf = term.backend().buffer().clone();
-            let mut out = String::new();
-            for y in 0..24 {
-                for x in 0..80 {
-                    out.push_str(buf[(x, y)].symbol());
-                }
-                out.push('\n');
+        let mut term = Terminal::new(TestBackend::new(80, height)).unwrap();
+        term.draw(|f| ob.render(f)).unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..80 {
+                out.push_str(buf[(x, y)].symbol());
             }
-            out
-        };
+            out.push('\n');
+        }
+        out
+    }
 
-        let mut ob = Onboarding::new(Context::Launch);
+    #[test]
+    fn short_terminals_keep_the_third_choice_and_keyboard_hints() {
+        let account = Account::default_bundled();
+        let mut ob = Onboarding::menu_for(Entry::Login(account), account);
+        ob.on_term_event(k(KeyCode::Up));
+        for height in [8, 10, 16, 24] {
+            let screen = content_at_height(&mut ob, height);
+            assert!(screen.contains("><> 3. More sign-in options…"), "{screen}");
+            assert!(screen.contains("esc cancel"), "{screen}");
+        }
+    }
+
+    /// Each screen renders its key facts (smoke-level, via TestBackend).
+    #[test]
+    fn screens_render_their_essentials() {
+        let mut ob = onboarding(Context::Launch);
         let s = content(&mut ob);
         assert!(s.contains("Sign in to Sakana Code"));
         assert!(s.contains("><>"), "the drifting fish must be on screen");
@@ -525,7 +949,7 @@ mod tests {
         // Esc on the picker says what it does: quit at launch, cancel from
         // `/login` (where it returns to the chat).
         assert!(s.contains("esc quit") && !s.contains("esc cancel"), "{s}");
-        let mut from_login = Onboarding::new(Context::InSession);
+        let mut from_login = onboarding(Context::InSession);
         assert!(content(&mut from_login).contains("esc cancel"));
 
         ob.browser("http://console.test/cli-auth?port=1".to_string());
@@ -538,10 +962,48 @@ mod tests {
         assert!(s.contains("login failed: nope"));
     }
 
+    #[test]
+    fn manual_sign_in_uses_the_configured_provider_and_stays_manual_after_failure() {
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "id": "example",
+            "display_name": "Example Cloud",
+            "base_url": "https://example.invalid/v1",
+            "reasoning_efforts": [],
+            "env_keys": { "api_key": "EXAMPLE_TOKEN" },
+            "login": { "method": "api_key", "api_key_url": "https://example.invalid/tokens" }
+        }))
+        .unwrap();
+        let mut manual = Onboarding::new(Context::InSession, &provider);
+        let s = content(&mut manual);
+        assert!(s.contains("Paste an API key for Example Cloud"));
+        assert!(s.contains("https://example.invalid/tokens"));
+        assert!(s.contains("EXAMPLE_TOKEN"));
+        assert!(!s.contains("browser"));
+        assert!(s.contains("esc cancel"));
+        manual.fail("save failed".to_string());
+        assert!(matches!(manual.screen, Screen::Manual { .. }));
+        assert_eq!(manual.on_term_event(k(KeyCode::Esc)), Some(Action::Quit));
+    }
+
+    #[test]
+    fn manual_sign_in_without_optional_metadata_only_asks_for_a_key() {
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "id": "local",
+            "base_url": "http://localhost:9999",
+            "reasoning_efforts": []
+        }))
+        .unwrap();
+        let mut manual = Onboarding::new(Context::Launch, &provider);
+        let s = content(&mut manual);
+        assert!(s.contains("Paste an API key for local"));
+        assert!(s.contains("esc quit"));
+        assert!(!s.contains("Create one at") && !s.contains("browser") && !s.contains("Set "));
+    }
+
     /// The selected item's description is ink; the other one's is dim.
     #[test]
     fn the_selected_items_description_is_ink() {
-        let ob = Onboarding::new(Context::Launch);
+        let ob = onboarding(Context::Launch);
         let desc_fg = |selected: usize, needle: &str| {
             let mut lines = Vec::new();
             ob.pick_lines(selected, &mut lines);
@@ -564,7 +1026,7 @@ mod tests {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
-        let mut ob = Onboarding::new(Context::Launch);
+        let mut ob = onboarding(Context::Launch);
         ob.browser("http://console.test/cli-auth".to_string());
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         term.draw(|f| ob.render(f)).unwrap();
@@ -593,21 +1055,14 @@ mod tests {
     /// Advancing the frame moves the fish: the header line differs.
     #[test]
     fn the_fish_drifts_across_frames() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
         let header = |ticks: u64| {
-            let mut ob = Onboarding::new(Context::Launch);
+            let mut ob = onboarding(Context::Launch);
             for _ in 0..ticks {
                 ob.swim.tick(true, fish::roam_bound(80));
             }
-            let mut term = Terminal::new(TestBackend::new(80, 8)).unwrap();
-            term.draw(|f| ob.render(f)).unwrap();
-            let buf = term.backend().buffer().clone();
-            (0..80)
-                .map(|x| buf[(x, 1)].symbol().to_owned())
-                .collect::<String>()
+            content(&mut ob).lines().nth(1).unwrap().to_owned()
         };
+        assert!(header(0).contains("><>"));
         assert_ne!(header(0), header(4), "the fish must move between ticks");
     }
 }

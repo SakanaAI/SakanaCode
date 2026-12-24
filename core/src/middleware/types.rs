@@ -68,8 +68,8 @@ impl ToolDefinitionSummary {
 
 impl ModelMetadata {
     /// Describe `id` with the active provider's catalog entry.
-    fn from_catalog(id: &str) -> Option<Self> {
-        let entry = crate::model_catalog::lookup(id)?;
+    fn from_catalog(client: &LlmClient, id: &str) -> Option<Self> {
+        let entry = crate::model_catalog::lookup_for(client.account(), id)?;
         Some(Self {
             id: id.to_owned(),
             context_window: entry.context_window.and_then(NonZeroU64::new),
@@ -89,7 +89,7 @@ impl MiddlewareContext {
         let model_id = client.model_id();
         self.active_model = model_id.map(str::to_owned);
         self.active_model_metadata = model_id.map(|id| {
-            ModelMetadata::from_catalog(id).unwrap_or_else(|| ModelMetadata {
+            ModelMetadata::from_catalog(client, id).unwrap_or_else(|| ModelMetadata {
                 id: id.to_owned(),
                 context_window: None,
                 is_representative: None,

@@ -19,6 +19,7 @@ Sakana Code（サカナコード）は、**macOS デスクトップアプリ（G
    - [デスクトップ版キーボードショートカット](#デスクトップ版キーボードショートカット)
 2. [対話型 CLI（`sakana` TUI）](#2-対話型-clisakana-tui)
    - [インストールと認証](#インストールと認証)
+   - [プロバイダーの選択](#プロバイダーの選択)
    - [セッションの開始と再開](#セッションの開始と再開)
    - [スラッシュコマンド](#スラッシュコマンド)
    - [CLI キーボードショートカット](#cli-キーボードショートカット)
@@ -128,12 +129,57 @@ curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh
 サインインと動作確認：
 
 ```sh
-sakana login             # ブラウザサインインを開く（SSH 接続時は手動貼り付けに自動フォールバック）
+sakana login             # ブラウザでサインイン（利用できない場合は API キーを手動入力）
 sakana login --manual    # ターミナル上で API キーを直接手動貼り付け
 sakana login --browser   # ブラウザサインインを強制
 sakana doctor            # 設定、認証状態、サンドボックス対応状況を確認
 sakana logout            # 保存されている API キーを削除
 ```
+
+### プロバイダーの選択
+
+`sakana` を起動するか、チャット中に `/login` を開きます。[console.sakana.ai](https://console.sakana.ai) では、ブラウザでサインインするか、API キーを貼り付けます。[platform.sakana.ai](https://platform.sakana.ai) を使う場合は、**3. More sign-in options…** → **Use a key from platform.sakana.ai** の順に選び、ワークスペースの API キーを貼り付けます。
+
+チャット中に別のプロバイダーを追加すると、モデル選択画面が開きます。`/model` を直接開き、各プロバイダーのサインイン項目から追加することもできます。モデルと推論エフォートを選ぶとすぐに切り替わり、同じチャットを続けられます。選択した設定は次回の起動時にも反映されます。後でチャットを再開するには、そのチャットで最後に選んだプロバイダーで `/resume` を開きます。
+
+**チャット履歴は次のプロンプトと一緒に切り替え先のプロバイダーに送信されます。** 履歴にはコードやツールの出力が含まれることがあります。それまでの履歴を共有したくない場合は、切り替える前に `/clear` を実行してください。
+
+今回の実行に限ってプロバイダーを指定するには `sakana --provider <ID>` を使います。たとえば `sakana --provider sakana-platform login` でサインインすると、そのプロバイダーが既定になります。`sakana logout` は現在のプロバイダーの保存済みキーを削除します。
+
+CLI は組み込みプロバイダーごとに API キー、モデル、推論エフォートを保存します。プロバイダーの API キーを環境変数で指定すると、保存済みのキーより優先され、サインアウト後も有効です。
+
+CLI は起動時に次の順で設定を確認し、最初に該当するプロバイダーを使用します。
+
+1. `--provider` オプション
+2. `~/.sakana/state-providers.json` に保存されたプロバイダーの選択
+3. `~/.sakana/config.toml` の `[runtime.client]` にある `provider` 設定
+4. ユーザーが作成した `~/.sakana/providers.json` の先頭のプロバイダー
+5. 既定の組み込みプロバイダー（`sakana`）
+
+オプションとグローバル設定で指定できるのは組み込みプロバイダーの ID のみです。未登録の ID を指定した場合や、使用する設定ファイルに不備がある場合は、起動時にエラーになります。`sakana doctor` で選択中のプロバイダーと接続先 URL を確認できます。
+
+互換性のため、カスタムプロバイダーは `sakana` と保存済みの API キーを共有します。モデル設定は別々に保存されます。カスタムプロバイダーの ID が組み込みプロバイダーと同じでも、`--provider` でその ID を指定すると組み込みの定義が使われます。
+
+<details>
+<summary>互換プロバイダーを追加してソースからビルドする場合</summary>
+
+[core/providers.json](../core/providers.json) の `providers` 配列の末尾に定義を追加し、CLI を再ビルドします。ID には英小文字、数字、ハイフン、アンダースコアを使用し、他の ID と重複しないようにします。`custom` は予約済みです。以下の URL は利用するプロバイダーに合わせて変更してください。
+
+```json
+{
+  "id": "example",
+  "display_name": "Example",
+  "base_url": "https://api.example.com/v1",
+  "reasoning_efforts": ["high"],
+  "env_keys": { "api_key": "EXAMPLE_API_KEY" },
+  "login": { "method": "api_key", "api_key_url": "https://example.com/keys" },
+  "model_list": { "method": "models_api", "required": true }
+}
+```
+
+`sakana --provider example` で起動します。`required` が有効な場合、CLI は最初のターンの前に `/models` からモデル一覧を取得し、指定したキーで利用できるモデルがなければ終了します。
+
+</details>
 
 ### セッションの開始と再開
 
@@ -157,13 +203,13 @@ sakana resume --last --fork   # セッション（名前・ID・--last で指定
 | `/help` | 利用可能なスラッシュコマンドとキーショートカットの一覧を表示 |
 | `/status` | セッションID/名前、モデル、推論エフォート、ワークスペース、権限モード、ネットワーク、Web検索状態を表示 |
 | `/usage` | プランの利用率および制限リセット日時の確認 |
-| `/model [name]` | モデルと推論エフォートの選択ピッカーを開く（または直接指定） |
+| `/model` | 現在のチャットで使用する[プロバイダー](#プロバイダーの選択)、モデル、推論エフォートを選択 |
 | `/effort [level]` | 推論エフォートを切り替え（`high`, `xhigh`） |
 | `/compact` | 会話コンテキストを要約圧縮してトークン容量を確保 |
 | `/copy` | 直前の応答をクリップボードにコピー |
 | `/edit [seed]` | `$VISUAL` または `$EDITOR` でプロンプトを下書き編集 |
 | `/clear` | 画面をクリアして新しいチャットセッションを開始 |
-| `/resume` | セッションピッカーを開き、このワークスペースの過去セッションに切り替え |
+| `/resume` | 現在のワークスペースとプロバイダーに紐づく過去のセッションを再開 |
 | `/fork` | 現在のセッションを新しいセッションにコピーして続行（元のセッションは `/resume` に残る） |
 | `/rename <name>` | `/resume` で見つけやすいようにセッションに名前を付与（空文字で解除） |
 | `/login` | サインインして API キーを保存 |
@@ -249,6 +295,7 @@ cat prompt.txt | sakana exec -
 | --- | --- |
 | `-p, --prompt [PROMPT]` | ヘッドレスで 1 プロンプトを実行して終了（省略時または `-` で標準入力から読み取り） |
 | `-C, --cwd <DIR>`（別名: `--cd`） | セッションの作業ディレクトリを指定 |
+| `--provider <ID>` | 今回の実行に使用する[組み込みプロバイダー](#プロバイダーの選択)を指定。保存済みの選択とグローバル設定より優先。 |
 | `--model <NAME>` | 使用するモデルを指定（環境変数 `SAKANA_MODEL` より優先） |
 | `--effort <NAME>` | 推論エフォートを指定: `high`, `xhigh`（環境変数 `SAKANA_REASONING_EFFORT` より優先） |
 | `--permission-mode <MODE>` | サンドボックスモード: `read-only`, `workspace-write`, `full-access` |
@@ -265,8 +312,9 @@ cat prompt.txt | sakana exec -
 
 | 環境変数 | 説明 |
 | --- | --- |
-| `SAKANA_API_KEY` | モデルリクエストの認証に使用する API キー |
-| `SAKANA_BASE_URL` | API ベース URL（デフォルト: `https://api.sakana.ai/v1`） |
+| `SAKANA_PLATFORM_API_KEY` | 組織用の API キー（`https://api.platform.sakana.ai/v1`）。`sakana-platform` は `SAKANA_API_KEY` と `SAKANA_BASE_URL` を使用しません。 |
+| `SAKANA_API_KEY` | `sakana` プロバイダーの API キーを上書き |
+| `SAKANA_BASE_URL` | `sakana` の API ベース URL を上書き（デフォルト: `https://api.sakana.ai/v1`） |
 | `SAKANA_MODEL` | デフォルトで使用するモデル名 |
 | `SAKANA_REASONING_EFFORT` | デフォルトの推論エフォート（`high`, `xhigh`） |
 | `SAKANA_HOME` | 設定、セッション、スキルの基底ディレクトリ（デフォルト: `~/.sakana`） |
@@ -278,7 +326,9 @@ cat prompt.txt | sakana exec -
 
 | パス | 用途 |
 | --- | --- |
-| `~/.sakana/config.toml` | ユーザー設定（デフォルトモデル、`[runtime.client] web_search`、Wasm ツール登録など） |
+| `~/.sakana/config.toml` | ユーザー設定（プロバイダー、Web 検索、Wasm ツール登録など） |
+| `~/.sakana/providers.json` | カスタムプロバイダーの定義（任意）。CLI は先頭の定義のみ使用します。 |
+| `~/.sakana/state-providers.json` | モデルや推論エフォートなど、プロバイダーごとの CLI 設定 |
 | `~/.sakana/credentials.json` | Linux および未署名ビルドでの認証情報ファイル（`0600` 権限。署名済み macOS ビルドはキーチェーンを使用） |
 | `<project>/.sakana/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
 | `~/.sakana/skills/<name>/SKILL.md` | 全ワークスペースで読み込まれるユーザー共通スキル |
@@ -317,6 +367,7 @@ Sakana Code は、ユーザー共通およびプロジェクト個別で、手�
 
 | セクション | キー | 型 | デフォルト値 | スコープ | 説明 |
 | --- | --- | --- | --- | --- | --- |
+| `[runtime.client]` | `provider` | string | — | グローバル | CLI 起動時に使用する[組み込みプロバイダー](#プロバイダーの選択)の ID（例 `provider = "sakana-platform"`）。 |
 | `[runtime.client]` | `web_search` | boolean | `true` | グローバル | CLI におけるプロバイダー側 Web 検索ツールの既定の利用可否。`false` にすると CLI 実行時の Web 検索を無効化します（実行時に `--no-web-search` で一時的に無効化も可能）。 |
 | `[runtime.context]` | `auto_compact_tokens` | integer | モデルから自動算出 | グローバル | 会話履歴の自動要約（コンパクション）を開始するトークン数閾値。未設定の場合は選択中のモデルのコンテキスト長から自動算出されます。 |
 | `[runtime.tool_activation.modules]` | `"<module-id>"` | boolean | モジュール既定値 | グローバル | ツールモジュール ID（`"@std/fs"`、`"@std/shell"`、`"@std/continue"` など）ごとに有効（`true`）または無効（`false`）を指定します。未指定のモジュールは各モジュールの既定値に従います。 |

@@ -600,6 +600,16 @@ pub(crate) mod test_support {
         )
     }
 
+    /// What `lines` paint in the skill color, one entry per span.
+    pub(crate) fn in_skill_color(lines: &[ratatui::text::Line]) -> Vec<String> {
+        lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.style.fg == Some(crate::tui::theme::skill()))
+            .map(|span| span.content.to_string())
+            .collect()
+    }
+
     /// A command published by middleware under `name`.
     pub(crate) fn ext_cmd(name: &str) -> ExtCmd {
         ExtCmd {

@@ -368,7 +368,10 @@ impl App {
     /// the reply's first line or the note the turn stopped on.
     fn finished_line(&self, width: usize) -> Line<'static> {
         let blocks = self.transcript.blocks();
-        if !blocks.iter().any(|b| matches!(b, Block::User(_))) {
+        if !blocks
+            .iter()
+            .any(|b| matches!(b, Block::User(_) | Block::Command(_)))
+        {
             return Line::raw("");
         }
         let ink = Style::default().fg(theme::ink());
@@ -675,6 +678,22 @@ mod tests {
             listed,
             ["first prompt", "slow", "fast", "steered prompt", "later"]
         );
+    }
+
+    /// A command heads the calls it led to and ends its turn as any other
+    /// prompt does.
+    #[tokio::test]
+    async fn a_command_heads_its_calls() {
+        let mut app = mk();
+        app.commit(Block::Command("/deploy now".into()));
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        begin(&mut app, "a", "make deploy");
+        end(&mut app, "a", "deployed");
+        app.on_core_event(ev("s", EventMsg::TurnComplete));
+        app.on_term_event(ctrl('o'));
+        let rows = screen(&mut app, 80, 24);
+        assert_eq!(rows[3], "  ▌ /deploy now", "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("Finished")), "{rows:#?}");
     }
 
     /// AltGr types text and can arrive as Ctrl+Alt: it is not the shortcut.

@@ -600,6 +600,15 @@ pub(crate) mod test_support {
         )
     }
 
+    /// A command published by middleware under `name`.
+    pub(crate) fn ext_cmd(name: &str) -> ExtCmd {
+        ExtCmd {
+            module_id: "@test/commands".to_string(),
+            name: name.to_string(),
+            descriptions: std::collections::HashMap::new(),
+        }
+    }
+
     pub(crate) fn ev(id: &str, msg: EventMsg) -> Event {
         Event {
             id: id.to_string(),

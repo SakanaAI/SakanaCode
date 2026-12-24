@@ -12,6 +12,8 @@ mod logout;
 mod model;
 mod rename;
 
+use std::ops::Range;
+
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use sakanacode_core::middleware::ExtCmd;
@@ -326,6 +328,23 @@ pub(super) fn parse(line: &str) -> Option<(String, String)> {
     })
 }
 
+/// The `/name` that `text` begins with, as a byte range.
+///
+/// Leading whitespace is skipped, as it is when a prompt is submitted.
+pub(super) fn name_range(text: &str) -> Option<Range<usize>> {
+    let start = text.len() - text.trim_start().len();
+    let (name, _) = parse(&text[start..])?;
+    Some(start..start + 1 + name.len())
+}
+
+/// The `/name` that `text` begins with, when it is a registered middleware
+/// command.
+pub(super) fn command_range(text: &str, commands: &[ExtCmd]) -> Option<Range<usize>> {
+    let (name, _) = parse(text.trim_start())?;
+    extension_command(&name, commands)?;
+    name_range(text)
+}
+
 /// The command token being typed: the text after `/`, before any whitespace.
 ///
 /// Returns `None` when `buffer` is not a slash line. An empty token (a
@@ -575,6 +594,30 @@ mod tests {
             1,
             "the built-in remains the only /help row"
         );
+    }
+
+    #[test]
+    fn command_range_covers_a_registered_name_only() {
+        let commands = [middleware_command("deploy"), middleware_command("help")];
+        let found = |text: &str| command_range(text, &commands).map(|at| text[at].to_string());
+        assert_eq!(found("/deploy").as_deref(), Some("/deploy"));
+        assert_eq!(found("/deploy now\nplease").as_deref(), Some("/deploy"));
+        // What Enter would run is what counts: it ignores case and the
+        // whitespace around the prompt.
+        assert_eq!(found("/Deploy now").as_deref(), Some("/Deploy"));
+        assert_eq!(found(" \n/deploy now").as_deref(), Some("/deploy"));
+        for text in [
+            "/help me", // a built-in owns the name
+            "/dep",
+            "/deployed",
+            "/nope now",
+            "/deploy/now",
+            "run /deploy",
+            "/",
+            "",
+        ] {
+            assert_eq!(found(text), None, "{text:?}");
+        }
     }
 
     /// Every middleware command is named in the skill color, selected or

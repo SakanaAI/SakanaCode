@@ -169,8 +169,9 @@ pub struct App {
     palette_selected: usize,
     /// Additional slash commands published by this conversation's middleware.
     ext_cmds: Vec<ExtCmd>,
-    /// The bottom modal (`/usage`, `/status`, `/help`, `/model`). While open it owns
-    /// the keyboard and paints in place of the composer and status line.
+    /// The bottom modal (`/usage`, `/status`, `/help`, `/model`,
+    /// `/verbosity`). While open it owns the keyboard and paints in place of
+    /// the composer and status line.
     modal: Option<Modal>,
     /// The Ctrl+O tool call view. While open it owns the keyboard and the
     /// whole screen (see [`tool_view`]).

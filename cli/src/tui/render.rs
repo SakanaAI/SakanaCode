@@ -1061,6 +1061,61 @@ mod tests {
         }
     }
 
+    /// A quiet turn draws its calls on one row that stays in place: the tail
+    /// keeps its height as calls start and end, and the settled row prints
+    /// once.
+    #[tokio::test]
+    async fn a_quiet_run_stays_in_place_and_prints_once() {
+        let mut app = mk();
+        app.restore_verbosity(Some("quiet"));
+        let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        frame(&mut app, &mut screen, &mut term);
+        for i in 0..30 {
+            app.commit(Block::Raw(format!("transcript line {i}")));
+        }
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        frame(&mut app, &mut screen, &mut term);
+
+        let mut places = std::collections::BTreeSet::new();
+        for i in 0..20 {
+            app.on_core_event(ev(
+                "s",
+                EventMsg::ToolCallBegin {
+                    call_id: format!("c{i}"),
+                    tool: "bash".into(),
+                    args: format!(r#"{{"command":"step {i}"}}"#),
+                },
+            ));
+            frame(&mut app, &mut screen, &mut term);
+            places.insert((term.row, term.scrolled.len()));
+            app.on_core_event(ev(
+                "s",
+                EventMsg::ToolCallEnd {
+                    call_id: format!("c{i}"),
+                    output: "exit code 0\nelapsed 1.0s\nnoise".into(),
+                    exit_code: Some(0),
+                    images: Vec::new(),
+                },
+            ));
+            frame(&mut app, &mut screen, &mut term);
+            places.insert((term.row, term.scrolled.len()));
+        }
+        assert_eq!(places.len(), 1, "the composer moved: {places:?}");
+
+        app.on_core_event(ev("s", EventMsg::TurnComplete));
+        frame(&mut app, &mut screen, &mut term);
+        // A width change prints the chat again, with the run still one row.
+        for width in [W as u16, 50] {
+            frame_at(&mut app, &mut screen, &mut term, width);
+            let visible = term.rows.join("\n");
+            assert_eq!(visible.matches("20 tool calls  Ran 20").count(), 1);
+            assert!(!term.everything().contains("noise"));
+        }
+        let lines = term.transcript_lines();
+        assert_eq!(lines[lines.len() - 30..], (0..30).collect::<Vec<_>>());
+    }
+
     /// Exiting mid-turn keeps what the turn streamed: the live text is the
     /// only copy on screen, so it commits before the tail is erased.
     #[tokio::test]

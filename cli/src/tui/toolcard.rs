@@ -128,6 +128,29 @@ fn parse_elapsed(line: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(secs.parse().ok()?).ok()
 }
 
+/// The index of the `exit code N` line in a shell tool's result, which the
+/// header says instead. It leads the result unless a layer that shortened it
+/// put a notice above; there, the `elapsed` line after it is what tells it
+/// from output. Any other tool's result is its own, whatever lines it holds.
+fn exit_code_line(tool: &str, lines: &[&str]) -> Option<usize> {
+    if !SHELL_TOOLS.contains(&tool) {
+        return None;
+    }
+    lines.iter().enumerate().position(|(at, l)| {
+        l.starts_with("exit code ")
+            && (at == 0
+                || lines
+                    .get(at + 1)
+                    .is_some_and(|l| parse_elapsed(l).is_some()))
+    })
+}
+
+/// Whether the header of `tool`'s card says the exit code found in `result`.
+pub(super) fn header_says_exit_code(tool: &str, result: &str) -> bool {
+    let lines: Vec<&str> = result.split('\n').collect();
+    exit_code_line(tool, &lines).is_some()
+}
+
 /// Render the activity row(s). Returns one `Line` per visual row.
 pub fn render(view: CardView) -> Vec<Line<'static>> {
     let width = view.width;
@@ -176,21 +199,8 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     let folded = content && !open;
 
     // The shell tool's result carries `exit code N` and `elapsed N.Ns`, which
-    // the header says instead. They lead the result unless a layer that
-    // shortened it put a notice above them: there the pair is what tells them
-    // from output, and the notice stays in the body. Any other tool's result
-    // is its own, whatever lines it holds.
-    let shell_head = lines
-        .iter()
-        .enumerate()
-        .position(|(at, l)| {
-            l.starts_with("exit code ")
-                && (at == 0
-                    || lines
-                        .get(at + 1)
-                        .is_some_and(|l| parse_elapsed(l).is_some()))
-        })
-        .filter(|_| SHELL_TOOLS.contains(&view.tool));
+    // the header says instead. A notice above them stays in the body.
+    let shell_head = exit_code_line(view.tool, &lines);
     let exit_code = shell_head.map(|at| lines[at]);
     let elapsed = shell_head
         .and_then(|at| lines.get(at + 1))

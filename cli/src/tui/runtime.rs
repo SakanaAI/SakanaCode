@@ -723,6 +723,12 @@ pub(super) async fn run(
     for note in &middleware_notes {
         app.note(note.clone());
     }
+    // Here and not in `Runtime`, so no respawn can send it again: sign-in and
+    // the trust question are behind us, and this runs once per launch.
+    if let super::Resume::Prompt(prompt) = resume {
+        app.set_composer(prompt);
+        app.submit();
+    }
 
     let mut rt = Runtime {
         app,

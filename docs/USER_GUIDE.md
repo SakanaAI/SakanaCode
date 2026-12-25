@@ -140,6 +140,7 @@ sakana logout            # Remove stored API key
 ```sh
 sakana                        # Launch interactive TUI in the current directory
 sakana -C /path/to/repo       # Launch interactive TUI in a specific workspace
+sakana -i "fix the tests"     # Launch interactive TUI and submit a first prompt
 sakana resume                 # Open interactive picker of past sessions in this workspace
 sakana resume --last          # Reopen the most recently active session immediately
 sakana resume "auth refactor" # Reopen a session by its /rename title or short session ID
@@ -248,6 +249,7 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | Flag | Description |
 | --- | --- |
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (reads stdin when `PROMPT` is omitted or `-`) |
+| `-i, --prompt-interactive <PROMPT>` | Start the interactive TUI on a new session and submit `PROMPT` first (not with `-p` or a subcommand) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Set the working directory for the session |
 | `--model <NAME>` | Override the model for this run (overrides `SAKANA_MODEL`) |
 | `--effort <NAME>` | Override reasoning effort: `high` or `xhigh` (overrides `SAKANA_REASONING_EFFORT`) |

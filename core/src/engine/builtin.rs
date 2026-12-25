@@ -566,22 +566,29 @@ mod tests {
             let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
             let pid = pid.trim().parse().unwrap();
             assert!(crate::process_tree::testing::is_running(pid));
-            if fail {
-                let cancel = CancellationToken::new();
-                assert!(session.call_llm("turn", &cancel).await.is_err());
-            } else {
-                session.finish_turn_completed("turn").await;
-            }
-            assert!(crate::process_tree::testing::stops_running(pid));
+            let end_turn = async {
+                if fail {
+                    let cancel = CancellationToken::new();
+                    assert!(session.call_llm("turn", &cancel).await.is_err());
+                } else {
+                    session.finish_turn_completed("turn").await;
+                }
+            };
+            // The check blocks this test's only thread, so a job still alive at
+            // the event stays alive. `biased` runs it right after the event.
+            let check_at_end = async {
+                while let Some(event) = events.recv().await {
+                    if event.msg.ends_turn() {
+                        assert_eq!(matches!(event.msg, EventMsg::Error { .. }), fail);
+                        return crate::process_tree::testing::stops_running(pid);
+                    }
+                }
+                false
+            };
+            let ((), stopped) = tokio::join!(biased; end_turn, check_at_end);
+            assert!(stopped, "the job outlived the event that ends the turn");
         })
         .await;
-        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| {
-            if fail {
-                matches!(e.msg, EventMsg::Error { .. })
-            } else {
-                e.msg == EventMsg::TurnComplete
-            }
-        }));
     }
 
     /// Two tool calls in one reply run concurrently: each writes its own marker

@@ -111,9 +111,8 @@ fn finish(
         Ok(mut done) => {
             if yielded {
                 // Keep the exit code and elapsed lines, then only what is new.
-                let header = done.output.match_indices('\n').nth(1);
-                let body = header.map_or(done.output.len(), |(at, _)| at + 1);
-                done.output.truncate(body);
+                let header = done.output.split_inclusive('\n').take(2);
+                done.output.truncate(header.map(str::len).sum());
                 done.output.push_str(&unread);
             }
             Ok(done)

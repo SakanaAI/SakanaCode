@@ -10,18 +10,25 @@ use std::io::{PipeWriter, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sakanacode_core::project_config::load_runtime_section;
 use sakanacode_core::transcript::new_session_id;
 use serde::Deserialize;
-use tokio::process::Command;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command};
 
 use super::ui;
 
 const FILE_VAR: &str = "SAKANA_VOICE_FILE";
 
 const STOP_GRACE: Duration = Duration::from_secs(3);
+
+const RECORDING_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+const TRANSCRIPT_GRACE: Duration = Duration::from_secs(1);
 
 const DETAIL_MAX_CHARS: usize = 200;
 
@@ -35,11 +42,14 @@ const DELETE_RETRY: Duration = Duration::from_millis(20);
 /// the recording and kills the process group.
 const SUPERVISOR: &str = concat!(
     "exec 3<&0 </dev/null; ",
-    "{ trap '' INT; ",
-    "while read -r line; do kill -INT 0; done; ",
+    "{ trap '' INT TERM; ",
+    // Twice: the first can arrive while a shell is still starting the
+    // recorder, which then never hears it.
+    "while read -r line; do kill -INT 0; sleep 1; kill -INT 0; done; ",
     // Only the CLI holds the other end, so stdin ends however the CLI goes,
-    // SIGKILL included.
-    "rm -rf -- \"$1\"; kill -KILL 0; ",
+    // SIGKILL included. The commands are told to end a second before the
+    // directory is emptied, so that they add nothing to it meanwhile.
+    "kill -TERM 0; sleep 1; rm -rf -- \"$1\"; kill -KILL 0; ",
     "} <&3 3<&- >/dev/null 2>&1 & ",
     // No trap out here: an interrupt that arrives before the command is up
     // must end the script, not be lost with the microphone still on.
@@ -100,6 +110,7 @@ pub enum Progress {
 pub struct Dictation {
     phase: Phase,
     command_started: Instant,
+    finish_at: Instant,
     transcribe: String,
     // In drop order: nothing writes to the directory once it is removed.
     running: Running,
@@ -125,14 +136,18 @@ impl Dictation {
     fn record(commands: Commands) -> Result<Self, String> {
         let start = || {
             let recording = Recording::new()?;
-            let running = Running::spawn("record", &commands.record, &recording)?;
+            // The recorder may still be finishing the file when the shell
+            // around it has exited, so its output gets as long as it does.
+            let running = Running::spawn("record", &commands.record, &recording, STOP_GRACE)?;
             Ok((recording, running))
         };
         let (recording, running) =
             start().map_err(|e: std::io::Error| failed(format!("could not record: {e}")))?;
+        let now = Instant::now();
         Ok(Self {
             phase: Phase::Recording,
-            command_started: Instant::now(),
+            command_started: now,
+            finish_at: now + RECORDING_LIMIT,
             transcribe: commands.transcribe,
             running,
             recording,
@@ -147,6 +162,12 @@ impl Dictation {
     /// How long the current command has been running.
     pub fn elapsed(&self) -> Duration {
         self.command_started.elapsed()
+    }
+
+    /// Whether the recorder has begun to write the recording. What is said
+    /// before that may be lost.
+    pub fn has_begun(&self) -> bool {
+        self.recording.has_begun()
     }
 
     /// Ask the recorder to stop, so that its recording is transcribed. Does
@@ -164,20 +185,22 @@ impl Dictation {
     /// it returns loses nothing. Not to be called again after
     /// [`Progress::Ended`].
     pub async fn next(&mut self) -> Progress {
-        let output = &mut self.running.output;
-        let output = match self.phase {
-            Phase::Stopping { kill_at } => {
-                match tokio::time::timeout_at(kill_at.into(), output).await {
-                    Ok(output) => output,
-                    Err(_) => {
-                        return Progress::Ended(Err(failed(format!(
-                            "`record` did not stop within {}s and was killed",
-                            STOP_GRACE.as_secs()
-                        ))))
-                    }
+        let output = loop {
+            let deadline = match self.phase {
+                Phase::Recording => self.finish_at,
+                Phase::Stopping { kill_at } => kill_at,
+                Phase::Transcribing => break (&mut self.running.output).await,
+            };
+            match self.running.output_by(deadline).await {
+                Some(output) => break output,
+                None if matches!(self.phase, Phase::Recording) => self.finish(),
+                None => {
+                    return Progress::Ended(Err(failed(format!(
+                        "`record` did not stop within {}s",
+                        STOP_GRACE.as_secs()
+                    ))))
                 }
             }
-            Phase::Recording | Phase::Transcribing => output.await,
         };
         let progress = match self.phase {
             Phase::Transcribing => transcript(output).map(|text| Progress::Ended(Ok(text))),
@@ -197,9 +220,9 @@ impl Dictation {
         if !asked && !output.status.success() {
             return Err(command_failed("record", output.status, &output.stderr));
         }
-        if !self.recording.file().metadata().is_ok_and(|m| m.len() > 0) {
+        if !self.recording.has_begun() {
             let what = format!("`record` wrote nothing to ${FILE_VAR}");
-            return Err(failed(match last_line("record", &output.stderr) {
+            return Err(failed(match error_line("record", &output.stderr) {
                 Some(detail) => format!("{what}: {detail}"),
                 None => what,
             }));
@@ -208,7 +231,8 @@ impl Dictation {
     }
 
     fn start_transcriber(&mut self) -> Result<(), String> {
-        self.running = Running::spawn("transcribe", &self.transcribe, &self.recording)
+        let grace = TRANSCRIPT_GRACE;
+        self.running = Running::spawn("transcribe", &self.transcribe, &self.recording, grace)
             .map_err(|e| failed(format!("could not transcribe: {e}")))?;
         self.phase = Phase::Transcribing;
         self.command_started = Instant::now();
@@ -236,19 +260,29 @@ fn failed(what: String) -> String {
 }
 
 fn command_failed(name: &str, status: ExitStatus, stderr: &[u8]) -> String {
-    failed(match last_line(name, stderr) {
+    failed(match error_line(name, stderr) {
         Some(detail) => format!("`{name}`: {detail} ({status})"),
         None => format!("`{name}` ended with {status}"),
     })
 }
 
-fn last_line(name: &str, stderr: &[u8]) -> Option<String> {
+fn error_line(name: &str, stderr: &[u8]) -> Option<String> {
     let stderr = String::from_utf8_lossy(stderr);
-    let line = stderr
+    let lines: Vec<_> = stderr
         .lines()
-        .rev()
         .map(|line| without_controls(&ui::printable(line)))
-        .find(|line| !line.trim().is_empty())?;
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    // A command that prints its usage after the error, as whisper-cli does
+    // for a missing model, said the error just before it.
+    let usage = lines.iter().position(|line| {
+        let line = line.trim_start().as_bytes();
+        line.len() >= 6 && line[..6].eq_ignore_ascii_case(b"usage:")
+    });
+    let line = match usage {
+        Some(at) if at > 0 => &lines[at - 1],
+        _ => lines.last()?,
+    };
     // The shell's own errors open with its `$0`, which is `name` again.
     let line = line.trim();
     let line = line.strip_prefix(&format!("{name}: ")).unwrap_or(line);
@@ -299,6 +333,10 @@ impl Recording {
     fn file(&self) -> PathBuf {
         self.0.join("recording.wav")
     }
+
+    fn has_begun(&self) -> bool {
+        self.file().metadata().is_ok_and(|m| m.len() > 0)
+    }
 }
 
 impl Drop for Recording {
@@ -328,12 +366,18 @@ struct Running {
     _group: ProcessGroup,
     control: PipeWriter,
     /// Resolves when the command has exited AND every process holding its
-    /// output has too.
+    /// output has too, or has had the grace given to [`Running::spawn`] to.
     output: Pin<Box<dyn Future<Output = std::io::Result<Output>> + Send>>,
+    exited: Arc<AtomicBool>,
 }
 
 impl Running {
-    fn spawn(name: &str, command: &str, recording: &Recording) -> std::io::Result<Self> {
+    fn spawn(
+        name: &str,
+        command: &str,
+        recording: &Recording,
+        grace: Duration,
+    ) -> std::io::Result<Self> {
         let (stdin, control) = std::io::pipe()?;
         let mut cmd = Command::new("sh");
         cmd.args(["-c", SUPERVISOR, name])
@@ -360,17 +404,74 @@ impl Running {
             });
         }
         let child = cmd.spawn()?;
+        let exited = Arc::new(AtomicBool::new(false));
         Ok(Self {
             _group: ProcessGroup(child.id()),
             control,
-            output: Box::pin(child.wait_with_output()),
+            output: Box::pin(output_of(child, Arc::clone(&exited), grace)),
+            exited,
         })
+    }
+
+    /// The command's output, or `None` when the command still runs at
+    /// `deadline`.
+    async fn output_by(&mut self, deadline: Instant) -> Option<std::io::Result<Output>> {
+        match tokio::time::timeout_at(deadline.into(), &mut self.output).await {
+            Ok(output) => Some(output),
+            // Only its output is still held, and that wait has its own end.
+            Err(_) if self.exited.load(Ordering::Relaxed) => Some((&mut self.output).await),
+            Err(_) => None,
+        }
     }
 
     fn interrupt(&mut self) {
         // Fails only when the supervisor is gone, and the command with it.
         let _ = self.control.write_all(b"\n");
     }
+}
+
+async fn output_of(
+    mut child: Child,
+    exited: Arc<AtomicBool>,
+    grace: Duration,
+) -> std::io::Result<Output> {
+    let mut pipes = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut status = None;
+    // A helper the command left running, a model server say, can hold the
+    // pipes open for good. It must not hold the dictation with them.
+    let held = tokio::time::sleep(grace);
+    tokio::pin!(held);
+    while status.is_none() || pipes.0.is_some() || pipes.1.is_some() {
+        tokio::select! {
+            ended = child.wait(), if status.is_none() => {
+                status = Some(ended?);
+                exited.store(true, Ordering::Relaxed);
+                held.as_mut().reset(tokio::time::Instant::now() + grace);
+            }
+            read = async { pipes.0.as_mut().expect("guarded").read_buf(&mut stdout).await },
+                if pipes.0.is_some() =>
+            {
+                if read? == 0 {
+                    pipes.0 = None;
+                }
+            }
+            read = async { pipes.1.as_mut().expect("guarded").read_buf(&mut stderr).await },
+                if pipes.1.is_some() =>
+            {
+                if read? == 0 {
+                    pipes.1 = None;
+                }
+            }
+            () = &mut held, if status.is_some() => break,
+        }
+    }
+    let status = status.expect("the loop ends after the exit");
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// The process group led by this pid, killed on drop.
@@ -503,6 +604,70 @@ mod tests {
         }
     }
 
+    /// The shell is gone at the interrupt, and the recorder needs longer for
+    /// the file than a transcriber's output gets.
+    #[tokio::test]
+    async fn a_recorder_that_outlives_its_shell_gets_to_finish_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("recorder.sh");
+        let up = dir.path().join("up");
+        let body = format!(
+            ": >'{}'\nwhile kill -0 $PPID 2>/dev/null; do sleep 0.02; done\nsleep 1.5\n{SPEAK}\n",
+            up.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let record = format!("trap 'exit 0' INT; sh '{}' & wait", script.display());
+        let mut dictation = dictation(&record, REPEAT);
+        until("the recorder is up", || up.exists()).await;
+        dictation.finish();
+        assert_eq!(next(&mut dictation).await, Progress::Transcribing);
+        let end = Progress::Ended(Ok("hello".to_string()));
+        assert_eq!(next(&mut dictation).await, end);
+    }
+
+    #[tokio::test]
+    async fn a_stop_the_recorder_missed_is_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let once = dir.path().join("once");
+        let deaf_once = format!(
+            "if [ -e {0} ]; then {SPEAK}; exit 0; else : >{0}; fi",
+            once.display()
+        );
+        let mut dictation = dictation(&program(dir.path(), &deaf_once), REPEAT);
+        pid_in(dir.path()).await;
+        dictation.finish();
+        assert_eq!(next(&mut dictation).await, Progress::Transcribing);
+        let end = Progress::Ended(Ok("hello".to_string()));
+        assert_eq!(next(&mut dictation).await, end);
+    }
+
+    #[tokio::test]
+    async fn a_recording_left_alone_is_finished_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = program(dir.path(), &format!("{SPEAK}; exit 0"));
+        let mut dictation = dictation(&recorder, REPEAT);
+        pid_in(dir.path()).await;
+        dictation.finish_at = Instant::now();
+        assert_eq!(next(&mut dictation).await, Progress::Transcribing);
+        let end = Progress::Ended(Ok("hello".to_string()));
+        assert_eq!(next(&mut dictation).await, end);
+    }
+
+    #[tokio::test]
+    async fn a_helper_left_running_does_not_hold_the_dictation() {
+        let helper = "sleep 600 </dev/null >/dev/null 2>&1 &";
+        let (record, transcribe) = (format!("{helper} {SPEAK}"), format!("{helper} {REPEAT}"));
+        let by_itself = result_of(&record, &transcribe).await;
+        assert_eq!(by_itself.as_deref(), Ok("hello"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let stopped = program(dir.path(), &format!("{SPEAK}; exit 0"));
+        let mut dictation = dictation(&format!("{helper} {stopped}"), REPEAT);
+        pid_in(dir.path()).await;
+        dictation.finish();
+        assert_eq!(next(&mut dictation).await, Progress::Transcribing);
+    }
+
     #[tokio::test]
     async fn a_recorder_that_ends_by_itself_is_transcribed() {
         assert_eq!(result_of(SPEAK, REPEAT).await.as_deref(), Ok("hello"));
@@ -525,6 +690,16 @@ mod tests {
                 SPEAK,
                 "echo partial; echo 'bad model' >&2; exit 1",
                 vec!["`transcribe`: bad model"],
+            ),
+            (
+                SPEAK,
+                "printf 'error: no model\\n\\nUsage: x [options]\\n  -h  help\\n' >&2; exit 3",
+                vec!["`transcribe`: error: no model (exit status: 3)"],
+            ),
+            (
+                SPEAK,
+                "printf 'usage: x [-h]\\nx: error: bad flag\\n' >&2; exit 2",
+                vec!["`transcribe`: x: error: bad flag (exit status: 2)"],
             ),
             (SPEAK, quiet, vec!["No speech"]),
         ] {
@@ -581,7 +756,12 @@ mod tests {
             return;
         };
         let dir = PathBuf::from(dir);
-        let dictation = dictation(&program(&dir, ""), REPEAT);
+        program(&dir, "");
+        let keeps_adding_files = format!(
+            "sh '{}/program.sh' & i=0; while :; do i=$((i+1)); : >\"$SAKANA_VOICE_FILE.$i\"; done",
+            dir.display()
+        );
+        let dictation = dictation(&keeps_adding_files, REPEAT);
         std::fs::write(
             dir.join("recording"),
             dictation.recording.0.to_str().unwrap(),

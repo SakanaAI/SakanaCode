@@ -19,6 +19,13 @@ use super::App;
 pub(super) fn render_into(dictation: &Dictation, buf: &mut Buffer, area: Rect) {
     let dim = Style::default().fg(theme::dim());
     let (glyph, color, label, keys) = match dictation.phase() {
+        // The microphone may open at any moment, so the mark is already on.
+        Phase::Recording if !dictation.has_begun() => (
+            theme::glyph::MIC_ON,
+            theme::brand(),
+            "Starting the recorder",
+            "esc cancel",
+        ),
         Phase::Recording => (
             theme::glyph::MIC_ON,
             theme::brand(),
@@ -183,15 +190,33 @@ mod tests {
             self.app.on_term_event(key);
         }
 
-        async fn drive_past(&mut self, label: &str) {
+        async fn drive_while(&mut self, mut running: impl FnMut(&mut App) -> bool) {
             let app = &mut self.app;
             tokio::time::timeout(Duration::from_secs(30), async {
-                while status_row(app, 80).contains(label) {
+                while running(app) {
                     app.drive_dictation().await;
                 }
             })
             .await
             .expect("the dictation moves on");
+        }
+
+        async fn drive_past(&mut self, label: &str) {
+            self.drive_while(|app| status_row(app, 80).contains(label))
+                .await;
+        }
+
+        async fn drive_until(&mut self, label: &str) {
+            self.drive_while(|app| !status_row(app, 80).contains(label))
+                .await;
+        }
+
+        async fn drive_to_end(&mut self) {
+            self.drive_while(|app| {
+                let row = status_row(app, 80);
+                row.contains(theme::glyph::MIC_ON) || row.contains(theme::glyph::MIC_OFF)
+            })
+            .await;
         }
 
         fn notes(&self) -> Vec<&str> {
@@ -289,6 +314,7 @@ mod tests {
         let sent = next_submission_number(&s.app);
 
         s.press(ctrl('t'));
+        s.heard().await;
         let shown = status_row(&mut s.app, 80);
         assert!(shown.starts_with("  ● Recording  0:0"), "{shown}");
         assert!(shown.ends_with("  ctrl+t finish · esc cancel"), "{shown}");
@@ -335,8 +361,7 @@ mod tests {
             REPEAT,
         );
         s.press(ctrl('t'));
-        s.drive_past("Recording").await;
-        s.drive_past("Transcribing").await;
+        s.drive_to_end().await;
         assert_eq!(s.app.composer.text, speech.trim());
     }
 
@@ -352,7 +377,7 @@ mod tests {
             assert!(recording.exists());
 
             s.press(cancel.clone());
-            assert!(!status_row(&mut s.app, 80).contains("Recording"));
+            assert!(!status_row(&mut s.app, 80).contains(theme::glyph::MIC_ON));
             assert!(!recording.exists(), "the recording is deleted");
             assert_eq!(draft(&s.app), ("fix please", 4));
             assert_eq!(s.notes(), [""; 0]);
@@ -373,7 +398,7 @@ mod tests {
         let mut s = Session::with("echo hi >\"$SAKANA_VOICE_FILE\"", "sleep 600");
         type_draft(&mut s.app);
         s.press(ctrl('t'));
-        s.drive_past("Recording").await;
+        s.drive_until("Transcribing").await;
         assert!(status_row(&mut s.app, 80).ends_with("  esc cancel"));
         s.press(k(KeyCode::Esc));
         assert!(!status_row(&mut s.app, 80).contains("Transcribing"));
@@ -387,6 +412,7 @@ mod tests {
         let mode = s.app.mode();
         let sent = next_submission_number(&s.app);
         s.press(ctrl('t'));
+        s.heard().await;
         for key in [
             k(KeyCode::Enter),
             k(KeyCode::Char('x')),
@@ -421,7 +447,7 @@ mod tests {
         let mut s = Session::with("echo 'no default input device' >&2; exit 1", REPEAT);
         type_draft(&mut s.app);
         s.press(ctrl('t'));
-        s.drive_past("Recording").await;
+        s.drive_to_end().await;
         let notes = s.notes();
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("no default input device"), "{notes:?}");
@@ -431,9 +457,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_row_says_recording_once_the_recorder_writes() {
+        let gate = tempfile::tempdir().unwrap();
+        let go = gate.path().join("go");
+        let record = format!(
+            "while [ ! -e '{}' ]; do sleep 0.02; done; printf hello >\"$SAKANA_VOICE_FILE\"; \
+             while :; do sleep 0.02; done",
+            go.display()
+        );
+        let mut s = Session::with(&record, REPEAT);
+        s.press(ctrl('t'));
+        let shown = status_row(&mut s.app, 80);
+        assert!(
+            shown.starts_with("  ● Starting the recorder  0:0"),
+            "{shown}"
+        );
+        assert!(shown.ends_with("  esc cancel"), "{shown}");
+
+        std::fs::write(&go, "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !status_row(&mut s.app, 80).starts_with("  ● Recording  0:0") {
+            assert!(Instant::now() < deadline, "the row never said Recording");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
     async fn a_narrow_row_keeps_the_indicator() {
         let mut s = Session::hearing("hello");
         s.press(ctrl('t'));
+        s.heard().await;
         for width in 14..100 {
             let shown = status_row(&mut s.app, width);
             assert!(shown.starts_with("  ● Recording"), "{width}: {shown}");
@@ -458,7 +511,7 @@ mod tests {
         s.press(ctrl('o'));
         s.press(ctrl('t'));
         s.press(k(KeyCode::Esc));
-        assert!(!status_row(&mut s.app, 80).contains("Recording"));
+        assert!(!status_row(&mut s.app, 80).contains(theme::glyph::MIC_ON));
         assert_eq!(s.notes(), [""; 0]);
     }
 }

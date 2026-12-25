@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentState, MailType};
 use crate::client::message::Message;
-use crate::client::protocol::{ToolCall, Usage};
+use crate::client::protocol::{ToolCall, ToolSpec, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
 use crate::constants::agent::{DEFAULT_AUTO_CONTINUATION_LIMIT, TASK_STOP_GRACE};
 use crate::constants::envkey::AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIMIT_ENV;
@@ -69,10 +69,7 @@ impl TokenCounter {
         }
     }
 
-    /// Update the count from the usage data from [`Usage`].
-    fn update(&self, usage: &Usage) {
-        self.context_tokens
-            .store(usage.prompt_tokens, Ordering::Relaxed);
+    fn record_spend(&self, usage: &Usage) {
         self.last_output_tokens
             .store(usage.completion_tokens, Ordering::Relaxed);
         self.total_input_tokens
@@ -109,8 +106,6 @@ impl TokenCounter {
     }
 
     /// Stores the given value as the current context token count.
-    ///
-    /// This function is expected to be called after compaction.
     fn set_context_tokens(&self, tokens: u64) {
         self.context_tokens.store(tokens, Ordering::Relaxed);
     }
@@ -135,6 +130,26 @@ impl TokenCounter {
             cached_input_tokens: self.total_cached_input_tokens(),
             total_tokens: input_tokens + output_tokens,
         }
+    }
+}
+
+/// The input actually sent to the model. Only held until the next budget check.
+pub(crate) struct ModelRequest {
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+    /// Middleware may have changed the number of messages in the request.
+    history_len: usize,
+}
+
+impl ModelRequest {
+    pub fn with_tool_batch(mut self, history: &[Message]) -> Option<Self> {
+        let batch = history.get(self.history_len..)?;
+        // Re-prepare for new mail or tool images (which can evict old ones).
+        if batch.iter().any(|m| m.role == "user") {
+            return None;
+        }
+        self.messages.extend_from_slice(batch);
+        Some(self)
     }
 }
 
@@ -807,15 +822,15 @@ impl Session {
             .measure(tokens, self.history.lock().unwrap().len());
     }
 
-    /// Fold one completed model call's reported usage into the metrics.
-    ///
-    /// The ONE recording point: the context signal tracks the call's prompt
-    /// size, and the session totals accumulate both sides — turn calls and
-    /// compaction summarization calls alike.
+    /// Summary attempts count toward spend even if history is never replaced.
+    pub(crate) fn record_spend(&self, usage: &Usage) {
+        self.token_count.record_spend(usage);
+    }
+
+    /// Only an ordinary call measures the current conversation.
     pub(crate) fn record_usage(&self, usage: &Usage) {
-        self.token_count.update(usage);
-        self.token_count
-            .measure(usage.prompt_tokens, self.history.lock().unwrap().len());
+        self.record_spend(usage);
+        self.set_context_tokens(usage.prompt_tokens);
     }
 
     /// Latest known context-token count.
@@ -1323,25 +1338,27 @@ impl Session {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<Message, SessionError> {
+        self.call_llm_with_request(id, cancel)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    pub(crate) async fn prepare_model_request(
+        &self,
+        id: &str,
+        history: Vec<Message>,
+    ) -> (ModelRequest, Option<Message>) {
         let agent_state = self.agent_state();
-        let mut tool_specs = agent_state.tool_specs();
+        let mut tools = agent_state.tool_specs();
+        let history_len = history.len();
         let (mut messages, short_circuit, request_audit) = self
             .middleware_host()
-            .reduce_model_request(
-                self.middleware_turn_context(id),
-                self.messages(),
-                &mut tool_specs,
-            )
+            .reduce_model_request(self.middleware_turn_context(id), history, &mut tools)
             .await;
         if let Some(audit) = request_audit {
             self.record_middleware(id, None, audit);
         }
-        let reply_msg = if let Some(reply) = short_circuit {
-            // Middleware answered this call itself: the model is not asked,
-            // and, like a short-circuited tool's result, the reply is final,
-            // so `model.after_response` does not see it either.
-            reply
-        } else {
+        if short_circuit.is_none() {
             // The history keeps the user's images as files: load them now.
             for message in &mut messages {
                 crate::attachments::load_images(
@@ -1350,6 +1367,27 @@ impl Session {
                     &mut message.attachments,
                 );
             }
+        }
+        (
+            ModelRequest {
+                messages,
+                tools,
+                history_len,
+            },
+            short_circuit,
+        )
+    }
+
+    pub(crate) async fn call_llm_with_request(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(Message, Option<ModelRequest>), SessionError> {
+        let (request, short_circuit) = self.prepare_model_request(id, self.messages()).await;
+        let (reply_msg, sent) = if let Some(reply) = short_circuit {
+            // A middleware reply is final. No model request or response hooks.
+            (reply, None)
+        } else {
             let handler = EventEmitter {
                 id,
                 session: self,
@@ -1357,7 +1395,7 @@ impl Session {
             };
             let reply = self
                 .client()
-                .stream(&messages, &tool_specs, handler, cancel)
+                .stream(&request.messages, &request.tools, handler, cancel)
                 .await
                 .map_err(|e| {
                     if matches!(e, LlmError::ContextWindowExceeded(_)) {
@@ -1380,7 +1418,7 @@ impl Session {
             if let Some(audit) = response_audit {
                 self.record_middleware(id, None, audit);
             }
-            reply_msg
+            (reply_msg, Some(request))
         };
 
         self.emit(
@@ -1393,7 +1431,7 @@ impl Session {
                 response_id: reply_msg.response_id.clone(),
             },
         );
-        Ok(reply_msg)
+        Ok((reply_msg, sent))
     }
 
     pub(crate) async fn call_tool(
@@ -3234,13 +3272,13 @@ mod tests {
     #[test]
     fn token_counter_summary_accumulates_across_calls() {
         let counter = TokenCounter::default();
-        counter.update(&Usage {
+        counter.record_spend(&Usage {
             prompt_tokens: 1_000,
             completion_tokens: 200,
             cached_prompt_tokens: 400,
             ..Usage::default()
         });
-        counter.update(&Usage {
+        counter.record_spend(&Usage {
             prompt_tokens: 2_000,
             completion_tokens: 300,
             cached_prompt_tokens: 1_500,
@@ -4013,6 +4051,21 @@ mod tests {
                 })
             });
         assert!(audited, "the transcript says middleware answered the call");
+
+        let error = crate::engine::common_tasks::run_compaction(
+            &session,
+            "compact",
+            CompactionReason::Manual,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("short-circuited by middleware"));
+        assert_eq!(
+            session.messages().last().unwrap().content.as_deref(),
+            Some(PROMPT)
+        );
     }
 
     /// A failed turn is on the transcript as its `Error` reports it, so a

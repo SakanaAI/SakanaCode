@@ -6,10 +6,11 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::process::Command;
+use std::path::Path;
+use std::process::{Child, Command};
 use std::ptr::{from_mut, null_mut};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -17,17 +18,59 @@ const WAIT: Duration = Duration::from_secs(30);
 fn a_first_prompt_waits_for_sign_in_and_is_sent_once() {
     let home = tempfile::tempdir().unwrap();
     let (url, requests) = model_server();
-    let (mut terminal, tty) = open_pty();
-    let mut sakana = Command::new(env!("CARGO_BIN_EXE_sakana"))
-        .args(["-i", "fix the tests"])
-        .current_dir(home.path())
-        .env("HOME", home.path())
-        .env("SAKANA_HOME", home.path().join("state"))
+    let (mut sakana, mut terminal, screen) = start("fix the tests", home.path(), &url, None);
+
+    // A step at a time: keys that arrive all at once are taken for a paste.
+    wait_for(&screen, "Paste an API key");
+    terminal.write_all(b"2\r").unwrap();
+    wait_for(&screen, "Paste your API key");
+    assert!(requests.try_recv().is_err(), "sent before the sign-in");
+    terminal.write_all(b"test-key\r").unwrap();
+    let request = requests.recv_timeout(WAIT).expect("the first prompt");
+    assert!(request.contains("fix the tests"), "{request}");
+    let second = requests.recv_timeout(Duration::from_secs(1));
+    assert!(second.is_err(), "sent again: {second:?}");
+    sakana.kill().unwrap();
+    sakana.wait().unwrap();
+}
+
+#[test]
+fn a_blank_first_prompt_leaves_the_composer_empty() {
+    let home = tempfile::tempdir().unwrap();
+    let (url, requests) = model_server();
+    let (mut sakana, mut terminal, screen) = start("  ", home.path(), &url, Some("test-key"));
+
+    wait_for(&screen, "Ask Sakana Code");
+    // Ctrl+D quits only while the composer is empty.
+    terminal.write_all(b"\x04").unwrap();
+    let deadline = Instant::now() + WAIT;
+    while sakana.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the composer is not empty");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(requests.try_recv().is_err(), "a blank prompt was sent");
+}
+
+/// Run `sakana -i prompt` in a new pseudo-terminal, signed in when there is a
+/// `key`. Returns it with our end of the terminal and what it prints.
+fn start(
+    prompt: &str,
+    home: &Path,
+    url: &str,
+    key: Option<&str>,
+) -> (Child, File, Receiver<String>) {
+    let (terminal, tty) = open_pty();
+    let sakana = Command::new(env!("CARGO_BIN_EXE_sakana"))
+        .args(["-i", prompt])
+        .current_dir(home)
+        .env("HOME", home)
+        .env("SAKANA_HOME", home.join("state"))
         .env("SAKANA_BASE_URL", url)
         .env("SAKANA_DISABLE_AUTOUPDATE", "1")
         .env("SAKANA_THEME", "dark")
         .env("NO_PROXY", "127.0.0.1")
         .env_remove("SAKANA_API_KEY")
+        .envs(key.map(|key| ("SAKANA_API_KEY", key)))
         .stdin(tty.try_clone().unwrap())
         .stdout(tty.try_clone().unwrap())
         .stderr(tty)
@@ -43,25 +86,15 @@ fn a_first_prompt_waits_for_sign_in_and_is_sent_once() {
             let _ = screen_tx.send(String::from_utf8_lossy(&chunk[..n]).into_owned());
         }
     });
-    let mut seen = String::new();
-    let mut wait_for = |text: &str| {
-        while !seen.contains(text) {
-            seen += &screen.recv_timeout(WAIT).expect(text);
-        }
-    };
+    (sakana, terminal, screen)
+}
 
-    // A step at a time: keys that arrive all at once are taken for a paste.
-    wait_for("Paste an API key");
-    terminal.write_all(b"2\r").unwrap();
-    wait_for("Paste your API key");
-    assert!(requests.try_recv().is_err(), "sent before the sign-in");
-    terminal.write_all(b"test-key\r").unwrap();
-    let request = requests.recv_timeout(WAIT).expect("the first prompt");
-    assert!(request.contains("fix the tests"), "{request}");
-    let second = requests.recv_timeout(Duration::from_secs(1));
-    assert!(second.is_err(), "sent again: {second:?}");
-    sakana.kill().unwrap();
-    sakana.wait().unwrap();
+/// Block until `text` has been printed since the last wait.
+fn wait_for(screen: &Receiver<String>, text: &str) {
+    let mut seen = String::new();
+    while !seen.contains(text) {
+        seen += &screen.recv_timeout(WAIT).expect(text);
+    }
 }
 
 /// A new pseudo-terminal: our end, and the one the CLI runs on.

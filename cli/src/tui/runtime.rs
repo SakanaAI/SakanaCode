@@ -37,6 +37,8 @@ use crate::spawn::{self, ClientSettings};
 /// instead of copied into the login and mode-change arms.
 struct Runtime {
     app: App,
+    /// The prompt to submit on the first pass of the loop (`-i`).
+    first_prompt: Option<String>,
     convo: Conversation,
     screen: Screen,
     /// The alternate screen while the Ctrl+O view is open.
@@ -164,6 +166,12 @@ impl Runtime {
         // starts. Refresh before handling input so a completed list is
         // available to both the palette and command dispatch.
         self.app.set_ext_cmds(self.convo.ext_cmds());
+        // Taken, so nothing later in the loop can send it again. By now a frame
+        // has been drawn: a terminal the UI cannot use fails before this.
+        if let Some(prompt) = self.first_prompt.take() {
+            self.app.set_composer(prompt.trim().to_owned());
+            self.app.submit();
+        }
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
@@ -723,15 +731,14 @@ pub(super) async fn run(
     for note in &middleware_notes {
         app.note(note.clone());
     }
-    // Here and not in `Runtime`, so no respawn can send it again: sign-in and
-    // the trust question are behind us, and this runs once per launch.
-    if let super::Resume::Prompt(prompt) = resume {
-        app.set_composer(prompt);
-        app.submit();
-    }
+    let first_prompt = match resume {
+        super::Resume::Prompt(prompt) => Some(prompt),
+        _ => None,
+    };
 
     let mut rt = Runtime {
         app,
+        first_prompt,
         convo,
         screen,
         alt: None,

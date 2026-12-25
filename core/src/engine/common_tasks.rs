@@ -25,10 +25,11 @@ fn collect_user_messages(history: &[Message]) -> Vec<&Message> {
         .filter(|m| m.role == "user")
         .filter(|m| {
             // An engine may record attachments with no text at all.
-            m.content.as_deref().map_or_else(
-                || !m.attachments.is_empty(),
-                |content| !is_summary_message(content),
-            )
+            m.content
+                .as_deref()
+                .map_or(!m.attachments.is_empty(), |content| {
+                    !is_summary_message(content)
+                })
         })
         .collect()
 }

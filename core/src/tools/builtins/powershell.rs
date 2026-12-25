@@ -1,5 +1,6 @@
-//! `@std/powershell` — Windows shell execution. Windows has no process sandbox,
-//! so confined permission modes must refuse execution rather than run unsandboxed.
+//! `@std/powershell` — Windows shell execution, run under the session's OS
+//! sandbox (Microsoft MXC). Without one, confined permission modes refuse
+//! execution rather than run unsandboxed.
 
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,10 +9,12 @@ use anyhow::Context;
 use base64::Engine as _;
 use path_clean::PathClean;
 
-use super::process_output::read_capped;
 use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
-use crate::constants::tool::CAPTURE_MAX_BYTES;
+use crate::constants::tool::{CAPTURE_MAX_BYTES, CONFINED_POWERSHELL};
+use crate::ioutils::collect_process_outputs;
+use crate::ioutils::OutputSink;
+use crate::policy::Policy;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
@@ -26,7 +29,7 @@ impl BuiltinModule for PowerShellModule {
         ModuleSpec::new(
             "@std/powershell",
             "PowerShell",
-            "Run Windows PowerShell commands (requires Full Access; Windows has no process sandbox).",
+            "Run Windows PowerShell commands, sandboxed by Microsoft MXC outside Full Access.",
             true,
         )
     }
@@ -42,7 +45,7 @@ impl BuiltinModule for PowerShellModule {
 
 define_tool!(
     name = "powershell",
-    description = "Run a Windows PowerShell command and return its stdout/stderr and exit code. Requires Full Access: Windows has no process sandbox, so Read Only and Workspace Write cannot execute commands.",
+    description = "Run a Windows PowerShell command and return its stdout/stderr and exit code. Outside Full Access it runs in a sandbox: writes stay in the workspace, the network may be closed, and Git-for-Windows bash and other MSYS tools (sh, sed, grep from Git's usr\\bin) cannot start, so use PowerShell and native programs.",
     args = {
         command: String => ( type = "string", description = "PowerShell script to execute (not Bash syntax)." ),
         workdir: Option<String> => (
@@ -60,19 +63,50 @@ define_tool!(
         let workdir = args
             .workdir
             .map_or_else(|| cwd.clone(), |w| cwd.join(&w).clean());
+        let timeout =
+            std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
+        run(&policy, &workdir, &args.command, timeout, &cancel, &|_| {}).await
+    }
+);
 
-        // sandbox::command refuses confined modes on Windows. Do not bypass
-        // that guard merely because powershell.exe is available on the host.
-        let mut cmd = sandbox::command(&policy, &workdir, "powershell.exe")?;
-        // -EncodedCommand is UTF-16LE Base64, so quotes and multiline/non-ASCII
-        // scripts survive the Windows process command-line quoting intact.
-        let script = format!(
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {}",
-            args.command
-        );
-        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand"])
+/// Run `command` with PowerShell in `workdir` under `policy`, as the tool
+/// reports it.
+///
+/// `sink` receives stdout and stderr text as it arrives, interleaved.
+///
+/// # Errors
+///
+/// Fails when PowerShell cannot start, on `cancel`, and after `timeout`; the
+/// command and everything it started are then killed.
+pub(super) async fn run(
+    policy: &Policy,
+    workdir: &std::path::Path,
+    command: &str,
+    timeout: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    sink: OutputSink<'_>,
+) -> anyhow::Result<ToolOutput> {
+    // -EncodedCommand is UTF-16LE Base64, so quotes and multiline/non-ASCII
+    // scripts survive the Windows process command-line quoting intact.
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {}",
+        command
+    );
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let flags = [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-OutputFormat",
+        "Text",
+        "-EncodedCommand",
+    ];
+    let started = std::time::Instant::now();
+
+    let (stdout, stderr, code) = if policy.is_unrestricted() {
+        let mut cmd = sandbox::command(policy, workdir, "powershell.exe")?;
+        cmd.args(flags)
             .arg(encoded)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -81,50 +115,54 @@ define_tool!(
         // A GUI launch must not flash a console window for each tool call.
         use std::os::windows::process::CommandExt as _;
         cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-
-        let started = std::time::Instant::now();
         let mut child = cmd.spawn().context("spawn powershell.exe")?;
         // Dropped on cancel or timeout: kills everything the script started.
         let tree = ProcessTree::of(&child);
-        let timeout =
-            std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
-        let run = async {
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let (stdout, stderr, status) = tokio::join!(
-                read_capped(stdout, CAPTURE_MAX_BYTES),
-                read_capped(stderr, CAPTURE_MAX_BYTES),
-                child.wait(),
-            );
-            anyhow::Ok((
-                stdout.context("read stdout")?,
-                stderr.context("read stderr")?,
-                status.context("powershell.exe")?,
-            ))
-        };
-        let (stdout, stderr, status) = tokio::select! {
-            _ = cancel.cancelled() => anyhow::bail!("cancelled"),
-            res = tokio::time::timeout(timeout, run) => match res {
-                Ok(r) => r?,
-                Err(_) => anyhow::bail!("command timed out after {}s", timeout.as_secs()),
-            },
-        };
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let wait = async { Ok(child.wait().await?.code().unwrap_or(-1)) };
+        let ran = collect_process_outputs(
+            stdout,
+            stderr,
+            Some(CAPTURE_MAX_BYTES),
+            wait,
+            cancel,
+            timeout,
+            sink,
+        )
+        .await?;
         tree.release();
-        let code = status.code().unwrap_or(-1);
-        Ok(ToolOutput {
-            // Keep the same transcript header as bash for replay and the UI.
-            output: format!(
-                "exit code {code}\nelapsed {:.1}s\n{}{}",
-                started.elapsed().as_secs_f64(),
-                stdout.render("stdout"),
-                stderr.render("stderr"),
-            ),
-            exit_code: Some(code),
-            used: Vec::new(),
-            images: Vec::new(),
-        })
-    }
-);
+        ran
+    } else {
+        // The sandbox (MXC) starts the process itself; dropped on cancel or
+        // timeout, it kills everything the script started. Do not bypass it
+        // merely because powershell.exe is available on the host.
+        let line = format!("{CONFINED_POWERSHELL} -EncodedCommand {encoded}");
+        let mut child = sandbox::spawn(policy, dirs::home_dir().as_deref(), workdir, &line)?;
+        let (stdout, stderr) = (child.take_stdout(), child.take_stderr());
+        collect_process_outputs(
+            stdout,
+            stderr,
+            Some(CAPTURE_MAX_BYTES),
+            child.wait(),
+            cancel,
+            timeout,
+            sink,
+        )
+        .await?
+    };
+    Ok(ToolOutput {
+        // Keep the same transcript header as bash for replay and the UI.
+        output: format!(
+            "exit code {code}\nelapsed {:.1}s\n{}{}",
+            started.elapsed().as_secs_f64(),
+            stdout.render("stdout"),
+            stderr.render("stderr"),
+        ),
+        exit_code: Some(code),
+        used: Vec::new(),
+        images: Vec::new(),
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -148,18 +186,65 @@ mod tests {
         .await
     }
 
+    /// Confined modes run in the sandbox where MXC is available, and
+    /// refuse to run anywhere else.
     #[tokio::test]
-    async fn confined_modes_fail_closed() {
-        for policy in [Policy::read_only([cwd()]), Policy::workspace_write([cwd()])] {
-            let error = run("Write-Output 'should not execute'", &policy)
-                .await
-                .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("this permission mode needs a kernel sandbox"),
+    async fn confined_modes_run_sandboxed_or_fail_closed() {
+        // Under the real home, like a project (see `sandbox::windows`).
+        let ws = tempfile::Builder::new()
+            .prefix("sakanacode_ro_")
+            .tempdir_in(dirs::home_dir().unwrap())
+            .unwrap();
+        let args = serde_json::json!({ "command": "Set-Content probe.txt x; exit 3" }).to_string();
+        let result = powershell(tool_args(
+            &args,
+            ws.path(),
+            &Policy::read_only([ws.path().to_owned()]),
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await;
+        let written = ws.path().join("probe.txt").exists();
+        match result {
+            Ok(output) => {
+                assert_eq!(output.exit_code, Some(3), "{}", output.output);
+                assert!(!written, "a read-only command wrote the workspace");
+            }
+            Err(error) => {
+                assert!(!written);
+                assert!(
+                    error.to_string().contains("refusing to run unsandboxed"),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+
+    /// `npm` and `pnpm` are `.ps1` wrappers, so scripts must run confined too.
+    #[tokio::test]
+    async fn confined_modes_run_ps1_scripts() {
+        // Under the real home, like a project (see `sandbox::windows`).
+        let ws = tempfile::Builder::new()
+            .prefix("sakanacode_ps1_")
+            .tempdir_in(dirs::home_dir().unwrap())
+            .unwrap();
+        std::fs::write(ws.path().join("hello.ps1"), "'ps1 ran'").unwrap();
+        let args = serde_json::json!({ "command": ".\\hello.ps1" }).to_string();
+        let result = powershell(tool_args(
+            &args,
+            ws.path(),
+            &Policy::workspace_write([ws.path().to_owned()]),
+            &nocancel(),
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await;
+        match result {
+            Ok(output) => assert!(output.output.contains("ps1 ran"), "{}", output.output),
+            // No MXC here: refused, as `confined_modes_run_sandboxed_or_fail_closed` checks.
+            Err(error) => assert!(
+                error.to_string().contains("refusing to run unsandboxed"),
                 "{error:#}"
-            );
+            ),
         }
     }
 
@@ -178,7 +263,7 @@ mod tests {
     async fn workdir_resolves_relative_to_session() {
         let directory = tempfile::tempdir().unwrap();
         let child = directory.path().join("subdir");
-        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
         let args = serde_json::json!({ "command": "(Get-Location).Path", "workdir": "subdir" })
             .to_string();
         let output = powershell(tool_args(

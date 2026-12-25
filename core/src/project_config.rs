@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::pathutils::resolve_relative;
+
 /// The per-workspace config path: `<cwd>/.sakana/config.toml`.
 pub fn project_config_path(cwd: &Path) -> PathBuf {
     cwd.join(".sakana").join("config.toml")
@@ -528,11 +530,7 @@ pub fn save_runtime_section<T: Serialize>(
 /// Resolve a config-relative manifest path against `base_dir`; absolute paths
 /// pass through.
 pub fn resolve_manifest_path(base_dir: &Path, manifest: &Path) -> PathBuf {
-    if manifest.is_absolute() {
-        manifest.to_path_buf()
-    } else {
-        base_dir.join(manifest)
-    }
+    resolve_relative(base_dir, manifest)
 }
 
 /// The whole document as one table; a missing file is an empty document.

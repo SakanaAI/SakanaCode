@@ -15,6 +15,7 @@ use super::{
 use crate::client::message::Message;
 use crate::client::protocol::{ToolCall, ToolSpec};
 use crate::constants::middleware::{AUDIT_RESULT_MAX_BYTES, MAX_REWRITE_BYTES};
+use crate::constants::tool::FAILURE_EXIT_CODE;
 use crate::tools::media::ToolOutputImage;
 
 /// Apply one handler's `model.before_call` actions to the outgoing messages
@@ -306,10 +307,12 @@ pub(super) fn resolve_gate(
         Some((ToolDecision::Deny, reason, module_id)) => Some((
             tool_decision_message("denied", &module_id, reason.as_deref()),
             module_id,
+            Some(FAILURE_EXIT_CODE),
         )),
         Some((ToolDecision::Ask, reason, module_id)) => Some((
             tool_decision_message("requires approval", &module_id, reason.as_deref()),
             module_id,
+            None,
         )),
         Some((ToolDecision::Allow, _, module_id)) => {
             // An explicit allow won arbitration and let the call proceed.
@@ -318,7 +321,7 @@ pub(super) fn resolve_gate(
         }
         None => None,
     };
-    if let Some((message, module_id)) = blocked_by_decision {
+    if let Some((message, module_id, exit_code)) = blocked_by_decision {
         if let Some((short_circuit, _, short_circuit_module)) = gate.short_circuit {
             audit.record_rejected(
                 &short_circuit_module,
@@ -327,7 +330,7 @@ pub(super) fn resolve_gate(
             );
         }
         audit.record_applied(&module_id, "tool.decision", None, Some(&message));
-        return Some((message, None));
+        return Some((message, exit_code));
     }
     gate.short_circuit.map(|(result, exit_code, module_id)| {
         audit.record_applied(&module_id, "tool.short_circuit", None, None);
@@ -777,7 +780,7 @@ mod tests {
         // Deny blocks; the ask and the short-circuit lost.
         let (blocked_msg, blocked_code) = blocked.unwrap();
         assert!(blocked_msg.contains("nope"));
-        assert_eq!(blocked_code, None);
+        assert_eq!(blocked_code, Some(FAILURE_EXIT_CODE));
         assert_eq!(audit.applied.last().unwrap().action, "tool.decision");
         let rejected: Vec<(&str, &str)> = audit
             .rejected
@@ -791,6 +794,34 @@ mod tests {
                 ("@test/circuit", "tool.short_circuit"),
             ]
         );
+    }
+
+    #[test]
+    fn gate_ask_keeps_its_existing_exit_code() {
+        let mut call = ToolCall {
+            id: "call-1".to_owned(),
+            kind: "function".to_owned(),
+            function: crate::client::protocol::FunctionCall {
+                name: "bash".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        };
+        let mut gate = GateOutcomes::default();
+        let mut audit = MiddlewarePointAudit::new(POINT_TOOL_BEFORE_EXECUTE);
+        apply_tool_before_actions(
+            "@test/guard",
+            vec![MiddlewareAction::tool_decision(
+                ToolDecision::Ask,
+                Some("confirm".to_owned()),
+            )],
+            &mut call,
+            &mut gate,
+            &mut audit,
+        );
+
+        let (message, exit_code) = resolve_gate(gate, &mut audit).unwrap();
+        assert!(message.contains("requires approval"));
+        assert_eq!(exit_code, None);
     }
 
     #[test]

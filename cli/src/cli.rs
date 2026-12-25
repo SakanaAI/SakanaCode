@@ -107,8 +107,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Headless output: write the final assistant message to this file
-    /// (applies to `exec` and `-p`).
+    /// Headless output: write the final assistant message to this file if the
+    /// run completes (applies to `exec` and `-p`).
     #[arg(
         short = 'o',
         long = "output-last-message",

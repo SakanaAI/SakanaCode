@@ -5,8 +5,8 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -70,28 +70,7 @@ fn write_state_file(path: &Path, state: &MiddlewareState) -> io::Result<()> {
 
     let bytes = serde_json::to_vec(state)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "state path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    let temporary = path.with_file_name(format!(
-        "{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+    crate::ioutils::write_atomic(path, &bytes)
 }
 
 /// Moves persistent state out of the synchronous mutex while middleware awaits.
@@ -592,11 +571,14 @@ impl MiddlewareHost {
             cwd: self.cwd.display().to_string(),
             home: middleware_home_dir().map_or_default(|home| home.display().to_string()),
             active_model: None,
+            active_model_metadata: None,
+            reasoning_effort: None,
             is_subagent: false,
             ui_kind: ui_kind.to_string(),
             compaction_count: 0,
             session_title: String::new(),
-        };
+        }
+        .with_model(&self.client);
         let mut ext_cmds = Vec::new();
         for imp in &middlewares {
             for mut command in imp

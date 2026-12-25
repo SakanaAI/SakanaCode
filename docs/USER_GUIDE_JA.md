@@ -40,7 +40,7 @@ Sakana Code（サカナコード）は、**macOS デスクトップアプリ（G
 
 ### インストールとサインイン
 
-1. [Releases](https://github.com/SakanaAI/sakanacode/releases) ページの最新 Nightly リリースから `sakanacode-macos-universal.zip`（Apple Silicon および Intel 両対応のユニバーサルバイナリ）をダウンロードし、展開して **`Sakana Code.app`** を `/Applications`（アプリケーションフォルダ）に移動します。
+1. [sakana.ai/code](https://sakana.ai/code/) から macOS 版アプリ（Apple Silicon および Intel 対応）の `Sakana Code.app.tar.gz` をダウンロードし、展開して **`Sakana Code.app`** を `/Applications`（アプリケーションフォルダ）に移動します。
 2. **Sakana Code** を起動します。
 3. Sakana AI アカウントでサインインします：
    - **設定 → アカウント**（`⌘,` / `Ctrl+,`）を開き、**サインイン** をクリックしてブラウザで認証を完了するか、
@@ -146,7 +146,7 @@ sakana resume "auth refactor" # /rename で付けた名前や短縮セッショ�
 sakana resume --last --fork   # セッション（名前・ID・--last で指定）のコピーで続行。元のセッションはそのまま
 ```
 
-プロジェクトディレクトリ内で作成されたセッションは共有セッションストア（`~/.sakana/sessions/`）に保存され、CLI とデスクトップアプリの間で相互に再開できます。
+プロジェクトディレクトリ内で作成されたセッションの会話ログは、そのプロジェクト配下（`<project>/.sakana/sessions/`）に保存され、CLI とデスクトップアプリの間で相互に再開できます。
 
 ### スラッシュコマンド
 
@@ -177,6 +177,7 @@ sakana resume --last --fork   # セッション（名前・ID・--last で指定
 | `Enter` | プロンプトを送信（末尾が `\` の場合は改行を挿入） |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | 送信せずに改行を挿入 |
 | `Up` / `Down` | 複数行の下書き内を行移動（先頭・末尾で行移動するとプロンプト入力履歴を呼び出し） |
+| `Ctrl+R` | 入力した文字列を含む過去のプロンプトを検索（もう一度 `Ctrl+R` でさらに古い候補、`Enter` で入力欄に取り込んで編集、`Esc` で元の下書きに戻る） |
 | `Shift+Tab` | 権限モードを `workspace-write` と `read-only` で切り替え（`full-access` からは `workspace-write` に戻る） |
 | `Ctrl+G` | 現在の下書きを `$VISUAL` または `$EDITOR` で編集 |
 | `Ctrl+O` | ツール呼び出しビューを開く：このセッションのツール呼び出しを一覧表示し、選択中の呼び出しのコマンドと出力を全文表示（`Esc` でチャットに戻る。実行中のターンは止まらない） |
@@ -201,7 +202,9 @@ macOS では、シェルのサンドボックス化に `/usr/bin/sandbox-exec` �
 
 `workspace-write` の保護を提供するには bubblewrap（`/usr/bin/bwrap`）が必要です。Sakana Code は bubblewrap を同梱していないため、別途インストールしてください。
 
-bubblewrap がインストールされていない、または実行できない場合、Sakana Code は Landlock と seccomp のみにフォールバックし、サンドボックスの保護が弱まります。このモードでは、`.git/hooks`、`.git/config`、`.cargo/config.toml`、`.sakana` などの重要なワークスペース内パスがシェルコマンドによって変更される可能性があります。TUI の起動時に警告が表示されます。
+WSL以外のLinuxホストでは、bubblewrap がインストールされていない、または実行できない場合、Sakana Code は Landlock と seccomp のみにフォールバックし、サンドボックスの保護が弱まります。このモードでは、`.git/hooks`、`.git/config`、`.cargo/config.toml`、`.sakana` などの重要なワークスペース内パスがシェルコマンドによって変更される可能性があります。TUI の起動時に警告が表示されます。
+
+WSL では、Linux のコマンドから Windows プログラムを起動でき、起動されたプログラムはサンドボックスの外で動作します。そのため Sakana Code は、`full-access` 以外のすべてのモードで bubblewrap を使用して WSL の相互運用ソケット（`/run/WSL`）をシェルコマンドから隠し、`cmd.exe` などの Windows プログラムを起動できないようにします。WSL ではフォールバックはありません。bubblewrap がインストールされていない、または実行できない場合、`full-access` 以外ではシェルコマンドの実行が拒否されます。
 
 現在のサンドボックス構成は `sakana doctor` で確認できます。
 
@@ -225,7 +228,7 @@ echo "現在の git diff に潜むバグをレビューして" | sakana -p
 cat prompt.txt | sakana exec -
 ```
 
-ヘッドレスモードでは、処理状況やツールの実行経過は `stderr`（ターミナル接続時）に出力され、AI の最終回答本文のみが `stdout` に出力されます。
+ヘッドレスモードでは、処理状況やツールの実行経過は、`stderr` がターミナルかどうかによらず `stderr` に出力され、AI の最終回答本文のみが `stdout` に出力されます。
 
 ### JSON イベントストリームと出力ファイル保存
 
@@ -277,7 +280,7 @@ cat prompt.txt | sakana exec -
 | --- | --- |
 | `~/.sakana/config.toml` | ユーザー設定（デフォルトモデル、`[runtime.client] web_search`、Wasm ツール登録など） |
 | `~/.sakana/credentials.json` | Linux および未署名ビルドでの認証情報ファイル（`0600` 権限。署名済み macOS ビルドはキーチェーンを使用） |
-| `~/.sakana/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
+| `<project>/.sakana/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
 | `~/.sakana/skills/<name>/SKILL.md` | 全ワークスペースで読み込まれるユーザー共通スキル |
 | `~/.agents/skills/<name>/SKILL.md` | 他のエージェントとも共有できるユーザー共通スキル |
 | `<project>/.sakana/skills/<name>/SKILL.md` | プロジェクト個別スキル（同名のユーザースキルより優先） |
@@ -285,6 +288,7 @@ cat prompt.txt | sakana exec -
 | `<project>/AGENTS.md` | エージェントのコンテキストに自動読み込みされるプロジェクト指示書 |
 | `~/.sakana/custom.css` | デスクトップ GUI 用のカスタム CSS スタイルシート |
 | `~/.sakana/application-log.txt` | アプリケーションおよびランタイムの診断ログ |
+| `~/.sakana/cli-log.txt` | CLI の診断ログ（ログレコードとパニック時のバックトレース） |
 
 同名のスキルはプロジェクト側がユーザー側より優先されます。同じスコープ内では `.agents/skills` が `.sakana/skills` より優先されます。
 

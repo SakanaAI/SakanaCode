@@ -18,6 +18,14 @@
     "cwd": "/work/sakanacode",
     "home": "/home/developer",
     "active_model": "gpt-example",
+    "active_model_metadata": {
+      "id": "gpt-example",
+      "context_window": 400000,
+      "is_representative": true,
+      "is_preferred": false,
+      "disabled": false
+    },
+    "reasoning_effort": "high",
     "is_subagent": true
   },
   "limits": { "timeout_ms": 3000, "max_output_bytes": 65536 },

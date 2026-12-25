@@ -774,7 +774,7 @@ mod tests {
             loop {
                 let event = event_rx.recv().await.unwrap();
                 spawned |= spawned_a_child(&event);
-                if event.id == turn_id && event.msg == EventMsg::TurnAborted {
+                if event.id == turn_id && matches!(event.msg, EventMsg::Error { .. }) {
                     break;
                 }
             }

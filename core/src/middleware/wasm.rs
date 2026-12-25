@@ -12,7 +12,7 @@ use ts_rs::TS;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Store, StoreLimits};
 use wasmtime_wasi::{WasiCtxView, WasiView};
-use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
+use wasmtime_wasi_http::{WasiHttpCtxView, WasiHttpView};
 
 use super::actions::{parse_response, MiddlewareAction};
 use super::apply::serialized_size;
@@ -270,11 +270,14 @@ impl Impl {
                 cwd: turn_context.cwd.display().to_string(),
                 home: middleware_home_dir().map_or_default(|home| home.display().to_string()),
                 active_model: None,
+                active_model_metadata: None,
+                reasoning_effort: None,
                 is_subagent: turn_context.is_subagent,
                 ui_kind: turn_context.ui_kind.to_string(),
                 compaction_count: turn_context.compaction_count,
                 session_title: turn_context.session_title.clone(),
-            },
+            }
+            .with_model(&turn_context.client),
             limits,
             state: state.get(name).cloned().unwrap_or(Value::Null),
         }

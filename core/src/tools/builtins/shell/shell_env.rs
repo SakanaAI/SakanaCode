@@ -20,6 +20,8 @@ use tokio::io::AsyncReadExt as _;
 use tokio::process::{ChildStdout, Command};
 use tokio::sync::OnceCell;
 
+use crate::sliceutils::between_subslice;
+
 /// Brackets the `env -0` dump; a profile may print its own output too.
 const MARK: &str = "__SAKANACODE_SHELL_ENV__";
 
@@ -165,7 +167,7 @@ async fn read_between_marks(mut stdout: ChildStdout) -> anyhow::Result<Vec<u8>> 
     let mut output = Vec::new();
     let mut chunk = [0; 4096];
     loop {
-        if let Some(dump) = between_marks(&output) {
+        if let Some(dump) = between_subslice(&output, MARK.as_bytes()) {
             return Ok(dump.to_vec());
         }
         anyhow::ensure!(
@@ -179,21 +181,6 @@ async fn read_between_marks(mut stdout: ChildStdout) -> anyhow::Result<Vec<u8>> 
         );
         output.extend_from_slice(&chunk[..read]);
     }
-}
-
-/// The bytes between the first two marks.
-fn between_marks(output: &[u8]) -> Option<&[u8]> {
-    let mark = MARK.as_bytes();
-    let start = find(output, mark)? + mark.len();
-    let end = find(&output[start..], mark)?;
-    Some(&output[start..start + end])
-}
-
-/// The first index where `needle` occurs in `haystack`.
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 #[cfg(test)]
@@ -257,15 +244,6 @@ mod tests {
         ] {
             assert!(!is_importable(OsStr::new(name)), "{name}");
         }
-    }
-
-    #[test]
-    fn between_marks_ignores_profile_output() {
-        let dump = format!("banner{MARK}PATH=/login/bin\0{MARK}logout");
-        assert_eq!(
-            between_marks(dump.as_bytes()),
-            Some(&b"PATH=/login/bin\0"[..])
-        );
     }
 
     #[test]

@@ -6,7 +6,11 @@ confirmed are in scope. Do not include secrets, credentials, or private data.
 
 ## Summary
 
-<!-- What does this change, and why? -->
+<!--
+What problem did you observe, and why is this change worthwhile?
+Why is this the smallest appropriate solution?
+For a core or cli feature change, explain why a plugin is not sufficient.
+-->
 
 Closes #
 
@@ -19,7 +23,10 @@ Closes #
 
 ## Test plan
 
-<!-- How did you verify the change? e.g. `cargo test`, `pnpm test`, manual steps -->
+<!--
+List the commands and manual checks you actually ran.
+What remains untested? For bug fixes, describe the observed impact.
+-->
 
 ## Platforms tested
 
@@ -33,6 +40,8 @@ Closes #
 ## Checklist
 
 - [ ] This PR does not add a new feature.
+- [ ] I have read and self-reviewed the complete diff and can explain the change.
+- [ ] The summary and test plan accurately describe the change and verification, including anything not tested.
 - [ ] If this PR adds third-party code or assets, their source, version, license, and required notices are documented.
 - [ ] No secrets, credentials, or private data are included.
 - [ ] I agree to license my contribution under the [Apache License 2.0](LICENSE).

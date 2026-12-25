@@ -259,7 +259,8 @@ impl SessionStore {
     }
 
     /// Index every transcript under `project` that has no row there, with its
-    /// `.name` sidecar. A row the id already has follows the transcript to this
+    /// `.name` sidecar. A `<id>.events.jsonl` log beside a headless transcript
+    /// is not a session. A row the id already has follows the transcript to this
     /// project, so a moved folder lists again once it is opened at its new
     /// path. Unreadable files are skipped.
     pub fn backfill(&self, project: &Path) -> Result<()> {
@@ -273,6 +274,15 @@ impl SessionStore {
                 .collect()
         })?;
         for path in entries.flatten().map(|entry| entry.path()) {
+            // Headless exec writes `<id>.events.jsonl` beside the transcript.
+            // That file is a native event log, not a second session.
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".events.jsonl"))
+            {
+                continue;
+            }
             let indexed = path.extension().is_none_or(|ext| ext != "jsonl")
                 || path
                     .file_stem()
@@ -599,5 +609,25 @@ mod tests {
         assert_eq!(rows[0].project, after.canonicalize().unwrap());
         assert_eq!(rows[0].name.as_deref(), Some("kept"));
         assert!(store.list(Some(&before)).unwrap().is_empty());
+    }
+
+    /// Headless runs write `<id>.events.jsonl` beside the transcript; that
+    /// file is native events, not a second session.
+    #[test]
+    fn backfill_does_not_index_event_sidecar_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let project = dir.path().join("proj");
+        let id = "0000000007000-gggggggg";
+        Transcript::open(&project, id).append(&Record::message(Message::user("hi")));
+        let events = session_file_path(&project, id).with_extension("events.jsonl");
+        std::fs::write(&events, r#"{"id":"s","msg":{"type":"turn_started"}}"#).unwrap();
+
+        store.backfill(&project).unwrap();
+        assert_eq!(
+            store.list(Some(&project)).unwrap().len(),
+            1,
+            "only the transcript row, not the events sidecar"
+        );
     }
 }

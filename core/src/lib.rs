@@ -49,6 +49,7 @@ pub mod constants;
 pub mod credentials;
 pub mod engine;
 pub(crate) mod error;
+pub(crate) mod ioutils;
 pub mod login;
 pub mod middleware;
 pub mod model_catalog;
@@ -61,6 +62,7 @@ pub mod providers;
 pub(crate) mod retry;
 pub mod sandbox;
 pub mod session;
+pub(crate) mod sliceutils;
 pub mod tools;
 pub mod transcript;
 pub(crate) mod wasm_runtime;
@@ -483,6 +485,70 @@ enabled = true
         assert!(completed, "turn did not emit TurnComplete");
     }
 
+    /// A slash command whose turn compacts before its first model call is
+    /// still expanded: the skills loader reads the command as the last message.
+    #[tokio::test]
+    async fn slash_command_is_expanded_when_its_turn_compacts_first() {
+        init_test_logger();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("ok"))
+            .mount(&server)
+            .await;
+
+        let cwd_guard = tempfile::tempdir().unwrap();
+        let cwd = cwd_guard.path().to_path_buf();
+        let skill_dir = cwd.join(".agents/skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: A demo skill.\n---\nbody",
+        )
+        .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = test_session(
+            LlmClient::new_http(server.uri(), "test-key", "test-model"),
+            cwd.clone(),
+            "command-compaction-e2e-session",
+            tx,
+        );
+        // Under the limit until the command's image is counted.
+        session.record(Message::user("earlier question"));
+        session.record_usage(&crate::client::protocol::Usage {
+            prompt_tokens: session.compact_limit() - 1_000,
+            ..Default::default()
+        });
+        assert!(!session.over_compact_limit());
+
+        std::fs::write(cwd.join("shot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let image = crate::attachments::inspect(&cwd.join("shot.png")).unwrap();
+        let kept = crate::attachments::keep(&cwd, session.id(), vec![image]).unwrap();
+        run_turn(
+            &session,
+            "turn-1",
+            &crate::protocol::UserInputPayload::new("/demo")
+                .with_attachments(kept)
+                .with_is_cmd(true),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        let mut compactions = 0;
+        let mut skill_reads = 0;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event.msg, EventMsg::Compacted { .. }) {
+                compactions += 1;
+            }
+            if matches!(&event.msg, EventMsg::ToolCallBegin { tool, .. } if tool == "read_skill") {
+                skill_reads += 1;
+            }
+        }
+        assert_eq!(compactions, 1);
+        assert_eq!(skill_reads, 1);
+    }
+
     async fn mount_completion_mock(server: &MockServer, expected_context: String) {
         let mock_name = format!("chat completion with {expected_context}");
         Mock::given(method("POST"))
@@ -740,6 +806,84 @@ enabled = true
                 ("queue-2".to_owned(), QueueMessageState::Queued),
                 ("queue-1".to_owned(), QueueMessageState::Submitted),
                 ("queue-2".to_owned(), QueueMessageState::Submitted),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn one_interrupt_delivers_every_steered_follow_up() {
+        init_test_logger();
+        let server = MockServer::start().await;
+        // Interrupted before it answers.
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(|request: &Request| request_has_exact_user_messages(request, &["initial"]))
+            .respond_with(completion_response("first").set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(|request: &Request| {
+                request_has_exact_user_messages(request, &["initial", "follow one", "follow two"])
+            })
+            .respond_with(completion_response("second"))
+            .expect(1)
+            .named("one request carrying both follow-ups")
+            .mount(&server)
+            .await;
+
+        let cwd_guard = tempfile::tempdir().unwrap();
+        let agent_state = AgentState::default_with_client(LlmClient::new_http(
+            server.uri(),
+            "test-key",
+            "test-model",
+        ))
+        .with_cwd(cwd_guard.path());
+        let mut conversation = Conversation::spawn_unchecked(agent_state);
+        let submitter = conversation.submitter();
+        submitter.user_input("initial");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for (client_message_id, text) in [("follow-1", "follow one"), ("follow-2", "follow two")] {
+            submitter.user_input_with_options(
+                text,
+                UserInputOptions {
+                    client_message_id: client_message_id.to_owned(),
+                    try_steering: true,
+                    ..Default::default()
+                },
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        submitter.interrupt();
+
+        let mut queue_states = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = conversation.next_event().await.unwrap();
+                if let EventMsg::QueueMessageState {
+                    client_message_id,
+                    state,
+                } = event.msg
+                {
+                    queue_states.push((client_message_id, state));
+                } else if matches!(event.msg, EventMsg::TurnComplete) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the follow-up turn should complete");
+
+        assert_eq!(
+            queue_states,
+            vec![
+                ("follow-1".to_owned(), QueueMessageState::Steering),
+                ("follow-2".to_owned(), QueueMessageState::Steering),
+                ("follow-1".to_owned(), QueueMessageState::Queued),
+                ("follow-2".to_owned(), QueueMessageState::Queued),
+                ("follow-1".to_owned(), QueueMessageState::Submitted),
+                ("follow-2".to_owned(), QueueMessageState::Steering),
+                ("follow-2".to_owned(), QueueMessageState::Steered),
             ]
         );
     }

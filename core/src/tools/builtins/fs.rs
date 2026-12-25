@@ -15,6 +15,7 @@ use crate::constants::tool::fs::{READ_FILE_DEFAULT_LINES, READ_FILE_MAX_LINE_BYT
 use crate::constants::tool::image::MAX_DECODED_BYTES as MAX_DECODED_IMAGE_BYTES;
 use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::tools::macros::define_tool;
+use crate::tools::media;
 use crate::tools::registry::ModuleSpec;
 use crate::tools::tooldefs::{ToolImpl, ToolOutput};
 use crate::tools::ToolCapability;
@@ -52,15 +53,23 @@ impl BuiltinModule for FsModule {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ImageDetail {
+    High,
+    Original,
+}
+
 define_tool!(
     name = "read_image",
-    description = "Read a local PNG, JPEG, or WebP image and return it for visual inspection. The original image is sent without conversion or resizing, subject to image size limits.",
+    description = "Read a local PNG, JPEG, or WebP image for visual inspection. Large images may be resized. File and image limits apply at either detail level.",
     args = {
         path: String => ( type = "string", description = "Absolute path, or path relative to the current working directory, of the image." ),
+        detail: Option<ImageDetail> => ( type = "string", description = "Use 'high' (default) for inspection, or 'original' to send the original image without client resizing." ),
     },
     required = ["path"],
     spec_fn = read_image_spec,
-    async fn read_image(args, cwd, policy, _cancel) {
+    async fn read_image(args, cwd, policy, cancel) {
         let full = cwd.join(&args.path).clean();
         let file = tokio::fs::File::from_std(policy.open_confined_read(&full)?);
         let max_bytes = MAX_DECODED_IMAGE_BYTES;
@@ -70,14 +79,18 @@ define_tool!(
             .await
             .with_context(|| format!("read {}", full.display()))?;
         anyhow::ensure!(bytes.len() <= max_bytes, "image file exceeds {max_bytes} bytes");
-        let mime = image::guess_format(&bytes)
-            .with_context(|| format!("identify image {}", full.display()))?
-            .to_mime_type();
+        let format = image::guess_format(&bytes)
+            .with_context(|| format!("identify image {}", full.display()))?;
+        let mut output = format!("Image: {}", full.display());
+        if !matches!(args.detail, Some(ImageDetail::Original)) {
+            (bytes, output) = media::prepare(bytes, format, output, &cancel).await?;
+        }
+        let mime = format.to_mime_type();
         let data_url = format!(
             "data:{mime};base64,{}",
             base64::engine::general_purpose::STANDARD.encode(bytes)
         );
-        Ok(ToolOutput::text(format!("Image: {}", full.display())).with_images([data_url]))
+        Ok(ToolOutput::text(output).with_images([data_url]))
     }
 );
 
@@ -313,6 +326,57 @@ mod tests {
     use crate::agent::AgentState;
     use crate::client::LlmClient;
     use crate::policy::Policy;
+
+    #[tokio::test]
+    async fn read_image_defaults_to_high_and_allows_original_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot");
+        let read = |args: &str| {
+            read_image(tool_args(
+                args,
+                dir.path(),
+                &Policy::read_only([dir.path().to_owned()]),
+                &nocancel(),
+                AgentState::test_default(LlmClient::new_null()),
+            ))
+        };
+        let source = image::RgbImage::from_fn(4096, 64, |x, y| {
+            image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+        });
+        for format in [
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+        ] {
+            source.save_with_format(&path, format).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let original = read(r#"{"path":"shot","detail":"original"}"#)
+                .await
+                .unwrap();
+            assert_eq!(
+                original.images[0],
+                format!(
+                    "data:{};base64,{}",
+                    format.to_mime_type(),
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            );
+            let preview = read(r#"{"path":"shot"}"#).await.unwrap();
+            let image = crate::tools::media::validate(&preview.images[0]).unwrap();
+            assert_eq!(image.meta.mime, format.to_mime_type());
+            assert_eq!(
+                (image.meta.width, image.meta.height),
+                (2048, 32),
+                "{format:?}"
+            );
+            assert!(preview.images[0].len() < original.images[0].len());
+            assert!(preview.output.contains("x * 4096/2048, y * 64/32"));
+        }
+        let high = read(r#"{"path":"shot","detail":"high"}"#).await.unwrap();
+        let default = read(r#"{"path":"shot"}"#).await.unwrap();
+        assert_eq!(high.images, default.images);
+        assert!(read(r#"{"path":"shot","detail":"low"}"#).await.is_err());
+    }
 
     /// Reject unreadable paths, non-images, and oversized files before returning image data.
     #[tokio::test]

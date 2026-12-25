@@ -40,7 +40,7 @@ Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop A
 
 ### Installation & Sign-In
 
-1. From the newest nightly on the [Releases](https://github.com/SakanaAI/sakanacode/releases) page, download `sakanacode-macos-universal.zip` (universal build for Apple Silicon and Intel), unzip it, and move **`Sakana Code.app`** to `/Applications`.
+1. Download the macOS app from [sakana.ai/code](https://sakana.ai/code/) (Apple Silicon and Intel), extract `Sakana Code.app.tar.gz`, and move **`Sakana Code.app`** to `/Applications`.
 2. Open **Sakana Code**.
 3. Sign in with your Sakana AI account:
    - Open **Settings → Account** (`⌘,` / `Ctrl+,`) and click **Sign in** to authenticate in your browser, or
@@ -146,7 +146,7 @@ sakana resume "auth refactor" # Reopen a session by its /rename title or short s
 sakana resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
 ```
 
-Sessions created in a project directory are stored in the shared session store (`~/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
+Sessions created in a project directory store their transcripts under that project (`<project>/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
 
 ### Slash Commands
 
@@ -177,6 +177,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `Enter` | Submit prompt (or insert newline if the line ends with `\`) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move cursor across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
+| `Ctrl+R` | Search earlier prompts for the text you type (`Ctrl+R` again for an older match, `Enter` to edit it in the composer, `Esc` to go back to your draft) |
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
 | `Ctrl+G` | Open the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
@@ -201,7 +202,9 @@ On macOS, shell sandboxing uses `/usr/bin/sandbox-exec`. On Linux 6.2+, Landlock
 
 Bubblewrap (`/usr/bin/bwrap`) is required to provide the workspace-write protections. Sakana Code does not bundle bubblewrap, so users must install it separately.
 
-If bubblewrap is unavailable or cannot run, Sakana Code falls back to Landlock and seccomp with reduced sandbox protection. In this mode, sensitive workspace paths such as `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` may be modified by shell commands. A warning is displayed in the TUI at startup.
+On non-WSL Linux hosts, if bubblewrap is unavailable or cannot run, Sakana Code falls back to Landlock and seccomp with reduced sandbox protection. In this mode, sensitive workspace paths such as `.git/hooks`, `.git/config`, `.cargo/config.toml`, and `.sakana` may be modified by shell commands. A warning is displayed in the TUI at startup.
+
+On WSL, a Linux command can start Windows programs, which run outside the sandbox. Sakana Code therefore uses bubblewrap in every mode except `full-access` to hide WSL's interop sockets (`/run/WSL`) from shell commands, so they cannot start Windows programs such as `cmd.exe`. There is no fallback on WSL: if bubblewrap is unavailable or cannot run, shell commands are refused outside `full-access`.
 
 Run `sakana doctor` to check the active sandbox configuration.
 
@@ -225,7 +228,7 @@ echo "review the current git diff for bugs" | sakana -p
 cat prompt.txt | sakana exec -
 ```
 
-In headless mode, progress and tool activity stream to `stderr` (when `stderr` is a terminal) and the final assistant response is printed to `stdout`.
+In headless mode, progress and tool activity stream to `stderr` whether or not `stderr` is a terminal, and the final assistant response is printed to `stdout`.
 
 ### JSON Event Streams & Output Files
 
@@ -277,7 +280,7 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | --- | --- |
 | `~/.sakana/config.toml` | User configuration (default model, `[runtime.client] web_search`, registered Wasm tool manifests) |
 | `~/.sakana/credentials.json` | Fallback credential file on Linux and unsigned source builds (`0600` permissions; signed macOS builds use macOS Keychain `sakanacode`) |
-| `~/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
+| `<project>/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
 | `~/.sakana/skills/<name>/SKILL.md` | User-level skills loaded across all workspaces |
 | `~/.agents/skills/<name>/SKILL.md` | User-level skills shared with other agents |
 | `<project>/.sakana/skills/<name>/SKILL.md` | Project-level skills (override user skills of the same name) |
@@ -285,6 +288,7 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | `<project>/AGENTS.md` | Project instructions automatically loaded into the agent's context |
 | `~/.sakana/custom.css` | Optional custom CSS overrides for the Desktop GUI |
 | `~/.sakana/application-log.txt` | Application and runtime diagnostic logs |
+| `~/.sakana/cli-log.txt` | CLI diagnostic log (log records and panic backtraces) |
 
 For skills with the same name, project skills take priority over user skills; within each scope, `.agents/skills` takes priority over `.sakana/skills`.
 

@@ -87,6 +87,10 @@ pub async fn run_turn(
 ) {
     session.begin_turn(id, input.text()).await;
     session.record(Message::user_from_input(input));
+    // Ahead of the first compaction check, so the budget counts them.
+    if !cancel.is_cancelled() {
+        session.steer_queued_inputs(id);
+    }
 
     let mut is_err: bool = false;
     // Off once compaction can't get under the limit, so steps aren't all re-summarized.
@@ -159,8 +163,12 @@ pub async fn run_turn(
         // cancel will be checked at the beginning of the next iteration, so no need to check here.
     }
 
-    // Exactly one terminal event per turn (Error returns earlier).
-    if is_err || cancel.is_cancelled() {
+    // The failing operation already emitted TokenUsage + Error.
+    if is_err {
+        return;
+    }
+    // Exactly one terminal event per turn.
+    if cancel.is_cancelled() {
         session.finish_turn_aborted(id).await;
     } else {
         session.finish_turn_completed(id).await;
@@ -363,13 +371,21 @@ mod tests {
         .await;
 
         let mut errors = Vec::new();
+        let mut token_usage_count = 0;
+        let mut unexpected_terminals = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
             if let EventMsg::Error { message, .. } = event.msg {
                 errors.push(message);
+            } else if matches!(event.msg, EventMsg::TokenUsage { .. }) {
+                token_usage_count += 1;
+            } else if matches!(event.msg, EventMsg::TurnAborted | EventMsg::TurnComplete) {
+                unexpected_terminals.push(event.msg);
             }
         }
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].starts_with("compaction failed"), "{errors:?}");
+        assert_eq!(token_usage_count, 1);
+        assert!(unexpected_terminals.is_empty(), "{unexpected_terminals:?}");
 
         drop(std::fs::remove_dir_all(&cwd));
     }
@@ -500,7 +516,7 @@ mod tests {
                 match last["call_id"].as_str() {
                     None => call("bash", json!({
                         "command": "echo first; while [ ! -f release ]; do sleep 0.05; done; echo last >&2; exit 3",
-                        "yield_time_ms": 1000, "timeout_ms": 15000
+                        "timeout_ms": 15000
                     })),
                     Some("call_bash") => {
                         let output = last["output"].as_str().unwrap();
@@ -547,7 +563,7 @@ mod tests {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, Request};
 
-        use crate::process_tree::testing::is_running;
+        use crate::process_tree::testing::{is_running, stops_running};
 
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("pid");
@@ -563,7 +579,7 @@ mod tests {
             LlmClient::new_http(server.uri(), "test-key", "test-model"),
             dir.path(),
         );
-        let args = json!({"command": "echo $$ > pid; exec sleep 30", "yield_time_ms": 1000});
+        let args = json!({"command": "echo $$ > pid; exec sleep 30"});
         let bash = sse(
             &[json!({
                 "type": "response.output_item.done", "output_index": 0,
@@ -612,22 +628,36 @@ mod tests {
         );
         session.wait_task().await;
         server.verify().await;
-        assert!(!is_running(read_pid()));
+        assert!(stops_running(read_pid()));
         let messages = session.messages();
         let reminded = messages.iter().any(|m| m.author.as_deref() == Some("bash"));
         assert_eq!(reminded, !interrupt);
     }
 
-    /// A turn stops its bash jobs before it reports its end.
+    /// A turn stops its bash jobs before it reports its end: `sakana exec` may
+    /// exit on that event, which skips any later cleanup.
     #[cfg(unix)]
     #[tokio::test]
     async fn bash_jobs_stop_before_the_turn_completes() {
+        check_bash_stops(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_jobs_stop_before_a_failed_request_is_reported() {
+        check_bash_stops(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn check_bash_stops(fail: bool) {
         let dir = tempfile::tempdir().unwrap();
-        let (agent, mut events) =
-            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), dir.path());
+        // With no mock mounted, every request gets a 404.
+        let server = wiremock::MockServer::start().await;
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let (agent, mut events) = AgentState::test_with_cwd_and_event_rx(client, dir.path());
         let session = Session::new("stop", agent);
         crate::tools::builtins::with_turn_scope(async {
-            let args = r#"{"command":"echo $$ > pid; exec sleep 30","yield_time_ms":1000}"#;
+            let args = r#"{"command":"echo $$ > pid; exec sleep 30"}"#;
             let out = session
                 .agent_state()
                 .dispatch_tool("bash", args, &CancellationToken::new(), "stop")
@@ -637,13 +667,22 @@ mod tests {
             let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
             let pid = pid.trim().parse().unwrap();
             assert!(crate::process_tree::testing::is_running(pid));
-            session.finish_turn_completed("turn").await;
-            assert!(!crate::process_tree::testing::is_running(pid));
+            if fail {
+                let cancel = CancellationToken::new();
+                assert!(session.call_llm("turn", &cancel).await.is_err());
+            } else {
+                session.finish_turn_completed("turn").await;
+            }
+            assert!(crate::process_tree::testing::stops_running(pid));
         })
         .await;
-        assert!(
-            std::iter::from_fn(|| events.try_recv().ok()).any(|e| e.msg == EventMsg::TurnComplete)
-        );
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| {
+            if fail {
+                matches!(e.msg, EventMsg::Error { .. })
+            } else {
+                e.msg == EventMsg::TurnComplete
+            }
+        }));
     }
 
     /// Two tool calls in one reply run concurrently: each writes its own marker
@@ -838,5 +877,53 @@ mod tests {
         assert!(session.over_compact_limit());
 
         drop(std::fs::remove_dir_all(&cwd));
+    }
+
+    /// A turn that opens over the limit compacts before its first model call;
+    /// the image sent with that turn must still reach the model.
+    #[tokio::test]
+    async fn image_sent_over_the_compact_limit_still_reaches_the_model() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(text_reply("ok"))
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let (agent_state, _events) = AgentState::test_with_cwd_and_event_rx(
+            LlmClient::new_http(server.uri(), "test-key", "test-model"),
+            cwd.path(),
+        );
+        let session = Session::new("compact-image".to_owned(), agent_state);
+        session.record(Message::user("earlier question"));
+        session.record_usage(&crate::client::protocol::Usage {
+            prompt_tokens: session.compact_limit(),
+            ..Default::default()
+        });
+        assert!(session.over_compact_limit());
+
+        std::fs::write(cwd.path().join("shot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let image = crate::attachments::inspect(&cwd.path().join("shot.png")).unwrap();
+        let kept = crate::attachments::keep(cwd.path(), session.id(), vec![image]).unwrap();
+        run_turn(
+            &session,
+            "turn-1",
+            &UserInputPayload::new("what is in this image?").with_attachments(kept),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "one summarization call, one turn call");
+        let turn_call: serde_json::Value = requests[1].body_json().unwrap();
+        let has_image = turn_call["input"].as_array().unwrap().iter().any(|item| {
+            item["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_image"))
+        });
+        assert!(has_image, "{}", turn_call["input"]);
     }
 }

@@ -227,6 +227,14 @@
             "null"
           ]
         },
+        "active_model_metadata": {
+          "description": "The active model's catalog entry: provider-reported metadata plus local overrides. A catalog miss still carries the id alone. Absent only when the session has no model.",
+          "$ref": "#/$defs/ModelMetadata"
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "description": "The reasoning effort sent with model requests. Absent when the active model or provider accepts none."
+        },
         "is_subagent": {
           "type": "boolean",
           "default": false
@@ -250,6 +258,42 @@
       },
       "required": [
         "cwd"
+      ]
+    },
+    "ModelMetadata": {
+      "title": "ModelMetadata",
+      "description": "One model from the active provider's catalog, as reported by its `/models` endpoint and local overrides.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "context_window": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "is_representative": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "is_preferred": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "disabled": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "id"
       ]
     },
     "MiddlewareLimits": {

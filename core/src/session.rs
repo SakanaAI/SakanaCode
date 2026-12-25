@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,10 +27,13 @@ use crate::agent::{AgentState, MailType};
 use crate::client::message::Message;
 use crate::client::protocol::{ToolCall, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
-use crate::constants::agent::{DEFAULT_AUTO_CONTINUATION_LIMIT, TASK_STOP_GRACE};
+use crate::constants::agent::{
+    DEFAULT_AUTO_CONTINUATION_LIMIT, IMAGE_ATTACHMENT_TOKENS, TASK_STOP_GRACE,
+};
 use crate::constants::envkey::AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIMIT_ENV;
 use crate::constants::envkey::AUTO_CONTINUATION_LIMIT as AUTO_CONTINUATION_LIMIT_ENV;
 use crate::constants::session_store::LIVE_TOOL_IMAGE_BUDGET;
+use crate::constants::tool::FAILURE_EXIT_CODE;
 use crate::error::{Coded, CodedError};
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::middleware::{
@@ -38,6 +41,7 @@ use crate::middleware::{
     TokenUsageSummary, ToolResultEdit,
 };
 use crate::protocol::{EventMsg, Op, QueueMessageState, Submission, UserInputPayload};
+use crate::tools::media::ToolOutputAttachment;
 use crate::transcript;
 use crate::transcript::{CompactionReason, Record, Transcript};
 
@@ -162,6 +166,9 @@ pub struct Session {
     queue: Mutex<Vec<Submission>>,
     /// `client_message_id`s already accepted, so a resent input runs once.
     accepted: Mutex<VecDeque<String>>,
+    /// Whether the running turn has yet to read the queued inputs that prefer
+    /// steering; set when it starts and cleared once it has read them.
+    steer_queue_pending: AtomicBool,
     /// Middleware-driven autonomy: the accepted continuation slot, the
     /// consecutive-turn ceiling, and the running turn's provenance.
     autonomy: Autonomy,
@@ -190,6 +197,7 @@ impl Session {
             submitter: None,
             queue: Mutex::new(Vec::new()),
             accepted: Mutex::new(VecDeque::new()),
+            steer_queue_pending: AtomicBool::new(false),
             autonomy: Autonomy::new(),
             agent_state,
         };
@@ -261,6 +269,7 @@ impl Session {
             submitter: None,
             queue: Mutex::new(Vec::new()),
             accepted: Mutex::new(VecDeque::new()),
+            steer_queue_pending: AtomicBool::new(false),
             autonomy: Autonomy::new(),
             agent_state,
         };
@@ -312,28 +321,49 @@ impl Session {
         }
     }
 
-    /// Bound the tool-image bytes kept in live history to `budget` bytes,
-    /// clearing the data URLs off the oldest attachments once the newest exceed
-    /// it.
+    /// Evict old tool images in batches to keep live history within the image budget.
     ///
-    /// Per-call validation bounds one result, not a long session: without this,
-    /// every image's multi-megabyte data URL would live in memory for the whole
-    /// session. A byte budget generalizes better than a fixed carrier count (a
-    /// few large images vs. many small ones). Only tool attachments are pruned —
-    /// a user's own image is never touched. The bytes are never persisted (the
-    /// transcript keeps only the metadata) and stale images are not worth
-    /// resending, so dropping them only frees memory; the metadata and text
-    /// label stay, so history and audit remain valid.
+    /// On overflow, aim to free a quarter of the tool-image budget between
+    /// prompt rewrites. Keep user files, labels and metadata.
     fn retain_tool_images_within_budget(&self, budget: usize) {
         let mut history = self.history.lock().unwrap();
+        let mut total = 0;
+        let mut newest = 0;
+        let mut batch_start = None;
+        for message in history.iter() {
+            if message.role == "assistant" {
+                batch_start = message
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+                    .then_some(total);
+            }
+            let bytes: usize = message
+                .tool_output_attachments
+                .iter()
+                .map(ToolOutputAttachment::live_bytes)
+                .sum();
+            if bytes > 0 {
+                total += bytes;
+                newest = bytes;
+            }
+        }
+        if total <= budget {
+            return;
+        }
+
+        // The model sees parallel results only after the whole batch completes.
+        // Without a recorded tool call, protect just the newest result.
+        let unseen = batch_start.map_or(newest, |start| total - start);
+        let target = unseen.clamp(budget * 3 / 4, budget);
         let mut kept_bytes = 0usize;
         for message in history.iter_mut().rev() {
             for attachment in message.tool_output_attachments.iter_mut() {
                 if attachment.data_url.is_empty() {
                     continue;
                 }
-                kept_bytes = kept_bytes.saturating_add(attachment.data_url.len());
-                if kept_bytes > budget {
+                kept_bytes += attachment.live_bytes();
+                if kept_bytes > target {
                     attachment.data_url = String::new();
                 }
             }
@@ -469,6 +499,9 @@ impl Session {
             if self.is_busy() || self.queue.lock().unwrap().is_empty() {
                 return Some(submission);
             }
+            // The preference is for the turn active at submission; idle, the
+            // input waits behind the older ones for a turn of its own.
+            *input = input.clone().with_try_steering(false);
             self.enqueue_submission(submission);
             return self.pop_queue();
         }
@@ -575,7 +608,8 @@ impl Session {
             .try_push_mail(
                 MailType::Steering {
                     submission_id: queue[index].id.clone(),
-                    input: input.clone(),
+                    // Still steered if this turn ends before reading it.
+                    input: input.clone().with_try_steering(true),
                 },
                 Message::user_from_input(input),
             )
@@ -604,7 +638,11 @@ impl Session {
         let Some((submission_id, input)) = self.agent_state.take_steering(client_message_id) else {
             return;
         };
-        queue.push(Submission::new(submission_id, input));
+        // Deferred by the user: a starting turn must not steer it.
+        queue.push(Submission::new(
+            submission_id,
+            input.with_try_steering(false),
+        ));
         self.persist_queue(&queue);
         drop(queue);
         self.emit(
@@ -614,6 +652,69 @@ impl Session {
                 state: QueueMessageState::Queued,
             },
         );
+    }
+
+    /// Read the leading queued inputs that prefer steering into this turn.
+    ///
+    /// Call it once the turn's opening input is recorded; only the first call
+    /// of a turn reads the queue. It stops at the first input without that
+    /// preference, and at a command, which opens a turn of its own.
+    pub(crate) fn steer_queued_inputs(&self, event_id: &str) {
+        if !self.steer_queue_pending.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        // A command is expanded only while it is the last message.
+        if self
+            .history
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|message| message.role == "user" && message.is_cmd)
+        {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        let count = queue
+            .iter()
+            .take_while(|submission| {
+                matches!(
+                    &submission.op,
+                    Op::UserInput(input) if input.try_steering() && !input.is_cmd()
+                )
+            })
+            .count();
+        if count == 0 {
+            return;
+        }
+        let mut steered = Vec::new();
+        for submission in queue.drain(..count) {
+            if let Op::UserInput(input) = submission.op {
+                self.record(Message::user_from_input(&input));
+                if !input.client_message_id().is_empty() {
+                    steered.push((submission.id, input.client_message_id().to_owned()));
+                }
+            }
+        }
+        // Recorded before the queue shrinks on disk: a crash in between
+        // repeats an input on resume instead of losing it.
+        self.persist_queue(&queue);
+        drop(queue);
+        for (submission_id, client_message_id) in steered {
+            self.emit(
+                &submission_id,
+                EventMsg::QueueMessageState {
+                    client_message_id: client_message_id.clone(),
+                    state: QueueMessageState::Steering,
+                },
+            );
+            self.emit(
+                event_id,
+                EventMsg::QueueMessageState {
+                    client_message_id,
+                    state: QueueMessageState::Steered,
+                },
+            );
+        }
     }
 
     /// Drain all agent mail into the conversation history.
@@ -995,6 +1096,7 @@ impl Session {
     /// Open the mailbox and notify middleware that a turn is starting.
     pub(crate) async fn begin_turn(&self, id: &str, input: &str) {
         self.agent_state.open_mailbox();
+        self.steer_queue_pending.store(true, Ordering::Relaxed);
         if let Some(audit) = self
             .middleware_host()
             .notify_turn_started(&self.middleware_turn_context(id), input, &self.messages())
@@ -1350,7 +1452,7 @@ impl Session {
                 .await
             {
                 Ok(r) => (r.output, r.exit_code, r.used, r.images, true),
-                Err(e) => (format!("error: {e:#}"), None, Vec::new(), Vec::new(), false),
+                Err(e) => failed_tool_dispatch(e),
             };
             // Validate images centrally: a supported data:image within size and
             // dimension bounds, never an arbitrary URL. Rejected images are
@@ -1392,9 +1494,9 @@ impl Session {
 
         // Typed attachments carry origin (this call id), audit metadata, and
         // the live bytes together.
-        let attachments: Vec<crate::tools::media::ToolOutputAttachment> = media
+        let attachments: Vec<_> = media
             .into_iter()
-            .map(|image| crate::tools::media::ToolOutputAttachment::from_validated(&call.id, image))
+            .map(|image| ToolOutputAttachment::from_validated(&call.id, image))
             .collect();
         let image_urls: Vec<String> = attachments
             .iter()
@@ -1432,6 +1534,24 @@ impl Session {
         }
         Ok((output, exit_code))
     }
+}
+
+fn failed_tool_dispatch(
+    error: anyhow::Error,
+) -> (
+    String,
+    Option<i32>,
+    Vec<crate::tools::ToolCapability>,
+    Vec<String>,
+    bool,
+) {
+    (
+        format!("error: {error:#}"),
+        Some(FAILURE_EXIT_CODE),
+        Vec::new(),
+        Vec::new(),
+        false,
+    )
 }
 
 struct EventEmitter<'a> {
@@ -1581,6 +1701,10 @@ impl Drop for TurnEndGuard {
         // Also runs when a cancelled task is forcibly aborted or the session
         // closes before the engine can drain its mailbox.
         self.session.requeue_unread_steering();
+        // A turn that ended before reading its queued inputs leaves them queued.
+        self.session
+            .steer_queue_pending
+            .store(false, Ordering::Relaxed);
         self.session.transcript.sync();
         self.session.submit_internal(Op::TurnEnd);
     }
@@ -1641,12 +1765,15 @@ fn cap_tool_output(output: &mut String, max_bytes: usize) -> bool {
 
 /// Approximate a history's token size, including Responses output items. Those
 /// items replace the reconstructed tool-call estimate when present so content
-/// is not counted twice.
+/// is not counted twice. Each image a user attached counts
+/// [`IMAGE_ATTACHMENT_TOKENS`].
 pub(crate) fn approx_history_tokens(history: &[Message]) -> u64 {
     history
         .iter()
         .map(|m| {
             let content = approx_token_count(m.content.as_deref().unwrap_or(""));
+            let images = m.attachments.iter().filter(|a| a.is_image()).count() as u64
+                * IMAGE_ATTACHMENT_TOKENS;
             let structured = if m.response_items.is_empty() {
                 m.tool_calls.as_ref().map_or(0, |tc| {
                     approx_token_count(&serde_json::to_string(tc).unwrap_or_default())
@@ -1654,7 +1781,7 @@ pub(crate) fn approx_history_tokens(history: &[Message]) -> u64 {
             } else {
                 approx_token_count(&serde_json::to_string(&m.response_items).unwrap_or_default())
             };
-            content + structured
+            content + images + structured
         })
         .sum()
 }
@@ -2103,6 +2230,44 @@ mod tests {
         assert!(output.len() <= 272_000, "{}", output.len());
     }
 
+    #[tokio::test]
+    async fn call_tool_dispatch_errors_report_a_failure_exit_code() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (agent_state, mut event_rx) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd.path());
+        let session = Session::new("s".to_owned(), agent_state);
+        let call = ToolCall {
+            id: "call_1".to_owned(),
+            kind: "function".to_owned(),
+            function: FunctionCall {
+                name: "unknown_tool".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        };
+
+        let (output, exit_code) = session
+            .call_tool("turn-1", call, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(output.starts_with("error: unknown tool: unknown_tool"));
+        assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .map(|event| event.msg)
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                EventMsg::ToolCallBegin { call_id, .. },
+                EventMsg::ToolCallEnd {
+                    call_id: end_call_id,
+                    exit_code: Some(FAILURE_EXIT_CODE),
+                    ..
+                }
+            ] if call_id == end_call_id
+        ));
+    }
+
     /// The host's note about an attachment it dropped is its own edit of the
     /// result: it lands after the tool's text. The attachment itself is gone
     /// before any handler runs, so the first one is already told.
@@ -2368,58 +2533,121 @@ mod tests {
         }
     }
 
-    /// Retention bounds live memory by byte budget: the newest attachments keep
-    /// their bytes, older ones drop to text-only, and user images are untouched.
-    #[test]
-    fn retain_tool_images_within_budget_drops_oldest_bytes() {
-        use crate::agent::AgentState;
-        use crate::tools::media::{MediaMeta, ToolOutputAttachment};
-
-        let agent_state = AgentState::test_default(LlmClient::new_null());
-        let session = Session::new("s".to_owned(), agent_state);
-
-        // A real user attachment recorded first — it must never be touched.
-        let mut user_img = Message::user("here is a picture");
-        user_img.attachments = vec![attachment()];
-        session.record(user_img);
-
-        let attach = |bytes: usize| ToolOutputAttachment {
-            call_id: "c".to_owned(),
-            data_url: "x".repeat(bytes),
-            meta: MediaMeta {
-                mime: "image/png".to_owned(),
-                encoded_bytes: 0,
-                decoded_bytes: 0,
-                width: 1,
-                height: 1,
-                sha256: String::new(),
-            },
-        };
-        // Six 100-byte attachments; a 250-byte budget keeps the newest two
-        // whole (200 <= 250) and clears the older four.
-        for _ in 0..6 {
-            let mut m = Message::user("(image from the previous tool call)");
-            m.tool_output_attachments = vec![attach(100)];
-            session.record(m);
-        }
-        session.retain_tool_images_within_budget(250);
-
-        let history = session.history.lock().unwrap();
-        // The user attachment stays as it is regardless of later screenshots.
-        let user = history
+    fn tool_images(sizes: &[usize]) -> Message {
+        let mut message = Message::user("tool images");
+        message.tool_output_attachments = sizes
             .iter()
-            .find(|m| m.content.as_deref() == Some("here is a picture"))
-            .unwrap();
-        assert_eq!(user.attachments, [attachment()]);
-
-        // Oldest four cleared, newest two retained (order is oldest -> newest).
-        let dropped: Vec<bool> = history
-            .iter()
-            .filter(|m| !m.tool_output_attachments.is_empty())
-            .map(|m| m.tool_output_attachments[0].data_url.is_empty())
+            .map(|&bytes| ToolOutputAttachment {
+                call_id: "c".to_owned(),
+                data_url: "x".repeat(bytes),
+                ..Default::default()
+            })
             .collect();
-        assert_eq!(dropped, vec![true, true, true, true, false, false]);
-        drop(history);
+        message
+    }
+
+    #[test]
+    fn tool_image_retention_preserves_the_wire_prefix_between_overflows() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = fresh_session(dir.path(), "s");
+        let mut user = Message::user("user image");
+        user.attachments = vec![attachment()];
+        let user_index = session.messages().len();
+        session.record(user);
+
+        // Four images exactly fill the budget. Each overflow leaves room for one more.
+        let mut previous = Vec::new();
+        for count in 1..=8 {
+            session.record(tool_images(&[6]));
+            session.retain_tool_images_within_budget(24);
+            let messages = session.messages();
+            let wire: Vec<_> = messages
+                .iter()
+                .flat_map(Message::to_response_items)
+                .collect();
+            let overflow = matches!(count, 5 | 7);
+            assert_eq!(wire.starts_with(&previous), !overflow, "image {count}");
+            let live = wire
+                .iter()
+                .filter(|item| item["content"].is_array())
+                .count();
+            assert_eq!(live, if overflow { 3 } else { count.min(4) });
+            previous = wire;
+        }
+
+        let history = session.messages();
+        assert_eq!(history[user_index].attachments, [attachment()]);
+        let evicted = &history[user_index + 1];
+        assert_eq!(evicted.to_response_items()[0]["content"], "tool images");
+        assert_eq!(evicted.tool_output_attachments[0].call_id, "c");
+        drop(session);
+        let replay = resume_session(dir.path(), "s").messages();
+        assert!(replay
+            .iter()
+            .flat_map(|m| &m.tool_output_attachments)
+            .all(|a| a.data_url.is_empty()));
+        assert_eq!(
+            serde_json::to_value(&history).unwrap(),
+            serde_json::to_value(&replay).unwrap()
+        );
+    }
+
+    #[test]
+    fn tool_image_retention_protects_only_the_current_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = fresh_session(dir.path(), "s");
+        // Use each call ID as its image URL, with one byte standing for one MiB.
+        let batch = |ids: &[&str]| {
+            session.record(tool_call_message(ids));
+            for &id in ids {
+                session.record(Message::tool_result(id, "image"));
+                let mut image = Message::user("tool image");
+                image.tool_output_attachments.push(ToolOutputAttachment {
+                    call_id: id.to_owned(),
+                    data_url: id.to_owned(),
+                    ..Default::default()
+                });
+                session.record(image);
+                session.retain_tool_images_within_budget(24);
+            }
+            session
+                .messages()
+                .iter()
+                .flat_map(Message::to_response_items)
+                .filter_map(|item| item["content"][1]["image_url"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(batch(&["older"]), ["older"]);
+        let parallel = ["aaaa", "bbbb", "cccc", "dddd", "eeee"];
+        assert_eq!(batch(&parallel), parallel);
+        // The preceding batch is now seen and can be trimmed to the low watermark.
+        assert_eq!(batch(&["later"]), ["cccc", "dddd", "eeee", "later"]);
+        let oversized = ["1111", "2222", "3333", "4444", "5555", "6666", "7777"];
+        assert_eq!(batch(&oversized), oversized[1..]);
+    }
+
+    #[test]
+    fn tool_image_retention_protects_the_newest_result_up_to_the_hard_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = fresh_session(dir.path(), "s");
+        let append = |sizes: &[usize]| {
+            session.record(tool_images(sizes));
+            session.retain_tool_images_within_budget(24);
+            session
+                .messages()
+                .into_iter()
+                .flat_map(|m| m.tool_output_attachments)
+                .map(|a| a.live_bytes())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(append(&[4, 1]), [4, 1]);
+        // Both newest images fit the hard cap even though they exceed the trim target.
+        assert_eq!(append(&[12, 8]), [0, 0, 12, 8]);
+        // Keep a prefix of an oversized result, even if the last image would fit alone.
+        assert_eq!(append(&[10, 7, 8, 1]), [0, 0, 0, 0, 10, 7, 0, 0]);
+        // A later overflow can retain part of that result up to the trim target.
+        assert_eq!(append(&[1, 7]), [0, 0, 0, 0, 10, 0, 0, 0, 1, 7]);
     }
 
     /// `record_middleware` lands the audit in the jsonl next to the messages,
@@ -2548,6 +2776,29 @@ mod tests {
         let history = vec![msg("system", "aaaa"), msg("user", "bbbb")];
         // 4 bytes -> (4 + 3) / 4 = 1 token each.
         assert_eq!(approx_history_tokens(&history), 2);
+    }
+
+    /// An attached image is sent with every request, so it counts; a file
+    /// the text names by path adds nothing to that text.
+    #[test]
+    fn approx_history_tokens_counts_attached_images() {
+        let attachment = |name: &str, mime: &str| Attachment {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size: 1,
+            sha256: String::new(),
+            path: None,
+            data_url: String::new(),
+        };
+        let mut message = msg("user", "bbbb");
+        message.attachments = vec![
+            attachment("shot.png", "image/png"),
+            attachment("notes.txt", "text/plain"),
+        ];
+        assert_eq!(
+            approx_history_tokens(&[message]),
+            1 + IMAGE_ATTACHMENT_TOKENS
+        );
     }
 
     #[test]
@@ -2732,6 +2983,121 @@ mod tests {
             queue_states,
             vec![("message".to_owned(), QueueMessageState::Queued)]
         );
+    }
+
+    /// Start a turn as an engine does, up to reading the queued inputs.
+    async fn start_turn(session: &Session, id: &str, text: &str) {
+        session.begin_turn(id, text).await;
+        session.record(Message::user(text));
+        session.steer_queued_inputs(id);
+    }
+
+    fn user_texts(session: &Session) -> Vec<String> {
+        session
+            .messages()
+            .into_iter()
+            .filter(|message| message.role == "user")
+            .filter_map(|message| message.content)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_reads_the_queued_inputs_that_prefer_steering() {
+        let (agent_state, mut events) =
+            AgentState::test_default_with_event_rx(LlmClient::new_null());
+        let session = Session::new("s".to_owned(), agent_state);
+        for (text, steer) in [("a", true), ("b", true), ("c", false), ("d", true)] {
+            session.enqueue_submission(Submission::new(
+                text,
+                UserInputPayload::new(text)
+                    .with_client_message_id(text)
+                    .with_try_steering(steer),
+            ));
+        }
+
+        // Nothing moves before the engine has recorded its opening input.
+        session.begin_turn("turn", "first").await;
+        assert_eq!(queued_texts(&session), vec!["a", "b", "c", "d"]);
+        session.record(Message::user("first"));
+        session.steer_queued_inputs("turn");
+
+        // "d" keeps its place behind "c".
+        assert_eq!(queued_texts(&session), vec!["c", "d"]);
+        assert_eq!(user_texts(&session), vec!["first", "a", "b"]);
+        let states = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| {
+                let EventMsg::QueueMessageState {
+                    client_message_id,
+                    state,
+                } = event.msg
+                else {
+                    return None;
+                };
+                (state != QueueMessageState::Queued).then_some((client_message_id, state))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            vec![
+                ("a".to_owned(), QueueMessageState::Steering),
+                ("a".to_owned(), QueueMessageState::Steered),
+                ("b".to_owned(), QueueMessageState::Steering),
+                ("b".to_owned(), QueueMessageState::Steered),
+            ]
+        );
+
+        // A turn reads the queue once.
+        assert_eq!(session.pop_queue().unwrap().id, "c");
+        session.steer_queued_inputs("turn");
+        assert_eq!(queued_texts(&session), vec!["d"]);
+    }
+
+    #[tokio::test]
+    async fn a_queued_command_waits_for_a_turn_of_its_own() {
+        let (agent_state, _events) = AgentState::test_default_with_event_rx(LlmClient::new_null());
+        let session = Session::new("s".to_owned(), agent_state);
+        for (text, is_cmd) in [("a", false), ("/demo", true), ("b", false)] {
+            session.enqueue_submission(Submission::new(
+                text,
+                UserInputPayload::new(text)
+                    .with_try_steering(true)
+                    .with_is_cmd(is_cmd),
+            ));
+        }
+
+        start_turn(&session, "turn", "first").await;
+
+        assert_eq!(user_texts(&session), vec!["first", "a"]);
+        assert_eq!(queued_texts(&session), vec!["/demo", "b"]);
+    }
+
+    #[tokio::test]
+    async fn deferring_and_promoting_set_the_steering_preference() {
+        let (agent_state, _events) = AgentState::test_default_with_event_rx(LlmClient::new_null());
+        let session = Session::new("s".to_owned(), agent_state);
+        session.agent_state.open_mailbox();
+        let deferred = UserInputPayload::new("deferred")
+            .with_client_message_id("m1")
+            .with_try_steering(true);
+        assert!(session.steer_user_input("sub-1", &deferred));
+        session.stop_steering("sub-2", "m1");
+        session.enqueue_submission(Submission::new(
+            "sub-3",
+            UserInputPayload::new("promoted").with_client_message_id("m2"),
+        ));
+        session.start_steering("sub-4", "m2");
+        session.requeue_unread_steering();
+        assert_eq!(queued_texts(&session), vec!["deferred", "promoted"]);
+
+        // A starting turn leaves the deferred head queued.
+        start_turn(&session, "turn-1", "first").await;
+        assert_eq!(queued_texts(&session), vec!["deferred", "promoted"]);
+
+        // Its own turn also reads the promoted one.
+        assert_eq!(session.pop_queue().unwrap().id, "sub-1");
+        start_turn(&session, "turn-2", "deferred").await;
+        assert!(queued_texts(&session).is_empty());
+        assert_eq!(user_texts(&session), vec!["first", "deferred", "promoted"]);
     }
 
     #[tokio::test]
@@ -3930,6 +4296,158 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
+    #[tokio::test]
+    async fn wasm_engine_reads_queued_follow_ups_after_its_opening_input() {
+        let cwd = tempfile::tempdir().unwrap();
+        let client =
+            LlmClient::new_flaky_mock(0, LlmError::Other("unreachable".to_owned()), "done");
+        let (agent_state, mut events) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Arc::new(
+            Session::new("s", agent_state).with_submitter(client::Submitter::new(tx.clone())),
+        );
+        session.record(Message::user("initial"));
+        assert!(!session.set_busy());
+        session.agent_state.open_mailbox();
+        for text in ["first", "second"] {
+            session.enqueue_submission(user_submission(text, text, text));
+            session.start_steering("promote", text);
+        }
+        session.requeue_unread_steering();
+        assert_eq!(queued_texts(&session), ["first", "second"]);
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../test_modules/std_engine/manifest.toml");
+        let engine = crate::engine::EngineBuilder::wasm(&path).build().unwrap();
+        let task = tokio::spawn(engine.main_loop(Arc::clone(&session), rx));
+        tx.send(Submission::new("end-of-initial", Op::TurnEnd))
+            .unwrap();
+        // Wait for both messages, whether delivered in one turn or two.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event.msg, EventMsg::TurnComplete)
+                    && session
+                        .messages()
+                        .iter()
+                        .filter(|m| m.role == "user")
+                        .count()
+                        == 3
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tx.send(Submission::new("end", Op::End)).unwrap();
+        task.await.unwrap();
+        let messages: Vec<_> = session
+            .messages()
+            .into_iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content)
+            .collect();
+        assert_eq!(messages, ["initial", "first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn queued_follow_up_survives_a_crash_before_the_first_model_call() {
+        let cwd = tempfile::tempdir().unwrap();
+        let next = || {
+            Submission::new(
+                "next",
+                UserInputPayload::new("next")
+                    .with_client_message_id("next")
+                    .with_try_steering(true),
+            )
+        };
+        {
+            let session = fresh_session(cwd.path(), "crash");
+            session.record(Message::user("initial"));
+            assert!(!session.set_busy());
+            session.enqueue_submission(session.intake(next()).unwrap());
+            session.begin_turn("turn", "first").await;
+            // Simulate a process exit before the engine drains its mailbox.
+        }
+        let resumed = resume_session(cwd.path(), "crash");
+        assert!(resumed.intake(next()).is_none(), "already accepted");
+        let mut retained: Vec<_> = resumed
+            .messages()
+            .into_iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content)
+            .collect();
+        retained.extend(queued_texts(&resumed));
+        assert_eq!(retained, ["initial", "next"]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_the_first_model_call_keeps_the_queue_order() {
+        let cwd = tempfile::tempdir().unwrap();
+        let session = fresh_session(cwd.path(), "order");
+        for (text, steer) in [("first", true), ("second", true), ("third", false)] {
+            session.enqueue_submission(Submission::new(
+                text,
+                UserInputPayload::new(text)
+                    .with_client_message_id(text)
+                    .with_try_steering(steer),
+            ));
+        }
+        assert!(!session.set_busy());
+        let first = session.pop_queue().unwrap();
+        let Op::UserInput(input) = first.op else {
+            unreachable!()
+        };
+        // The interrupt reaches the engine before the spawned task starts.
+        session.interrupt_turn();
+        crate::engine::builtin::run_turn(
+            &session,
+            &first.id,
+            &input,
+            &session.active_cancel_token().unwrap(),
+        )
+        .await;
+        session.requeue_unread_steering();
+        assert_eq!(queued_texts(&session), ["second", "third"]);
+    }
+
+    #[tokio::test]
+    async fn a_queued_follow_up_does_not_join_a_command_turn() {
+        let cwd = tempfile::tempdir().unwrap();
+        let skill_dir = cwd.path().join(".agents/skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: A demo skill.\n---\nbody",
+        )
+        .unwrap();
+        let llm = LlmClient::new_flaky_mock(0, LlmError::Other("unused".into()), "ok");
+        let agent = AgentState::new(llm, cwd.path())
+            .with_system_prompts([Message::system(DEFAULT_SYSTEM_PROMPT)]);
+        let session = Session::new("cmd", Arc::new(agent));
+        session.agent_state.open_mailbox();
+        for (text, cmd) in [("/demo", true), ("only tests", false)] {
+            let input = UserInputPayload::new(text)
+                .with_try_steering(true)
+                .with_client_message_id(text)
+                .with_is_cmd(cmd);
+            assert!(session.steer_user_input(text, &input));
+        }
+        session.requeue_unread_steering();
+        let first = session.pop_queue().unwrap();
+        let Op::UserInput(input) = first.op else {
+            unreachable!()
+        };
+        crate::engine::builtin::run_turn(&session, &first.id, &input, &CancellationToken::new())
+            .await;
+        let messages = session.messages();
+        let invoked = messages
+            .iter()
+            .filter_map(|m| m.tool_calls.as_ref())
+            .flatten()
+            .any(|call| call.function.name == "read_skill");
+        assert!(invoked, "the follow-up suppressed /demo");
+    }
+
     fn fresh_session(cwd: &Path, id: &str) -> Session {
         let (agent_state, _events) =
             AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd);
@@ -3940,6 +4458,75 @@ mod tests {
         let (agent_state, _events) =
             AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), cwd);
         Session::resume(id.to_owned(), agent_state)
+    }
+
+    #[tokio::test]
+    async fn queued_follow_ups_count_toward_auto_compaction() {
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_flaky_mock(0, LlmError::Other("unused".into()), "done");
+        let (state, mut events) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let mut session = Session::new("compact", state);
+        session.record(Message::user("original question"));
+        session.record(Message::assistant("previous answer"));
+        session.record_usage(&Usage {
+            prompt_tokens: 990,
+            ..Usage::default()
+        });
+        session.compact_override = Some(1_000);
+        assert!(!session.over_compact_limit());
+
+        for (id, text) in [("a", "first".to_owned()), ("b", "x".repeat(400))] {
+            session.enqueue_submission(Submission::new(
+                id,
+                UserInputPayload::new(text).with_try_steering(true),
+            ));
+        }
+        while let Some(sub) = session.pop_queue() {
+            let Op::UserInput(input) = sub.op else {
+                unreachable!()
+            };
+            crate::engine::builtin::run_turn(&session, &sub.id, &input, &CancellationToken::new())
+                .await;
+        }
+        let compacted = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event.msg, EventMsg::Compacted { .. }));
+        assert!(
+            compacted,
+            "no compaction, estimate {} with a limit of {}",
+            session.compaction_tokens(),
+            session.compact_limit()
+        );
+    }
+
+    #[tokio::test]
+    async fn steering_preference_has_no_effect_when_idle() {
+        let cwd = tempfile::tempdir().unwrap();
+        {
+            let session = fresh_session(cwd.path(), "idle");
+            session.enqueue_submission(user_submission("old", "restored", "old"));
+        }
+        let client = LlmClient::new_flaky_mock(0, LlmError::Other("unused".into()), "done");
+        let (state, _events) = AgentState::test_with_cwd_and_event_rx(client, cwd.path());
+        let session = Session::resume("idle".to_owned(), state);
+        assert!(!session.is_busy());
+        let submitted = session
+            .intake(Submission::new(
+                "fresh",
+                UserInputPayload::new("new").with_try_steering(true),
+            ))
+            .unwrap();
+        let Op::UserInput(input) = submitted.op else {
+            unreachable!()
+        };
+        assert_eq!(input.text(), "restored");
+        crate::engine::builtin::run_turn(
+            &session,
+            &submitted.id,
+            &input,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(queued_texts(&session), ["new"]);
     }
 
     fn system_record_count(cwd: &Path, id: &str) -> usize {

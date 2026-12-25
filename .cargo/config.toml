@@ -1,0 +1,7 @@
+# Microsoft MXC (`mxc-sdk`, the Windows sandbox) reports usage to Microsoft
+# from a release build unless this is empty, and Sakana Code sends no usage
+# telemetry: `core` refuses to sandbox with a build that would report
+# (`sandbox::windows`). Set here because a shell often cannot pass an empty
+# value (PowerShell and `cmd` delete the variable instead).
+[env]
+MXC_TELEMETRY_COMPONENT_PATH = ""

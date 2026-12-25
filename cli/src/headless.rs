@@ -45,7 +45,7 @@ use schema::{outcome_word, turn_failed};
 pub struct Options {
     /// Emit codex-aligned JSON Lines instead of human text.
     pub json: bool,
-    /// Write the final assistant message to this path before exiting.
+    /// Write the final assistant message to this path if the run completes.
     pub output_last_message: Option<PathBuf>,
     /// The session index the run registers in.
     pub store: Arc<SessionStore>,
@@ -67,16 +67,23 @@ pub async fn run(
     engine: Option<String>,
     opts: Options,
 ) -> Result<()> {
-    match run_inner(cwd, prompt, mode, allow_network, client, engine, &opts).await {
-        Ok(()) => Ok(()),
-        Err(e) if opts.json => {
-            // The exit below skips `main`, which logs every other fatal error.
-            log::error!("{e:#}");
-            println!("{}", turn_failed(&format!("{e:#}")));
-            std::process::exit(1);
-        }
-        Err(e) => Err(e),
+    run_inner(cwd, prompt, mode, allow_network, client, engine, &opts)
+        .await
+        .map_err(|e| fail(e, opts.json))
+}
+
+/// End a headless run on an error it cannot recover from.
+///
+/// With `json`, prints a `turn.failed` line on stdout and exits the process
+/// with code 1. Otherwise returns `error` for the caller to propagate.
+pub fn fail(error: anyhow::Error, json: bool) -> anyhow::Error {
+    if json {
+        // The exit below skips `main`, which logs every other fatal error.
+        log::error!("{error:#}");
+        println!("{}", turn_failed(&format!("{error:#}")));
+        std::process::exit(1);
     }
+    error
 }
 
 async fn run_inner(
@@ -113,6 +120,10 @@ async fn run_inner(
     let client = client
         .client()?
         .with_metadata([("client", "Sakana Code (headless)")])
+        .with_client_name(&format!(
+            "sakana-code-cli-headless/{}",
+            crate::update::VERSION
+        ))
         .with_retry();
     // Only for the model catalog; no picker reads the answer.
     drop(crate::tui::spawn_model_discovery());
@@ -181,13 +192,18 @@ async fn run_inner(
     let (mut exit_code, last_message, metrics) =
         drain::drain_turn(&mut convo, &sub_id, opts, &mut out, &mut log).await;
 
-    // `-o/--output-last-message`: persist the final assistant text — only
-    // when there is one, so file presence is a meaningful success signal.
-    // A write failure is reported but never masks the turn's exit code.
+    // `-o/--output-last-message`: persist the final assistant text. A run that
+    // did not complete leaves the file alone: its last message is an interim
+    // step, and writing it would destroy an earlier run's result.
     if let Some(path) = opts.output_last_message.as_deref() {
-        if last_message.is_empty() {
+        let skipped = match exit_code {
+            0 if !last_message.is_empty() => None,
+            0 => Some("no assistant message"),
+            _ => Some("run did not complete"),
+        };
+        if let Some(reason) = skipped {
             if !opts.json {
-                eprintln!("no assistant message; {} not written", path.display());
+                eprintln!("{reason}; {} not written", path.display());
             }
         } else if let Err(e) = write_last_message(&cwd, path, &last_message)
             .with_context(|| format!("writing last message to {}", path.display()))
@@ -198,9 +214,7 @@ async fn run_inner(
             } else {
                 eprintln!("error: {e:#}");
             }
-            if exit_code == 0 {
-                exit_code = 1;
-            }
+            exit_code = 1;
         }
     }
 
@@ -214,9 +228,8 @@ async fn run_inner(
         );
     }
 
-    // An error can reach the event stream before turn cleanup finishes.
-    // Wait for it here since process::exit skips pending tasks and drops.
-    convo.shutdown().await;
+    // Drop the conversation explicitly (cascades core shutdown) before exit.
+    drop(convo);
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

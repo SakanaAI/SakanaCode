@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::Store;
 use wasmtime_wasi::{WasiCtxView, WasiView};
-use wasmtime_wasi_http::p2::{WasiHttpCtxView, WasiHttpView};
+use wasmtime_wasi_http::{WasiHttpCtxView, WasiHttpView};
 
 use crate::client::message::Message;
 use crate::engine::common_tasks::spawn_compaction;
@@ -261,6 +261,11 @@ impl sakanacode::engine::host::Host for HostState {
                     return r#"{"type": "error"}"#.to_owned();
                 }
             }
+        }
+        // An engine records its opening input with the turn's first call, so
+        // the queued inputs that join the turn can only follow it from here.
+        if !cancel.is_cancelled() {
+            self.session.steer_queued_inputs(&submission_id);
         }
         let result = self.session.call_llm(&submission_id, &cancel).await;
         if cancel.is_cancelled() {

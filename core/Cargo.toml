@@ -50,11 +50,11 @@ percent-encoding = "2"
 toml = "0.8"
 path-clean = "1"
 glob = "0.3"
-cap-std = "3"
-cap-fs-ext = "3"
-wasmtime = "46"
-wasmtime-wasi = "46"
-wasmtime-wasi-http = "46"
+cap-std = "4"
+cap-fs-ext = "4"
+wasmtime = "48"
+wasmtime-wasi = "48"
+wasmtime-wasi-http = "48"
 log = "0.4.33"
 indexmap = "2.14.0"
 dirs = "6.0.0"
@@ -82,7 +82,9 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
+# Microsoft eXecution Containers: the Windows kernel sandbox (`sandbox::windows`).
+mxc-sdk = { version = "1.2", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.7"

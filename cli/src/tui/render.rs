@@ -60,13 +60,14 @@ fn draw_frame_at<W: Write>(
     let tail_h = app.tail_height(tw, th);
     let mut buf = Buffer::empty(Rect::new(0, 0, tw, tail_h));
     let cursor = app.render_tail_into(&mut buf);
+    let overlay = app.overlay_height(tw, th) as usize;
     if screen.needs_reflow(tw) {
         let replay = app.recent_committed_lines(tw, REFLOW_MAX_ROWS);
         screen.hard_clear(w)?;
-        screen.draw(w, (tw, th), &replay, &buf, cursor)?;
+        screen.draw(w, (tw, th), &replay, &buf, cursor, overlay)?;
     }
     let batch = app.peek_unflushed(tw);
-    screen.draw(w, (tw, th), &batch.lines, &buf, cursor)?;
+    screen.draw(w, (tw, th), &batch.lines, &buf, cursor, overlay)?;
     app.mark_flushed(batch.cursor);
     Ok(())
 }
@@ -107,6 +108,7 @@ mod tests {
     use super::super::app::Block;
     use super::*;
     use crossterm::event::KeyCode;
+    use sakanacode_core::middleware::ExtCmd;
     use sakanacode_core::protocol::EventMsg;
 
     const W: usize = 60;
@@ -115,7 +117,8 @@ mod tests {
     /// Just enough VT100 to replay our own output: prints, CR/LF with
     /// bottom-row scrolling into `scrolled`, CUU/CUD/CUF, CUP/ED/EL, SGR
     /// stripped. Anything scrolled off the top is IMMUTABLE, exactly like
-    /// real scrollback.
+    /// real scrollback. Erasing below from the first cell archives the screen
+    /// first, as tmux does.
     struct MiniTerm {
         rows: Vec<String>,
         scrolled: Vec<String>,
@@ -153,7 +156,7 @@ mod tests {
         }
 
         fn linefeed(&mut self) {
-            if self.row + 1 < H {
+            if self.row + 1 < self.rows.len() {
                 self.row += 1;
             } else {
                 self.scrolled.push(self.rows.remove(0));
@@ -190,7 +193,7 @@ mod tests {
                             .unwrap_or(if fin == 'J' || fin == 'K' { 0 } else { 1 });
                         match fin {
                             'A' => self.row = self.row.saturating_sub(n),
-                            'B' => self.row = (self.row + n).min(H - 1),
+                            'B' => self.row = (self.row + n).min(self.rows.len() - 1),
                             'C' => self.col += n,
                             'D' => self.col = self.col.saturating_sub(n),
                             'H' => {
@@ -199,6 +202,11 @@ mod tests {
                             }
                             'J' if n == 0 => {
                                 let (row, col) = (self.row, self.col);
+                                if (row, col) == (0, 0) {
+                                    let used = self.rows.iter().rposition(|r| !r.is_empty());
+                                    let used = used.map_or(0, |last| last + 1);
+                                    self.scrolled.extend_from_slice(&self.rows[..used]);
+                                }
                                 let keep: String = self.rows[row].chars().take(col).collect();
                                 self.rows[row] = keep;
                                 for r in &mut self.rows[row + 1..] {
@@ -221,6 +229,23 @@ mod tests {
             }
         }
 
+        /// Shorten the terminal to `height` rows: the rows below the cursor
+        /// go first, then the top ones scroll off.
+        fn shrink(&mut self, height: usize) {
+            self.rows.truncate(height.max(self.row + 1));
+            let off = self.rows.len() - height;
+            self.scrolled.extend(self.rows.drain(..off));
+            self.row -= off;
+        }
+
+        /// The numbers of the `transcript line`s held, oldest first.
+        fn transcript_lines(&self) -> Vec<usize> {
+            self.everything()
+                .lines()
+                .filter_map(|l| l.split("transcript line ").nth(1)?.trim().parse().ok())
+                .collect()
+        }
+
         fn everything(&self) -> String {
             let mut all = self.scrolled.clone();
             all.extend(self.rows.clone());
@@ -235,7 +260,7 @@ mod tests {
     /// One frame through the REAL `draw_frame_at` branching, at `tw` columns.
     fn frame_at(app: &mut App, screen: &mut Screen, term: &mut MiniTerm, tw: u16) -> String {
         let mut out = Vec::new();
-        draw_frame_at(app, screen, &mut out, (tw, H as u16)).unwrap();
+        draw_frame_at(app, screen, &mut out, (tw, term.rows.len() as u16)).unwrap();
         let raw = String::from_utf8(out).unwrap();
         term.feed(&raw);
         raw
@@ -439,16 +464,25 @@ mod tests {
         assert!(!out.contains("\x1b[2J") && !out.contains("an earlier line"));
     }
 
-    /// A resize while a full-screen flow (the Ctrl+O view, the picker, an
-    /// editor) held the terminal still reflows the chat it returns to.
+    /// A resize while a full-screen flow held the terminal still reflows the
+    /// chat it returns to: the picker and an editor reset the screen, the
+    /// Ctrl+O view only erases the tail.
     #[tokio::test]
     async fn a_width_change_under_a_full_screen_flow_reflows() {
+        for reset in [true, false] {
+            assert_reflows_after_full_screen_flow(reset);
+        }
+    }
+
+    fn assert_reflows_after_full_screen_flow(reset: bool) {
         let mut app = mk();
         let mut screen = Screen::new();
         app.commit(Block::Raw("an earlier line".into()));
         draw_frame_at(&mut app, &mut screen, &mut Vec::new(), (80, H as u16)).unwrap();
         screen.erase_tail(&mut Vec::new()).unwrap();
-        screen.reset();
+        if reset {
+            screen.reset();
+        }
 
         let mut out = Vec::new();
         draw_frame_at(&mut app, &mut screen, &mut out, (50, H as u16)).unwrap();
@@ -717,8 +751,8 @@ mod tests {
         term.feed(std::str::from_utf8(&out).unwrap());
     }
 
-    /// Exiting via `/exit` (after opening the `/` slash palette, which grows
-    /// the tail and scrolls the viewport up) flushes any pending transcript
+    /// Exiting via `/exit` (after opening the `/` slash palette, which covers
+    /// the rows above the tail) flushes any pending transcript
     /// lines and erases the entire live tail, parking the cursor immediately
     /// below the transcript with no composer, fish, status line, or palette
     /// gap left behind.
@@ -738,8 +772,8 @@ mod tests {
             "the composer is on screen before the exit"
         );
 
-        // Typing `/` opens the full 13-row slash palette and scrolls the
-        // viewport up; typing `exit` narrows the palette to `/exit`.
+        // Typing `/` opens the slash palette over the transcript; typing
+        // `exit` narrows it to `/exit`.
         typ(&mut app, "/");
         frame(&mut app, &mut screen, &mut term);
         assert!(
@@ -776,6 +810,255 @@ mod tests {
             "all rows from the cursor to the bottom of the screen are blank: {:?}",
             &term.rows[term.row..]
         );
+    }
+
+    fn skills(count: usize) -> Vec<ExtCmd> {
+        (0..count)
+            .map(|i| ExtCmd {
+                module_id: "@test/skills".into(),
+                name: format!("skill-{i}"),
+                descriptions: Default::default(),
+            })
+            .collect()
+    }
+
+    /// The palette lists every installed skill, so it can be longer than the
+    /// screen. Opening it must not push the transcript off, and the selection
+    /// stays in view past the last row shown.
+    #[tokio::test]
+    async fn long_slash_palette_keeps_the_transcript_on_screen() {
+        let mut app = mk();
+        app.set_ext_cmds(skills(40));
+        let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        for i in 0..30 {
+            app.commit(Block::Raw(format!("transcript line {i}")));
+        }
+        frame(&mut app, &mut screen, &mut term);
+
+        typ(&mut app, "/");
+        frame(&mut app, &mut screen, &mut term);
+        let visible = term.rows.join("\n");
+        assert!(visible.contains("transcript line"), "{visible}");
+        typ(&mut app, "usage");
+        frame(&mut app, &mut screen, &mut term);
+        let visible = term.rows.join("\n");
+        assert!(visible.contains("/usage"), "{visible}");
+        assert!(visible.contains("transcript line 28"), "{visible}");
+
+        for _ in 0.."usage".len() {
+            app.on_term_event(k(KeyCode::Backspace));
+        }
+        for _ in 0..20 {
+            app.on_term_event(k(KeyCode::Down));
+            frame(&mut app, &mut screen, &mut term);
+            let visible = term.rows.join("\n");
+            assert!(visible.contains("><> /"), "selection in view: {visible}");
+            assert!(visible.contains("transcript line"), "{visible}");
+        }
+    }
+
+    /// A chat whose transcript fills the screen, with the tail at the bottom.
+    fn full_chat() -> (App, Screen, MiniTerm) {
+        let mut app = mk();
+        let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        for i in 0..30 {
+            app.commit(Block::Raw(format!("transcript line {i}")));
+        }
+        frame(&mut app, &mut screen, &mut term);
+        (app, screen, term)
+    }
+
+    /// The palette and a modal open over the transcript: nothing scrolls,
+    /// and closing them puts every covered row back.
+    #[tokio::test]
+    async fn palette_and_modal_open_and_close_without_scrolling() {
+        let (mut app, mut screen, mut term) = full_chat();
+        let (rows, scrolled) = (term.rows.clone(), term.scrolled.clone());
+
+        typ(&mut app, "/");
+        frame(&mut app, &mut screen, &mut term);
+        assert!(term.rows.join("\n").contains("/help"), "palette is open");
+        assert_eq!(term.scrolled, scrolled, "opening the palette scrolls");
+        app.on_term_event(k(KeyCode::Backspace));
+        frame(&mut app, &mut screen, &mut term);
+        assert_eq!(term.rows, rows, "closing the palette restores the rows");
+
+        typ(&mut app, "/help");
+        frame(&mut app, &mut screen, &mut term);
+        app.on_term_event(k(KeyCode::Enter));
+        frame(&mut app, &mut screen, &mut term);
+        assert!(term.rows.join("\n").contains("esc close"), "modal is open");
+        app.on_term_event(k(KeyCode::Esc));
+        frame(&mut app, &mut screen, &mut term);
+        assert_eq!(term.rows, rows, "closing the modal restores the rows");
+        assert_eq!(term.scrolled, scrolled, "opening the modal scrolls");
+    }
+
+    /// Rows committed under an open palette, and the rows it covers, reach
+    /// the record once and in order, also when the tail is wiped under it.
+    #[tokio::test]
+    async fn rows_covered_by_the_palette_are_never_lost() {
+        let (mut app, mut screen, mut term) = full_chat();
+        typ(&mut app, "/");
+        frame(&mut app, &mut screen, &mut term);
+        for i in 30..33 {
+            app.commit(Block::Raw(format!("transcript line {i}")));
+            frame(&mut app, &mut screen, &mut term);
+        }
+        exit_frame(&mut app, &mut screen, &mut term);
+
+        let want: Vec<usize> = (0..33).collect();
+        assert_eq!(term.transcript_lines(), want, "{}", term.everything());
+    }
+
+    /// Wiping the tail prints the covered rows back, which can scroll the
+    /// first of them off a terminal that got shorter. The palette then covers
+    /// only what is still on screen, so no row reaches the record twice.
+    #[tokio::test]
+    async fn rows_scrolled_off_by_a_wipe_are_not_printed_again() {
+        let (mut app, mut screen, mut term) = full_chat();
+        typ(&mut app, "/");
+        frame(&mut app, &mut screen, &mut term);
+        term.shrink(7);
+        screen.resized(7);
+
+        // Ctrl+O wipes the tail before the resize is painted.
+        let mut out = Vec::new();
+        screen.erase_tail(&mut out).unwrap();
+        term.feed(&String::from_utf8(out).unwrap());
+        term.rows.resize(H, String::new());
+        screen.resized(H as u16);
+        frame(&mut app, &mut screen, &mut term);
+        app.on_term_event(k(KeyCode::Backspace));
+        frame(&mut app, &mut screen, &mut term);
+
+        let want: Vec<usize> = (0..30).collect();
+        assert_eq!(term.transcript_lines(), want, "{}", term.everything());
+    }
+
+    /// A terminal resized and back between two paints has moved its rows, so
+    /// the next frame repaints the tail even though the height is the same.
+    #[tokio::test]
+    async fn a_resize_and_back_repaints_the_tail() {
+        let (mut app, mut screen, mut term) = full_chat();
+        screen.resized(H as u16 + 6);
+        screen.resized(H as u16);
+        let raw = frame(&mut app, &mut screen, &mut term);
+        assert!(raw.contains("Ask Sakana Code"), "{raw}");
+    }
+
+    /// Growing brings rows back from scrollback in some terminals, which
+    /// pushes the tail down for good: shrinking back only takes the empty
+    /// rows below it.
+    #[tokio::test]
+    async fn a_resize_and_back_that_moves_the_tail_does_not_scroll() {
+        let mut app = mk();
+        let mut screen = Screen::new();
+        screen.start_at(0);
+        let mut term = MiniTerm::new();
+        app.commit(Block::Raw("transcript line 0".into()));
+        frame(&mut app, &mut screen, &mut term);
+        let empty = term.rows.iter().rev().take_while(|r| r.is_empty()).count();
+        assert!(empty > 0, "the chat leaves room below it");
+        term.rows.rotate_right(empty);
+        term.row += empty;
+        screen.resized((H + empty) as u16);
+        screen.resized(H as u16);
+        frame(&mut app, &mut screen, &mut term);
+
+        typ(&mut app, "/");
+        frame(&mut app, &mut screen, &mut term);
+        assert_eq!(term.scrolled, [""; 0], "opening the palette scrolls");
+    }
+
+    /// With empty rows below the tail, the palette opens into those and
+    /// covers nothing; it covers rows only once they run out.
+    #[tokio::test]
+    async fn a_short_chat_stays_visible_under_the_palette() {
+        for lines in 0..20 {
+            let mut app = mk();
+            let mut screen = Screen::new();
+            screen.start_at(0);
+            let mut term = MiniTerm::new();
+            for i in 0..lines {
+                app.commit(Block::Raw(format!("transcript line {i}")));
+            }
+            frame(&mut app, &mut screen, &mut term);
+            let (rows, scrolled) = (term.rows.clone(), term.scrolled.clone());
+            let blank = rows.iter().rev().take_while(|r| r.is_empty()).count();
+
+            typ(&mut app, "/");
+            frame(&mut app, &mut screen, &mut term);
+            assert!(term.rows.join("\n").contains("/help"), "palette is open");
+            assert_eq!(term.scrolled, scrolled, "nothing scrolls at {lines} lines");
+            let hidden = rows
+                .iter()
+                .filter(|r| r.contains("transcript line") && !term.rows.contains(r))
+                .count();
+            assert!(hidden <= 8usize.saturating_sub(blank), "{hidden} hidden");
+
+            app.on_term_event(k(KeyCode::Backspace));
+            frame(&mut app, &mut screen, &mut term);
+            assert_eq!(term.rows, rows, "closing restores {lines} lines");
+            assert_eq!(term.scrolled, scrolled);
+        }
+    }
+
+    /// A chat started from a prompt at the bottom has no empty rows below it,
+    /// however few rows it has printed.
+    #[tokio::test]
+    async fn a_short_chat_at_the_bottom_does_not_scroll() {
+        let mut app = mk();
+        let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        term.row = H - 1;
+        screen.start_at(term.row as u16);
+        for i in 0..3 {
+            app.commit(Block::Raw(format!("transcript line {i}")));
+        }
+        frame(&mut app, &mut screen, &mut term);
+        let (rows, scrolled) = (term.rows.clone(), term.scrolled.clone());
+
+        typ(&mut app, "/");
+        frame(&mut app, &mut screen, &mut term);
+        assert_eq!(term.scrolled, scrolled, "opening the palette scrolls");
+        app.on_term_event(k(KeyCode::Backspace));
+        frame(&mut app, &mut screen, &mut term);
+        assert_eq!(term.rows, rows, "closing the palette restores the rows");
+    }
+
+    /// The palette says how many commands it holds back, and fits a short
+    /// terminal with the selected one in view.
+    #[tokio::test]
+    async fn a_windowed_palette_counts_the_rest_and_fits_the_screen() {
+        for height in [H, 10, 7] {
+            let mut app = mk();
+            app.set_ext_cmds(skills(13));
+            let mut screen = Screen::new();
+            let mut term = MiniTerm::new();
+            term.shrink(height);
+            typ(&mut app, "/skill");
+            for _ in 0..14 {
+                frame(&mut app, &mut screen, &mut term);
+                let visible = term.rows.join("\n");
+                assert!(
+                    visible.contains("><> /skill"),
+                    "at {height} rows: {visible}"
+                );
+                let listed = term
+                    .rows
+                    .iter()
+                    .filter(|r| r.replace("><>", "").trim_start().starts_with('/'))
+                    .count();
+                if height > 7 {
+                    let more = format!("… {} more", 13 - listed);
+                    assert!(visible.contains(&more), "{more} at {height}: {visible}");
+                }
+                app.on_term_event(k(KeyCode::Down));
+            }
+        }
     }
 
     /// Exiting mid-turn keeps what the turn streamed: the live text is the

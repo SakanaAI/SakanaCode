@@ -14,6 +14,7 @@ env:
 jobs:
 
   protocol:
+    name: protocol (Linux)
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
@@ -47,13 +48,13 @@ jobs:
   # build.rs, so compile them once here and hand the components to the jobs
   # that need them.
   std_modules:
+    name: std modules (Linux)
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
+    # Installs the toolchain that `rust-toolchain.toml` pins.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: wasm32-wasip1
+      run: rustup toolchain install --no-self-update
     - name: Install cargo-component
       uses: taiki-e/install-action@v2
       with:
@@ -89,13 +90,21 @@ jobs:
         if-no-files-found: error
 
   tests:
+    name: tests (${{ matrix.dir }}, ${{ matrix.os.name }})
     needs: std_modules
     strategy:
+      # A failure on one OS must not hide the result on the other.
+      fail-fast: false
       matrix:
+        os:
+          - name: Linux
+            runner: ubuntu-latest
+          - name: macOS
+            runner: macos-latest
         dir:
           - core
           - cli
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os.runner }}
     steps:
     - uses: actions/checkout@v7
 
@@ -135,10 +144,9 @@ jobs:
         # apt writes the .deb files back as root; the cache save step runs as
         # the runner user and needs to read them.
         sudo chown -R "$(id -u):$(id -g)" "$APT_ARCHIVES"
+    # Installs the toolchain that `rust-toolchain.toml` pins.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: x86_64-unknown-linux-gnu,wasm32-wasip1
+      run: rustup toolchain install --no-self-update
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@v2
       with:
@@ -165,9 +173,10 @@ jobs:
           ln -sf "../../std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm"
           ln -sf "../../std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
         done
-    # ts-rs never prunes, so wipe first to catch removed types.
+    # ts-rs never prunes, so wipe first to catch removed types. The bindings
+    # do not depend on the OS, so one leg is enough.
     - name: Check TypeScript bindings are up to date
-      if: matrix.dir == 'core'
+      if: matrix.dir == 'core' && runner.os == 'Linux'
       run: |
         rm -f core/bindings/*.ts
         cargo test --manifest-path core/Cargo.toml export_bindings
@@ -184,7 +193,7 @@ jobs:
     # A writable workspace is sandboxed with bubblewrap. Ubuntu lets only
     # profiled binaries create user namespaces, so lift that for bwrap.
     - name: Set up bubblewrap
-      if: matrix.dir == 'core'
+      if: matrix.dir == 'core' && runner.os == 'Linux'
       run: |
         sudo apt-get update -o Acquire::Languages=none
         sudo apt-get install -y --no-install-recommends bubblewrap
@@ -199,6 +208,7 @@ jobs:
         directory: ${{ matrix.dir }}
 
   lints:
+    name: lints (${{ matrix.dir }}, Linux)
     needs: std_modules
     strategy:
       matrix:
@@ -245,10 +255,9 @@ jobs:
         # apt writes the .deb files back as root; the cache save step runs as
         # the runner user and needs to read them.
         sudo chown -R "$(id -u):$(id -g)" "$APT_ARCHIVES"
+    # Installs the toolchain that `rust-toolchain.toml` pins.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: x86_64-unknown-linux-gnu,wasm32-wasip1
+      run: rustup toolchain install --no-self-update
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@v2
       with:
@@ -287,3 +296,61 @@ jobs:
         command: clippy
         args: --tests -- -D warnings
         directory: ${{ matrix.dir }}
+
+  windows:
+    name: lints and sandbox tests (Windows)
+    needs: std_modules
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    # Installs the toolchain that `rust-toolchain.toml` pins.
+    - name: Install Rust toolchain
+      run: rustup toolchain install --no-self-update
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          core
+          cli
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Download std module components
+      uses: actions/download-artifact@v8
+      with:
+        name: std-modules
+        path: ${{ runner.temp }}/std-modules
+    # Git checks symbolic links out as plain files on Windows, so copy what
+    # `core/embedded_wasm` and `core/protocol` link to.
+    - name: Copy embedded std modules and protocol
+      run: |
+        set -eu
+        for wasm in "$RUNNER_TEMP"/std-modules/*/*.wasm; do
+          name=$(basename "$wasm" .wasm)
+          cp "$wasm" "std_modules/$name/$name.wasm"
+          rm -f "core/embedded_wasm/$name.wasm" "core/embedded_wasm/$name.toml"
+          cp "$wasm" "core/embedded_wasm/$name.wasm"
+          cp "std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
+        done
+        rm -f core/protocol
+        cp -r protocol core/protocol
+    - name: Format check
+      run: |
+        cargo fmt --manifest-path core/Cargo.toml --check
+        cargo fmt --manifest-path cli/Cargo.toml --check
+    - name: clippy
+      run: |
+        cargo clippy --manifest-path core/Cargo.toml --tests -- -D warnings
+        cargo clippy --manifest-path cli/Cargo.toml --tests -- -D warnings
+    - name: Run the Windows sandbox tests
+      run: cargo test --manifest-path core/Cargo.toml --lib -- sandbox::windows tools::builtins::powershell
+    - name: Check that MXC cannot report usage
+      run: |
+        set -euo pipefail
+        cargo build --release --manifest-path core/Cargo.toml -p mxc-sdk
+        routed="$(grep -rl --include=provider_def.rs 'IS_UTC_ROUTED: bool = true' core/target/release/build || true)"
+        if [ -n "$routed" ]; then
+          echo "::error::mxc-sdk was built to report usage to Microsoft: ${routed}"
+          exit 1
+        fi

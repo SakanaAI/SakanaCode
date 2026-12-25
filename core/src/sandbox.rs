@@ -1,18 +1,18 @@
-//! Kernel sandbox for the processes the agent spawns (`bash`): one backend per
-//! OS, each enforcing the OS-neutral path rules of [`Policy`]. Every OS choice
-//! lives in this file.
-#![cfg_attr(target_os = "windows", allow(dead_code))]
+//! Kernel sandbox for the processes the agent spawns (`bash`; `powershell` on
+//! Windows): one backend per OS, each enforcing the OS-neutral path rules of
+//! [`Policy`]. Every OS choice lives in this file.
 
 #[cfg(target_os = "linux")]
 mod linux;
 // Pure text, so Linux CI tests the profile too.
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::path::Path;
 use std::process::Stdio;
 
-use anyhow::Context as _;
 use tokio::process::Command;
 
 use crate::policy::Policy;
@@ -24,12 +24,27 @@ pub use linux::warning;
 use linux::{confine, name};
 #[cfg(target_os = "macos")]
 use macos::confine;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::spawn;
+#[cfg(target_os = "windows")]
+pub use windows::warning;
+#[cfg(target_os = "windows")]
+use windows::{confine, name};
 
-/// What confines `bash` under `policy` in `cwd`, proven by running
-/// `bash -c true` there the way a confined tool call does; the error is why
-/// such calls are refused.
+/// What confines the shell under `policy` in `cwd`, proven by running a no-op
+/// there the way a confined tool call does; the error is why such calls are
+/// refused.
 pub async fn backend(policy: &Policy, cwd: &Path) -> anyhow::Result<String> {
     let name = name(policy)?;
+    prove(policy, cwd).await?;
+    Ok(name)
+}
+
+/// `bash -c true` under `policy` in `cwd`.
+#[cfg(not(target_os = "windows"))]
+async fn prove(policy: &Policy, cwd: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     let out = command(policy, cwd, "bash")?
         .args(["-c", "true"])
         .stdin(Stdio::null())
@@ -45,8 +60,12 @@ pub async fn backend(policy: &Policy, cwd: &Path) -> anyhow::Result<String> {
         status.success(),
         "sandboxed `bash -c true` failed: {status} {said}"
     );
-    Ok(name)
+    Ok(())
 }
+
+/// MXC starts confined processes itself, so it proves itself too.
+#[cfg(target_os = "windows")]
+use windows::prove;
 
 /// What a policy asks for and this host's sandbox does not give, with the
 /// cause, for a host program to show.
@@ -72,7 +91,7 @@ impl std::fmt::Display for Warning {
 }
 
 /// Nothing here: the sandbox holds every rule or refuses.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn warning(_policy: &Policy) -> Option<Warning> {
     None
 }
@@ -134,13 +153,13 @@ fn detach_from_terminal(cmd: &mut Command) {
 }
 
 /// No backend, so confined modes refuse to run commands.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn name(_policy: &Policy) -> anyhow::Result<String> {
     anyhow::bail!("this OS has no kernel sandbox")
 }
 
 /// No backend: fail closed rather than silently run unconfined.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn confine(
     _policy: &Policy,
     _home: Option<&Path>,
@@ -160,6 +179,14 @@ mod tests {
     use std::process::Output;
 
     use super::*;
+
+    /// Set to test a host without `bwrap`.
+    #[cfg(target_os = "linux")]
+    const NO_BWRAP: &str = "SAKANACODE_TEST_NO_BWRAP";
+
+    /// Names the folder standing in for WSL's interop sockets; empty for none.
+    #[cfg(target_os = "linux")]
+    const WSL_INTEROP: &str = "SAKANACODE_TEST_WSL_INTEROP";
 
     /// A workspace under home, since temp is always writable.
     pub(super) fn workspace() -> tempfile::TempDir {
@@ -737,10 +764,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_host_without_bwrap_runs_on_landlock_alone_and_warns() {
-        const NO_BWRAP: &str = "SAKANACODE_TEST_NO_BWRAP";
         let ws = workspace();
         std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
         let policy = Policy::workspace_write([ws.path().to_owned()]);
+        // As a host that is not WSL: WSL has no such fallback.
+        if std::env::var_os(WSL_INTEROP).is_none() {
+            return again_with(&[(WSL_INTEROP, "")]).await;
+        }
         // A host that has `bwrap`: once more, as one that has none.
         let Some(warning) = warning(&policy) else {
             assert_eq!(std::env::var_os(NO_BWRAP), None);
@@ -764,6 +794,81 @@ mod tests {
         // Nothing to warn of where the policy has no trap files.
         let read_only = Policy::read_only([ws.path().to_owned()]);
         assert_eq!(super::warning(&read_only), None);
+    }
+
+    /// The policies that confine a command, with and without trap files.
+    #[cfg(target_os = "linux")]
+    fn confining(ws: &Path) -> [Policy; 3] {
+        [
+            Policy::read_only([ws.to_owned()]),
+            Policy::workspace_write([ws.to_owned()]),
+            Policy::full_access().allow_network(false),
+        ]
+    }
+
+    /// The sockets that start Windows programs are hidden under every policy.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn on_wsl_no_confined_command_reaches_the_interop_sockets() {
+        let ws = workspace();
+        let Some(interop) = std::env::var_os(WSL_INTEROP) else {
+            // Without a usable `bwrap` the host refuses instead: the next test.
+            if warning(&Policy::workspace_write([ws.path().to_owned()])).is_some() {
+                return;
+            }
+            let interop = workspace();
+            std::fs::write(interop.path().join("1_interop"), "").unwrap();
+            let interop = interop.path().to_str().unwrap();
+            let socket = format!("{interop}/1_interop");
+            return again_with(&[(WSL_INTEROP, interop), ("WSL_INTEROP", &socket)]).await;
+        };
+        let interop = Path::new(&interop);
+        let script = format!(
+            "ls -A {} && echo \"${{WSL_INTEROP-unset}}\"",
+            interop.display()
+        );
+        for policy in confining(ws.path()) {
+            assert_eq!(warning(&policy), None);
+            let backend = backend(&policy, ws.path()).await.unwrap();
+            assert!(backend.starts_with("bubblewrap + Landlock"), "{backend}");
+            let out = run(&policy, ws.path(), &script).await;
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "unset\n", "{out:?}");
+        }
+        // Full access confines nothing, and keeps Windows programs.
+        let backend = backend(&Policy::full_access(), ws.path()).await.unwrap();
+        assert!(!backend.contains("bubblewrap"), "{backend}");
+        let out = run(&Policy::full_access(), ws.path(), &script).await;
+        let socket = interop.join("1_interop");
+        let reached = format!("1_interop\n{}\n", socket.display());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), reached, "{out:?}");
+    }
+
+    /// Landlock alone leaves the sockets in reach, so WSL has no fallback.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn on_wsl_a_host_without_bwrap_refuses_confined_commands() {
+        let ws = workspace();
+        if std::env::var_os(NO_BWRAP).is_none() {
+            let interop = ws.path().to_str().unwrap();
+            return again_with(&[(NO_BWRAP, "1"), (WSL_INTEROP, interop)]).await;
+        }
+        for policy in confining(ws.path()) {
+            let Some(Warning::NoShell(why)) = warning(&policy) else {
+                panic!("{:?}", warning(&policy));
+            };
+            assert!(why.starts_with("/usr/bin/bwrap "), "{why}");
+            assert!(why.contains("WSL"), "{why}");
+            let refused = command(&policy, ws.path(), "bash").unwrap_err();
+            assert!(format!("{refused:#}").contains(&why), "{refused:#}");
+            let unavailable = backend(&policy, ws.path()).await.unwrap_err();
+            assert!(format!("{unavailable:#}").contains(&why), "{unavailable:#}");
+        }
+        // Full access needs no `bwrap`, here as on any host.
+        assert_eq!(warning(&Policy::full_access()), None);
+        let backend = backend(&Policy::full_access(), ws.path()).await.unwrap();
+        assert!(!backend.contains("bubblewrap"), "{backend}");
+        let out = run(&Policy::full_access(), ws.path(), "true").await;
+        assert!(out.status.success(), "{out:?}");
     }
 
     /// A host program can replace a trap file while a command runs (Git

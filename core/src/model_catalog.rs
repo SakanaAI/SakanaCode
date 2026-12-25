@@ -234,12 +234,8 @@ impl CacheFile {
 
     /// Atomic replace, so a crash or a second app never leaves a torn file.
     fn write(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path)
+        let bytes = serde_json::to_vec_pretty(self)?;
+        crate::ioutils::write_atomic(path, &bytes)
     }
 }
 

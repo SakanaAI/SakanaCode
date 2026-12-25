@@ -30,7 +30,7 @@ use crate::constants::policy::{
     ALWAYS_WRITABLE, PROTECTED_WRITE_SUBPATHS, SECRET_SUBPATHS, UNMOVABLE_DIR_SUBPATHS,
 };
 use crate::pathutils::{
-    anchor, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
+    anchor, name_folded, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
 };
 
 /// How much filesystem write access the agent's tools have.
@@ -377,7 +377,6 @@ impl Policy {
     // checks above: system paths stay readable so processes can start.
 
     /// Paths a confined process may write; `None`: anywhere.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn writable_paths(&self) -> Option<Vec<PathBuf>> {
         let always = ALWAYS_WRITABLE.iter().map(PathBuf::from);
         match self.write_mode {
@@ -402,6 +401,7 @@ impl Policy {
     /// Paths inside the workspace that are not allowed to be unlinked.
     ///
     /// This is to prevent a jailbreak attempt via renaming the protected directory.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn unlink_denied_paths(&self) -> Vec<PathBuf> {
         match self.write_mode {
             WriteMode::Workspace => self
@@ -414,7 +414,6 @@ impl Policy {
     }
 
     /// File contents a confined process may not read.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn hidden(&self, home: Option<&Path>) -> Option<Hidden> {
         match self.read_mode {
             ReadMode::Denied => Some(Hidden::Everything),
@@ -429,7 +428,6 @@ impl Policy {
     }
 
     /// Secrets a confined process may never read, overriding everything.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn secret_paths(&self, home: Option<&Path>) -> Vec<PathBuf> {
         let confines_home = matches!(
             self.read_mode,
@@ -442,7 +440,6 @@ impl Policy {
     }
 
     /// Whether a confined process may reach the network.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) const fn allows_network(&self) -> bool {
         self.allow_network
     }
@@ -451,7 +448,6 @@ impl Policy {
 /// File contents a confined process may not read; metadata stays visible so
 /// path lookup still works.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum Hidden {
     /// Every file.
     Everything,
@@ -481,25 +477,6 @@ fn trap_paths(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 fn within_protected_subpath(path: &Path, protected: &[PathBuf]) -> bool {
     let path = name_folded(&path.clean());
     protected.iter().any(|at| path.starts_with(name_folded(at)))
-}
-
-/// `path` with what a case-insensitive volume ignores in a name removed:
-/// case, and the invisible characters HFS+ skips. Upper then lower also
-/// folds `ſ` (U+017F), the Kelvin sign (U+212A) and ligatures such as `ﬁ`,
-/// which lowercasing alone leaves apart from `s`, `k` and `fi`.
-///
-/// A volume that keeps such spellings apart has `.Cargo` refused although
-/// it is not `.cargo` there: the accepted cost of deciding without asking
-/// the volume.
-fn name_folded(path: &Path) -> PathBuf {
-    let folded = path.to_string_lossy().to_uppercase().to_lowercase();
-    let skipped_by_hfs = |c| {
-        matches!(
-            c,
-            '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
-        )
-    };
-    PathBuf::from(folded.replace(skipped_by_hfs, ""))
 }
 
 /// Whether `path` is one of `protected` or lies beneath one, as the volume
@@ -579,6 +556,7 @@ where
 /// directory enclosing them, `root` included. Parent chains are resolved and
 /// the final component is kept, matching the path the kernel sees for an
 /// unlink, so callers can emit each path verbatim as a literal deny.
+#[cfg_attr(windows, allow(dead_code))]
 fn enumerate_unlink_policy_denied_paths<P>(root: P) -> impl Iterator<Item = PathBuf>
 where
     P: AsRef<Path>,

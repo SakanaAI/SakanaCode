@@ -4,11 +4,13 @@
 //! private fields) and the small public surface `tui::run` drives. Each
 //! concern lives in its own file: input in `keys`/`composer`, protocol
 //! folding in `events`, painting in `transcript`/`chrome`, permission modes
-//! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`.
+//! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`, the
+//! Ctrl+R search in `history_search`.
 
 mod chrome;
 mod composer;
 mod events;
+mod history_search;
 mod keys;
 mod modal;
 mod modes;
@@ -173,6 +175,9 @@ pub struct App {
     /// The Ctrl+O tool call view. While open it owns the keyboard and the
     /// whole screen (see [`tool_view`]).
     tool_view: Option<tool_view::ToolView>,
+    /// The Ctrl+R prompt history search. While open it owns the keyboard, and
+    /// its match paints in place of the draft (see [`history_search`]).
+    history_search: Option<history_search::HistorySearch>,
     /// Models the endpoint offers, fetched once at startup. `None` until
     /// discovery answers; the picker falls back to its static list meanwhile.
     known_models: Option<Vec<String>>,
@@ -237,6 +242,7 @@ impl App {
             ext_cmds: Vec::new(),
             modal: None,
             tool_view: None,
+            history_search: None,
             known_models: None,
             model_due: None,
             update: None,

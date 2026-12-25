@@ -1,8 +1,7 @@
 //! Native-path helpers.
 //!
-//! The policy decides lexically, then asks where the filesystem would really
-//! act. The helpers keep the platform's own path syntax, because a Windows
-//! path carries a drive or UNC prefix and separates components with `\`.
+//! Paths keep the platform's own syntax: a Windows path carries a drive or
+//! UNC prefix and separates components with `\`.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -15,9 +14,11 @@ use cap_std::fs::{Dir, OpenOptions};
 
 use crate::constants::policy::MAX_SYMLINK_HOPS;
 
-/// `path` with `/` written as `\` on Windows. The module SDK spells every
-/// path with `/`, and a verbatim path (`\\?\C:\dir`, what `canonicalize`
-/// returns) only keeps its meaning with `\`: `//?/C:/dir` is a UNC share.
+/// Convert `/` to the native separator on Windows.
+///
+/// Module paths always spell separators as `/`. On Windows this also keeps a
+/// verbatim path (`\\?\C:\dir`) meaningful; on other platforms `path` is
+/// returned unchanged.
 pub fn native_separators(path: &str) -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(path.replace('/', "\\"))
@@ -26,14 +27,58 @@ pub fn native_separators(path: &str) -> PathBuf {
     }
 }
 
-/// Resolve symlinks while preserving native path prefixes and non-existent trailing components.
+/// Resolve `path` against `base` when it is relative.
 ///
-/// A link target is walked as the system walks it: what it treats as a
-/// directory, by a `..` or by ending in a separator or `.`, must be one, or
-/// the link opens nothing. A `..` in `path` itself is taken lexically, so a
-/// missing tail still resolves.
+/// Absolute paths pass through unchanged.
+pub fn resolve_relative(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_owned()
+    } else {
+        base.join(path)
+    }
+}
+
+/// Return whether `name` is one file name, not a path or traversal.
 ///
-/// Return `None` if a symlink cannot be read or the hop cap is exceeded, so resolution fails closed.
+/// A bare name has one normal component and no `/` or `\` on any platform.
+/// A Windows drive-relative name such as `C:foo` is refused; a colon in a
+/// Unix file name stays valid.
+pub fn is_bare_file_name(name: &str) -> bool {
+    if name.contains(['/', '\\']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+/// Fold a path name the way a case-insensitive volume compares it.
+///
+/// Case and the invisible characters HFS+ skips are removed. Characters such
+/// as `ſ`, the Kelvin sign, and ligatures are folded to the letters they
+/// compare with.
+pub fn name_folded(path: &Path) -> PathBuf {
+    // A volume that keeps such spellings apart has `.Cargo` refused although
+    // it is not `.cargo` there: the accepted cost of deciding without asking
+    // the volume.
+    let folded = path.to_string_lossy().to_uppercase().to_lowercase();
+    let skipped_by_hfs = |c| {
+        matches!(
+            c,
+            '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+        )
+    };
+    PathBuf::from(folded.replace(skipped_by_hfs, ""))
+}
+
+/// Resolve symlinks, preserving native prefixes and a missing tail.
+///
+/// A link target must resolve as the filesystem would: a component it treats
+/// as a directory (by `..`, a trailing separator, or `.`) must be one. A `..`
+/// in `path` itself is lexical, so a missing tail still resolves.
+///
+/// # Returns
+///
+/// `None` when a symlink cannot be read or the hop limit is exceeded.
 pub fn resolve_symlinks(path: &Path) -> Option<PathBuf> {
     let mut hops = 0usize;
     // How many components at the front of the queue a link target supplied.
@@ -119,7 +164,9 @@ fn is_anchor(component: &Component) -> bool {
     matches!(component, Component::Prefix(_) | Component::RootDir)
 }
 
-/// The root a walk of `path` starts from: `/` on Unix, `C:\` or
+/// Get the root a walk of `path` starts from.
+///
+/// This is `/` on Unix, or a drive or UNC prefix such as `C:\` or
 /// `\\server\share\` on Windows.
 pub fn anchor(path: &Path) -> PathBuf {
     path.components()
@@ -128,15 +175,21 @@ pub fn anchor(path: &Path) -> PathBuf {
         .collect()
 }
 
-/// Open the directory holding `rel` beneath `root` and return it with the
-/// file name, following no symlink in any component of either path.
+/// Open a path's parent without following symlinks in any component.
 ///
-/// The walk starts at the path's own anchor, so the drive and UNC prefixes
-/// survive rather than being flattened into a Unix-looking root. Every
-/// component is opened with `O_NOFOLLOW` semantics, which closes the window
-/// after [`resolve_symlinks`]: a component that became a symlink after the
-/// policy check fails here instead of redirecting the caller. With `create`,
-/// directories missing below `root` are made on the way.
+/// `rel` names a file below `root`; the directory holding it is opened
+/// without following a symlink on the way. The walk starts at the path's own
+/// anchor, so drive and UNC prefixes survive. With `create`, missing
+/// directories below `root` are made on the way.
+///
+/// # Returns
+///
+/// The opened directory and `rel`'s file name.
+///
+/// # Errors
+///
+/// When `rel` names no file, a component is a symlink or cannot be opened,
+/// or a missing directory cannot be created.
 pub fn open_parent_nofollow<'a>(
     root: &Path,
     rel: &'a Path,
@@ -166,8 +219,15 @@ pub fn open_parent_nofollow<'a>(
     Ok((dir, Path::new(leaf)))
 }
 
-/// Open a regular file for reading without following a symlink in any
-/// component of `path`, the leaf included.
+/// Open a regular file for reading without following symlinks.
+///
+/// No component of `path`, including the leaf, may be a symlink; only a
+/// regular file is accepted.
+///
+/// # Errors
+///
+/// When a component is a symlink, the path is not a regular file, or the
+/// open fails.
 pub fn open_nofollow(path: &Path) -> io::Result<std::fs::File> {
     let root = anchor(path);
     let rel = path.strip_prefix(&root).unwrap_or(path);
@@ -194,10 +254,15 @@ pub fn open_nofollow(path: &Path) -> io::Result<std::fs::File> {
     Ok(file.into_std())
 }
 
-/// Atomic, permission-preserving write of `content` to `rel` within `dir`:
-/// temp sibling, then rename over the target, carrying an existing file's
-/// mode across so a `0755` script is not silently stripped to `0644`. Every
-/// path is resolved from `dir`'s pinned inode, so the write cannot escape it.
+/// Atomically write `content` to `rel` under `dir`, keeping its permissions.
+///
+/// A replacement keeps an existing file's permissions, so an executable does
+/// not lose that bit. Every path is resolved from `dir`, so the write cannot
+/// escape it.
+///
+/// # Errors
+///
+/// When the parent cannot be created or the file cannot be replaced.
 pub fn write_atomic_in_dir(dir: &Dir, rel: &Path, content: &[u8]) -> io::Result<()> {
     if let Some(parent) = rel.parent() {
         if !parent.as_os_str().is_empty() {
@@ -267,6 +332,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         (dir, root)
+    }
+
+    #[test]
+    fn bare_file_names_refuse_paths_and_traversal() {
+        assert!(is_bare_file_name("tool"));
+        assert!(is_bare_file_name("tool.exe"));
+        assert!(!is_bare_file_name(""));
+        assert!(!is_bare_file_name("."));
+        assert!(!is_bare_file_name(".."));
+        assert!(!is_bare_file_name("dir/tool"));
+        assert!(!is_bare_file_name(r"dir\tool"));
+        #[cfg(windows)]
+        assert!(!is_bare_file_name("C:tool"));
+    }
+
+    #[test]
+    fn resolve_relative_joins_only_relative_paths() {
+        let base = Path::new("base");
+        let absolute = std::env::temp_dir().join("manifest.toml");
+
+        assert_eq!(
+            resolve_relative(base, Path::new("manifest.toml")),
+            base.join("manifest.toml")
+        );
+        assert_eq!(resolve_relative(base, &absolute), absolute);
+    }
+
+    #[test]
+    fn name_folded_ignores_case_and_invisible_characters() {
+        assert_eq!(name_folded(Path::new(".Cargo")), PathBuf::from(".cargo"));
+        assert_eq!(
+            name_folded(Path::new(".car\u{200c}go")),
+            PathBuf::from(".cargo")
+        );
     }
 
     /// Preserve the native root while normalizing a path that does not exist yet.

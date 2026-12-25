@@ -41,6 +41,9 @@ Workspace: {{ cwd }}
 {%- endif %}
 {%- endif %}
 Current date (UTC): {{ current_date }}
+{%- if active_model %}
+Active model: {{ active_model }}{% if reasoning_effort %} (reasoning effort: {{ reasoning_effort }}){% endif %}.
+{%- endif %}
 {%- if (ui_kind | lower) == "gui" %}
 You are communicating with the user via a graphical user interface (not via a text terminal). Your output is expected to be in Markdown format, and links in Markdown are clickable.
 However, inline images (e.g. `![...](...)`) are only available if you have UI plugins that enable them.

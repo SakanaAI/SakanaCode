@@ -30,22 +30,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::process::Command;
 
 use super::{seccomp, ENTERS, INNER_STEP};
+use crate::constants::sandbox::{DEFAULT_BWRAP_PATH, WSL_INTEROP_DIR, WSL_INTEROP_ENVS};
 use crate::policy::Policy;
 use crate::providers;
 
-/// The distribution's binary, never one found on `PATH`: Ubuntu's AppArmor
-/// profile allows user namespaces to this path only, and `PATH` can hold a
-/// folder the agent writes to.
-pub(super) const SYSTEM: &str = "/usr/bin/bwrap";
-
-/// Why this launch goes without [`SYSTEM`], or `None` where it is used.
-/// - That it works is remembered for the run. From then on a launch that
-///   fails is an error: a command that breaks `bwrap` must not earn the next
-///   one the weaker sandbox.
-/// - Any other answer is asked again, so a host that recovers gets the mounts
-///   back.
-/// - `Err`: the probe did not run or failed for no reason the host gives,
-///   which is no answer.
+/// Probe whether bwrap works; return the reason if it is unusable here.
+///
+/// # Returns
+///
+/// - Ok(None): if it works.
+/// - Ok(Some(msg)): if not, return the error message explaining why.
+/// - Err(e): the probe did not run successfully.
 pub(super) fn unusable_here() -> io::Result<Option<String>> {
     static WORKS: AtomicBool = AtomicBool::new(false);
     if !WORKS.load(Ordering::Relaxed) {
@@ -53,7 +48,7 @@ pub(super) fn unusable_here() -> io::Result<Option<String>> {
             Ok(None) => WORKS.store(true, Ordering::Relaxed),
             // Unless a probe beside this one found it working meanwhile.
             other if !WORKS.load(Ordering::Relaxed) => {
-                return Ok(other?.map(|why| format!("{SYSTEM} {why}")));
+                return Ok(other?.map(|why| format!("{DEFAULT_BWRAP_PATH} {why}")));
             }
             _ => {}
         }
@@ -61,6 +56,8 @@ pub(super) fn unusable_here() -> io::Result<Option<String>> {
     Ok(None)
 }
 
+/// Implementation of the probe used in the above `unusable_here`
+///
 /// What the host answers: `--version`, `--help`, then a trial launch, since a
 /// container or an AppArmor profile can refuse the user namespace.
 fn probe() -> io::Result<Option<String>> {
@@ -69,18 +66,20 @@ fn probe() -> io::Result<Option<String>> {
     if std::env::var_os("SAKANACODE_TEST_NO_BWRAP").is_some() {
         return Ok(Some("is not installed (install bubblewrap)".into()));
     }
+
     let run = |args: &[&str]| {
-        let mut system = std::process::Command::new(SYSTEM);
+        let mut system = std::process::Command::new(DEFAULT_BWRAP_PATH);
         system.args(args).env_clear().output()
     };
     let says = |option: &str| {
         let said = run(&[option])?;
         if !said.status.success() {
-            let failed = format!("{SYSTEM} {option}: {}", said.status);
+            let failed = format!("{DEFAULT_BWRAP_PATH} {option}: {}", said.status);
             return Err(io::Error::other(failed));
         }
         Ok([said.stdout, said.stderr].concat())
     };
+
     let version = match says("--version") {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(Some("is not installed (install bubblewrap)".into()));
@@ -90,15 +89,17 @@ fn probe() -> io::Result<Option<String>> {
         }
         said => said?,
     };
+
     if let Some(why) = unusable(&version, &says("--help")?) {
         return Ok(Some(why));
     }
     let namespace = ["--unshare-user", "--cap-drop", "ALL", "--ro-bind", "/", "/"];
-    let trial = run(&[&namespace[..], &[SYSTEM, "--version"]].concat())?;
+    let trial = run(&[&namespace[..], &[DEFAULT_BWRAP_PATH, "--version"]].concat())?;
     if trial.status.success() {
         return Ok(None);
     }
     let said = String::from_utf8_lossy(&trial.stderr);
+
     // Switched off by the administrator: `bwrap` reports it like a full table.
     let limit = std::fs::read_to_string("/proc/sys/user/max_user_namespaces");
     if refused(&said) || limit.is_ok_and(|limit| limit.trim() == "0") {
@@ -107,7 +108,7 @@ fn probe() -> io::Result<Option<String>> {
         return Ok(Some(format!("cannot run here ({said})")));
     }
     let failed = format!(
-        "{SYSTEM} in a namespace: {} ({})",
+        "{DEFAULT_BWRAP_PATH} in a namespace: {} ({})",
         trial.status,
         said.trim()
     );
@@ -167,6 +168,7 @@ fn unusable(version: &[u8], help: &[u8]) -> Option<String> {
 pub fn confine(
     policy: &Policy,
     cwd: &Path,
+    interop: Option<&Path>,
     ruleset: OwnedFd,
     program: &str,
 ) -> io::Result<Command> {
@@ -174,7 +176,7 @@ pub fn confine(
         let why = "this program does not run the sandbox's inner step";
         return Err(io::Error::other(why));
     }
-    let mut launch = std::process::Command::new(SYSTEM);
+    let mut launch = std::process::Command::new(DEFAULT_BWRAP_PATH);
     // `bwrap` and the step run before the sandbox holds, and the dynamic
     // loader obeys the environment (`LD_PRELOAD`, `LD_LIBRARY_PATH`), which
     // can name a folder the agent writes. They get none of it: the step
@@ -182,8 +184,10 @@ pub fn confine(
     launch.env_clear();
     launch.args(["--unshare-user", "--cap-drop", "ALL", "--die-with-parent"]);
     launch.arg("--chdir").arg(cwd);
-    let (mounts, mut held) = mounts(policy)?;
+
+    let (mounts, mut held) = mounts(policy, interop)?;
     launch.args(mounts);
+
     if !policy.allows_network() {
         let filter = seccomp::network_filter().map_err(|err| io::Error::other(err.to_string()))?;
         let filter = piped(&filter)?;
@@ -219,9 +223,12 @@ pub fn confine(
     Ok(Command::from(launch))
 }
 
+/// Serialize environment variables for the inner process.
+///
 /// `variables` as the inner step reads them: `NAME=value` entries, each ended
-/// by a NUL, without the API keys `sandbox::command` withholds. In a file that
-/// exists in memory only: on the command line any user could read them.
+/// by a NUL, without the API keys `sandbox::command` withholds and without
+/// WSL's interop variables. In a file that exists in memory only: on the
+/// command line any user could read them.
 fn inherited<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> io::Result<File> {
     // SAFETY: the name is a C string, and nothing else owns the descriptor.
     let fd = unsafe { libc::memfd_create(c"environment".as_ptr(), libc::MFD_CLOEXEC) };
@@ -230,15 +237,37 @@ fn inherited<I: Iterator<Item = (OsString, OsString)>>(variables: I) -> io::Resu
     }
     // SAFETY: as above.
     let mut file = unsafe { File::from_raw_fd(fd) };
-    let withheld = providers::api_key_envs();
+    let api_keys = providers::api_key_envs();
     let mut entries = Vec::new();
     for (name, value) in variables {
-        if !withheld.iter().any(|key| name == key.as_str()) {
+        let withheld = api_keys.iter().any(|key| name == key.as_str())
+            || WSL_INTEROP_ENVS.iter().any(|key| name == *key);
+        if !withheld {
             entries.extend([name.as_bytes(), b"=", value.as_bytes(), &[0]].concat());
         }
     }
     file.write_all(&entries)?;
     Ok(file)
+}
+
+/// The folder of WSL's interop sockets, or `None` on a host without one.
+///
+/// # Errors
+///
+/// The folder could not be looked up, which is no answer.
+pub(super) fn interop_dir() -> io::Result<Option<PathBuf>> {
+    // Tests name the folder here, or nothing for a host that is not WSL.
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("SAKANACODE_TEST_WSL_INTEROP") {
+        return Ok((!dir.is_empty()).then(|| PathBuf::from(dir)));
+    }
+    let dir = Path::new(WSL_INTEROP_DIR);
+    // Not `is_dir`: it reads a failed lookup as a host that is not WSL.
+    match std::fs::metadata(dir) {
+        Ok(found) => Ok(found.is_dir().then(|| dir.to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", dir.display()))),
+    }
 }
 
 /// One mount: `args` act on `at`. Mounts are emitted by `at`, parent first,
@@ -292,7 +321,12 @@ impl Mount {
 /// The mount arguments enforcing `policy`'s write rules, and the descriptors
 /// they name. An open that fails stops the command: a trap file under a
 /// folder the agent made unsearchable must not go unmounted.
-pub(super) fn mounts(policy: &Policy) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
+///
+/// `interop`, WSL's folder of interop sockets, is covered by an empty folder.
+pub(super) fn mounts(
+    policy: &Policy,
+    interop: Option<&Path>,
+) -> io::Result<(Vec<OsString>, Vec<OwnedFd>)> {
     let everywhere = [PathBuf::from("/")];
     let writable = policy.writable_paths();
     let writable = held(writable.as_deref().unwrap_or(&everywhere))?;
@@ -343,6 +377,11 @@ pub(super) fn mounts(policy: &Policy) -> io::Result<(Vec<OsString>, Vec<OwnedFd>
     for mount in mounts {
         args.extend(mount.args);
         sources.extend(mount.source);
+    }
+    // Last, so no root at or above it (`/` under full access) brings the
+    // sockets back.
+    if let Some(interop) = interop {
+        args.extend(["--tmpfs".into(), interop.into()]);
     }
     Ok((args, sources))
 }
@@ -396,6 +435,8 @@ fn piped(filter: &[seccompiler::sock_filter]) -> io::Result<PipeReader> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+    use std::io::{Read as _, Seek as _};
     use std::os::unix::fs::symlink;
 
     use super::*;
@@ -413,7 +454,7 @@ mod tests {
     /// The arguments as one line, each descriptor number as `FD`. Whatever
     /// the layout, nothing writable lies inside what a trap name leads to.
     fn line(policy: &Policy) -> String {
-        let (args, _sources) = mounts(policy).unwrap();
+        let (args, _sources) = mounts(policy, None).unwrap();
         let mut words: Vec<String> = args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -501,7 +542,7 @@ mod tests {
         let (_dir, ws, _outside) = tree();
         let closed = std::fs::Permissions::from_mode(0o000);
         std::fs::set_permissions(ws.join(".git"), closed).unwrap();
-        let planned = mounts(&Policy::workspace_write([ws.clone()]));
+        let planned = mounts(&Policy::workspace_write([ws.clone()]), None);
         let open = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(ws.join(".git"), open).unwrap();
         // Root opens the folder all the same, and plans the trap.
@@ -591,5 +632,43 @@ mod tests {
                 "{help}"
             );
         }
+    }
+
+    /// Whatever the policy mounts, and a root can be the folder itself.
+    #[test]
+    fn the_wsl_interop_folder_is_covered_last_under_every_policy() {
+        let (_dir, ws, interop) = tree();
+        let nothing = Policy::full_access().allow_network(false);
+        for policy in [
+            Policy::read_only([ws.clone()]),
+            Policy::workspace_write([ws.clone()]),
+            Policy::workspace_write([ws, interop.clone()]),
+            nothing,
+        ] {
+            let (args, _sources) = mounts(&policy, Some(&interop)).unwrap();
+            let last = &args[args.len() - 2..];
+            assert_eq!(last, [OsStr::new("--tmpfs"), interop.as_os_str()]);
+            let (without, _sources) = mounts(&policy, None).unwrap();
+            assert_eq!(without.len(), args.len() - 2);
+            assert!(!without.contains(&"--tmpfs".into()), "{without:?}");
+        }
+    }
+
+    #[test]
+    fn wsl_interop_variables_are_not_inherited() {
+        let variables = [
+            (
+                OsString::from("WSL_INTEROP"),
+                OsString::from("/run/WSL/socket"),
+            ),
+            (OsString::from("WSLENV"), OsString::from("FOO/p")),
+            (OsString::from("KEEP"), OsString::from("value")),
+        ];
+        let mut environment = inherited(variables.into_iter()).unwrap();
+        environment.rewind().unwrap();
+        let mut entries = Vec::new();
+        environment.read_to_end(&mut entries).unwrap();
+
+        assert_eq!(entries, b"KEEP=value\0");
     }
 }

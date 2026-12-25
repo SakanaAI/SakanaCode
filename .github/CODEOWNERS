@@ -1,4 +1,8 @@
 /core/ @yotarok @jinhyunchun @MUCZ
-/cli/ @jinhyunchun
-/std_modules/ @yotarok @jinhyunchun @MUCZ @shocho0101
-/test_modules/ @yotarok @jinhyunchun @MUCZ @shocho0101
+/cli/ @jinhyunchun @shocho0101 @fsmiamoto
+/std_modules/ @yotarok @MUCZ @nhan-sakana
+/test_modules/ @yotarok @MUCZ @nhan-sakana
+/protocol/ @yotarok @jinhyunchun
+/sdk/ @yotarok @MUCZ @jinhyunchun
+/docs/ @mateuszwesta
+/assets/ @masahisa-saito

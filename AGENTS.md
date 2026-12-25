@@ -62,3 +62,48 @@ For CLI development, `SAKANA_API_KEY` skips `sakana login`, and `SAKANA_HOME`
   (`core/bindings/*.ts`, `sdk/go/protocol/generated.go`).
 - Add tests and run the relevant `cargo test`. Respect `core`'s Clippy lints.
   Don't commit secrets, `.sakana/`, or build artifacts.
+
+# Rust Style Guides
+
+## Comments
+
+Provide rustdoc comments for all public functions. Use the following format:
+
+```rust
+/// Headline (~70 characters describing the function)
+///
+/// Long description
+///
+/// # Returns
+///
+/// # Errors
+///
+/// # Examples
+```
+
+Only the headline is required. Depending on the function's complexity, the
+long description and subsequent sections may be omitted. For functions with
+restricted visibility (e.g., `pub(super)` or `pub(crate)`), sections other than
+the headline and long description are generally optional. The long description
+may also be omitted when the function is straightforward.
+
+Do not include decision rationales or implementation details in rustdoc
+comments. Describe the function so that developers can use it without needing
+to understand its broader context. If needed, implementation details can be
+included in the function body. In the function body, focus on the motivation
+and trade-offs rather than explaining how the implementation works.
+
+## Centralize Adjustable Constants and Reuse Utilities
+
+Before implementing something, check `constants.rs` to see whether any 
+constants you plan to add should be defined there.
+Also, check `*utils.rs` to see whether any utility functions you can reuse are
+already defined.
+
+## Miscellaneous Rust Conventions
+
+- Derive `Clone` and `Debug` whenever practical; deriving them is generally
+  inexpensive and provides useful functionality.
+- In general, avoid deriving `Copy`; use it only for types that we can
+  guarantee will remain `Copy` for the lifetime of the project.
+- Avoid nested braces in `use` statements.

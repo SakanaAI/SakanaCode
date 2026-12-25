@@ -60,7 +60,12 @@ fn keep_panics(path: PathBuf) {
         let saved = record_panic(&path, panic);
         default_hook(panic);
         if saved.is_ok() {
-            eprintln!("sakana: crash details saved to {}", path.display());
+            // A closed stderr must not cause a second panic in this hook.
+            let _ = writeln!(
+                std::io::stderr(),
+                "sakana: crash details saved to {}",
+                path.display()
+            );
         }
     }));
 }

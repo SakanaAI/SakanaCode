@@ -1,30 +1,31 @@
-//! Jobs belong to one turn. Only the turn future can look them up. Spawned
-//! readers receive the buffers and cancellation token, never the registry.
+//! Commands that outlive one wait. `bash` hands the model a job ID and
+//! `bash_poll` collects the rest.
+//!
+//! Jobs belong to one turn. Only the turn future can look them up, and its end
+//! stops them. [`run`] owns the process, its deadline, and its cleanup.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context};
-use tokio::process::Child;
+use anyhow::Context;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::super::process_output::{read_into, CappedCapture};
-use crate::constants::tool::CAPTURE_MAX_BYTES;
-use crate::process_tree::ProcessTree;
+use super::run;
+use crate::constants::tool::{BASH_MAX_JOBS, BASH_WAIT, CAPTURE_MAX_BYTES};
+use crate::policy::Policy;
 use crate::tools::tooldefs::ToolOutput;
-
-const MAX_JOBS: usize = 4;
-const MAX_WAIT_MS: u64 = 180_000;
 
 tokio::task_local! {
     static JOBS: RefCell<HashMap<String, Arc<Job>>>;
 }
 
+/// Run `turn` with its own bash jobs, stopped when it returns.
 pub async fn with_turn_scope<F: Future>(turn: F) -> F::Output {
     JOBS.scope(RefCell::default(), async {
         let result = turn.await;
@@ -34,14 +35,14 @@ pub async fn with_turn_scope<F: Future>(turn: F) -> F::Output {
     .await
 }
 
-/// Stop this turn's jobs and wait until their commands are gone. A turn calls
-/// this before it reports its end.
+/// Stop this turn's jobs and wait until their commands are killed. A turn
+/// calls this before it reports its end.
 pub async fn stop_turn_jobs() {
     let Ok(jobs) = JOBS.try_with(RefCell::take) else {
         return;
     };
     for job in jobs.values() {
-        job.state.stop.cancel();
+        job.stop.cancel();
     }
     for job in jobs.into_values() {
         let _ = (&mut *job.task.lock().await).await;
@@ -73,8 +74,12 @@ pub fn turn_jobs_reminder() -> Option<String> {
 }
 
 struct Job {
-    state: Arc<CommandState>,
-    task: tokio::sync::Mutex<JoinHandle<Completion>>,
+    started: Instant,
+    output: Arc<Mutex<Unread>>,
+    stop: CancellationToken,
+    /// `bash_poll` asked for the stop, so it is not an error.
+    terminated: AtomicBool,
+    task: tokio::sync::Mutex<JoinHandle<anyhow::Result<ToolOutput>>>,
     reminded: AtomicBool,
 }
 
@@ -85,165 +90,162 @@ impl Drop for Job {
     }
 }
 
-struct CommandState {
-    started: Instant,
-    stop: CancellationToken,
-    stdout: Mutex<CappedCapture>,
-    stderr: Mutex<CappedCapture>,
+/// What a command printed since the model last saw its output.
+#[derive(Default)]
+struct Unread {
+    text: String,
+    /// Where bytes were left out of `text`, and how many.
+    gap: Option<(usize, usize)>,
+    /// An earlier part was already delivered.
+    yielded: bool,
 }
 
-impl CommandState {
-    fn take_tails(&self, finished: bool) -> String {
-        let mut text = self.stdout.lock().unwrap().take_window("stdout", finished);
-        text.push_str(&self.stderr.lock().unwrap().take_window("stderr", finished));
+impl Unread {
+    /// Append, dropping the middle once the text outgrows the capture limit.
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+        if self.text.len() > CAPTURE_MAX_BYTES {
+            let keep = CAPTURE_MAX_BYTES / 4;
+            let (start, dropped) = self
+                .gap
+                .unwrap_or_else(|| (self.text.floor_char_boundary(keep), 0));
+            let end = self.text.ceil_char_boundary(self.text.len() - keep);
+            self.text.drain(start..end);
+            self.gap = Some((start, dropped + end - start));
+        }
+    }
+
+    fn take(&mut self) -> String {
+        self.yielded = true;
+        let mut text = std::mem::take(&mut self.text);
+        if let Some((at, dropped)) = self.gap.take() {
+            text.insert_str(at, &format!("\n[{dropped} bytes omitted]\n"));
+        }
         text
     }
-
-    fn finish(&self, (status, elapsed): Completion) -> anyhow::Result<ToolOutput> {
-        let code = match status {
-            Ok(Some(code)) => code,
-            Ok(None) => {
-                return Ok(ToolOutput::text(format!(
-                    "Process terminated\nelapsed {elapsed:.1}s{}",
-                    self.take_tails(true)
-                )))
-            }
-            Err(error) => {
-                anyhow::bail!("{error:#}\nelapsed {elapsed:.1}s{}", self.take_tails(true))
-            }
-        };
-        // Keep the replay headers even when bash_poll collects the exit.
-        Ok(ToolOutput {
-            output: format!(
-                "exit code {code}\nelapsed {elapsed:.1}s\n{}{}",
-                self.stdout.lock().unwrap().finish("stdout"),
-                self.stderr.lock().unwrap().finish("stderr"),
-            ),
-            exit_code: Some(code),
-            ..ToolOutput::text("")
-        })
-    }
 }
 
-// None means an explicit stop. Interrupts and timeouts remain tool errors.
-type Completion = (anyhow::Result<Option<i32>>, f64);
-
-async fn run(
-    mut child: Child,
-    tree: ProcessTree,
-    state: Arc<CommandState>,
-    cancel: CancellationToken,
-    deadline: tokio::time::Instant,
-    timeout: Duration,
-) -> Completion {
-    let wait = async {
-        let (out, err) = tokio::join!(
-            read_into(child.stdout.take(), &state.stdout, CAPTURE_MAX_BYTES),
-            read_into(child.stderr.take(), &state.stderr, CAPTURE_MAX_BYTES),
-        );
-        out.context("read stdout")?;
-        err.context("read stderr")?;
-        let status = child.wait().await.context("bash")?;
-        anyhow::Ok(Some(status.code().unwrap_or(-1)))
-    };
-    let result = tokio::select! {
-        _ = cancel.cancelled() => Err(anyhow::anyhow!("command cancelled")),
-        _ = state.stop.cancelled() => Ok(None),
-        result = tokio::time::timeout_at(deadline, wait) => result.unwrap_or_else(|_| {
-            Err(anyhow::anyhow!("command timed out after {}s", timeout.as_secs_f64()))
-        }),
-    };
-    if matches!(result, Ok(Some(_))) {
-        tree.release();
-    } else {
-        drop(tree);
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    }
-    (result, state.started.elapsed().as_secs_f64())
-}
-
-pub(super) async fn start(
-    mut command: tokio::process::Command,
-    cancel: CancellationToken,
-    timeout: Duration,
-    started: Instant,
-    yield_ms: Option<u64>,
+/// The tool result for a command that ended.
+fn finish(
+    result: anyhow::Result<ToolOutput>,
+    output: &Mutex<Unread>,
+    terminated: bool,
 ) -> anyhow::Result<ToolOutput> {
-    ensure!(!cancel.is_cancelled(), "cancelled");
-    let first_wait =
-        Duration::from_millis(yield_ms.unwrap_or(MAX_WAIT_MS).clamp(1_000, MAX_WAIT_MS));
-    // Ordinary calls can still run synchronously outside a turn or at capacity.
-    // Reject an explicit request for an unavailable slot before starting bash.
-    let slot = JOBS.try_with(|jobs| jobs.borrow().len() < MAX_JOBS).ok();
-    if yield_ms.is_some() && first_wait < timeout {
-        ensure!(
-            slot.context("yield requires an active turn")?,
-            "poll or stop an existing bash job first (limit {MAX_JOBS})"
-        );
+    let (yielded, unread) = {
+        let mut output = output.lock().unwrap();
+        (output.yielded, output.take())
+    };
+    match result {
+        Ok(mut done) => {
+            if yielded {
+                // Keep the exit code and elapsed lines, then only what is new.
+                let header = done.output.match_indices('\n').nth(1);
+                let body = header.map_or(done.output.len(), |(at, _)| at + 1);
+                done.output.truncate(body);
+                done.output.push_str(&unread);
+            }
+            Ok(done)
+        }
+        Err(_) if terminated => Ok(ToolOutput::text(format!("Process terminated\n{unread}"))),
+        Err(error) => anyhow::bail!("{error:#}\n{unread}"),
     }
-    let child = command.spawn().context("spawn bash")?;
-    let tree = ProcessTree::of(&child);
-    let deadline = tokio::time::Instant::now() + timeout;
-    let state = Arc::new(CommandState {
-        started,
-        stop: CancellationToken::new(),
-        stdout: Mutex::default(),
-        stderr: Mutex::default(),
-    });
-    let run = run(child, tree, Arc::clone(&state), cancel, deadline, timeout);
-    if first_wait >= timeout || slot != Some(true) {
-        return state.finish(run.await);
+}
+
+/// Run `command`, returning its result or, if it outlasts the wait, a job ID.
+pub(super) async fn start(
+    policy: Policy,
+    workdir: PathBuf,
+    command: String,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> anyhow::Result<ToolOutput> {
+    let started = Instant::now();
+    let output = Arc::new(Mutex::new(Unread::default()));
+    let stop = cancel.child_token();
+    let command = {
+        let (output, stop) = (Arc::clone(&output), stop.clone());
+        async move {
+            let sink = |text: &str| output.lock().unwrap().push(text);
+            run(&policy, &workdir, &command, timeout, &stop, &sink).await
+        }
+    };
+    // Outside a turn or at capacity, wait for the command to end.
+    if !matches!(
+        JOBS.try_with(|jobs| jobs.borrow().len() < BASH_MAX_JOBS),
+        Ok(true)
+    ) {
+        return finish(command.await, &output, false);
     }
 
     let id = format!("{:016x}", rand::random::<u64>());
     let job = Arc::new(Job {
-        state,
-        task: tokio::sync::Mutex::new(tokio::spawn(run)),
+        started,
+        output,
+        stop,
+        terminated: AtomicBool::new(false),
+        task: tokio::sync::Mutex::new(tokio::spawn(command)),
         reminded: AtomicBool::new(false),
     });
     JOBS.with(|jobs| jobs.borrow_mut().insert(id.clone(), Arc::clone(&job)));
-    wait(&id, &job, first_wait, false).await
+    wait(&id, &job).await
 }
 
-pub(super) async fn poll(
-    id: &str,
-    yield_ms: Option<u64>,
-    terminate: bool,
-) -> anyhow::Result<ToolOutput> {
+/// Wait for a job again, stopping it first if `terminate`.
+pub(super) async fn poll(id: &str, terminate: bool) -> anyhow::Result<ToolOutput> {
     let job = JOBS
         .try_with(|jobs| jobs.borrow().get(id).cloned())
         .ok()
         .flatten()
         .context("unknown or expired bash job")?;
-    let ms = yield_ms.unwrap_or(120_000).clamp(5_000, MAX_WAIT_MS);
-    wait(id, &job, Duration::from_millis(ms), terminate).await
+    if terminate {
+        job.terminated.store(true, Ordering::Relaxed);
+        job.stop.cancel();
+    }
+    wait(id, &job).await
 }
 
-async fn wait(
-    id: &str,
-    job: &Job,
-    duration: Duration,
-    terminate: bool,
-) -> anyhow::Result<ToolOutput> {
-    if terminate {
-        job.state.stop.cancel();
-    }
+/// Wait for `job` to end. While it runs, return only its new output.
+async fn wait(id: &str, job: &Job) -> anyhow::Result<ToolOutput> {
     let Ok(mut task) = job.task.try_lock() else {
-        if terminate {
+        if job.terminated.load(Ordering::Relaxed) {
             return Ok(ToolOutput::text(
                 "Termination requested. The active poll will return the result.",
             ));
         }
         anyhow::bail!("bash job already being polled");
     };
-    if let Ok(result) = tokio::time::timeout(duration, &mut *task).await {
+    if let Ok(result) = tokio::time::timeout(BASH_WAIT, &mut *task).await {
         JOBS.with(|jobs| jobs.borrow_mut().remove(id));
-        return job.state.finish(result?);
+        return finish(result?, &job.output, job.terminated.load(Ordering::Relaxed));
     }
     Ok(ToolOutput::text(format!(
-        "Process running with job ID {id}\nelapsed {:.1}s\nUse bash_poll before ending this turn.{}",
-        job.state.started.elapsed().as_secs_f64(),
-        job.state.take_tails(false)
+        "Process running with job ID {id}\nelapsed {:.1}s\nUse bash_poll before ending this turn.\n{}",
+        job.started.elapsed().as_secs_f64(),
+        job.output.lock().unwrap().take()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_output_keeps_both_ends_past_the_capture_limit() {
+        let mut unread = Unread::default();
+        unread.push("FIRST");
+        // Three-byte characters, so the cuts fall inside one.
+        for _ in 0..5 {
+            unread.push(&"日".repeat(CAPTURE_MAX_BYTES / 4));
+        }
+        unread.push("LAST");
+        let total = 9 + 5 * (CAPTURE_MAX_BYTES / 4) * 3;
+        let text = unread.take();
+        assert!(text.starts_with("FIRST日") && text.ends_with("日LAST"));
+        assert!(text.len() <= CAPTURE_MAX_BYTES + 64);
+        let (head, rest) = text.split_once("\n[").unwrap();
+        let (dropped, tail) = rest.split_once(" bytes omitted]\n").unwrap();
+        let dropped: usize = dropped.parse().unwrap();
+        assert_eq!(head.len() + dropped + tail.len(), total);
+        assert_eq!(unread.take(), "");
+    }
 }

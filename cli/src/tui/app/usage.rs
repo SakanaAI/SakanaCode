@@ -63,7 +63,9 @@ pub(super) fn lines(
     }
     if let Some(payg) = &quota.pay_as_you_go {
         let cents = payg.available_amount_micro_usd / 10_000;
-        let text = format!("${}.{:02}", cents / 100, cents % 100);
+        let sign = if cents < 0 { "-" } else { "" };
+        let cents = cents.unsigned_abs();
+        let text = format!("{sign}${}.{:02}", cents / 100, cents % 100);
         out.extend(panel_row(width, "Balance", text, value));
     }
     out
@@ -301,6 +303,17 @@ mod tests {
             flat(&quota, 80),
             ["    Plan        Pay-as-you-go", "    Balance     $12.34"]
         );
+    }
+
+    #[test]
+    fn a_negative_balance_shows_the_sign_before_the_dollar_amount() {
+        let quota = Quota {
+            pay_as_you_go: Some(PaygUsage {
+                available_amount_micro_usd: -10_000,
+            }),
+            ..subscription(25.0, 10.0)
+        };
+        assert_eq!(flat(&quota, 80)[3], "    Balance     -$0.01");
     }
 
     #[test]

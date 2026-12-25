@@ -43,7 +43,9 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use sakanacode_core::client::DEFAULT_MODEL;
+pub(crate) use sakanacode_core::model_catalog::resolve_model_spec;
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
+use sakanacode_core::providers::Account;
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{model_catalog, providers};
 
@@ -64,39 +66,88 @@ fn main() -> Result<()> {
         .inspect_err(|error| log::error!("{error:#}"))
 }
 
-async fn run(args: Cli) -> Result<()> {
-    providers::check()?;
-
-    // Web search is on unless the flag or `[runtime.client] web_search =
-    // false` in the user config turns it off.
+fn client_settings(args: &Cli) -> Result<spawn::ClientSettings> {
     #[derive(Default, serde::Deserialize)]
     struct ClientConfig {
+        provider: Option<String>,
         web_search: Option<bool>,
     }
-    let web_search = !args.no_web_search
-        && global_config_path()
-            .and_then(|path| load_runtime_section::<ClientConfig>(&path, "client").ok()?)
-            .and_then(|config| config.web_search)
-            .unwrap_or(true);
+    // Never let workspace config decide where a conversation goes.
+    let config = global_config_path()
+        .map(|path| {
+            load_runtime_section::<ClientConfig>(&path, "client")
+                .map_err(|error| anyhow::anyhow!("{} [runtime.client]: {error}", path.display()))
+        })
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
+    providers::check()?;
+    // An explicit override also lets the user recover from unreadable state.
+    let provider = match &args.provider {
+        Some(id) => Some(id.clone()),
+        None => prefs::confirmed_provider()?.or(config.provider),
+    };
+    let mut account = match provider.as_deref() {
+        Some(id) => Account::by_id(id).ok_or_else(|| {
+            anyhow::anyhow!("unknown provider {id:?}; use --provider to choose an enabled provider")
+        })?,
+        None => Account::default_account(),
+    };
+    // A model override must never redirect a credential operation.
+    let mut sources = [args.model.clone(), std::env::var("SAKANA_MODEL").ok(), None];
+    if matches!(
+        args.command,
+        None | Some(Command::Exec { .. } | Command::Resume { .. } | Command::Doctor)
+    ) {
+        if let Some(spec) = sources.iter_mut().flatten().find(|s| !s.trim().is_empty()) {
+            let (owner, model) = resolve_model_spec(account, spec)?;
+            anyhow::ensure!(
+                args.provider.is_none() || owner == account,
+                "--provider {} conflicts with model {spec:?}",
+                account.id()
+            );
+            account = owner;
+            *spec = model;
+        }
+    }
+    if provider.is_some() || account != Account::default_account() {
+        providers::select(account.id())?;
+    }
+    let web_search = args.no_web_search.then_some(false).or(config.web_search);
     let saved = prefs::load();
+    sources[2] = saved.model;
+    let listed = model_catalog::model_ids_for(account);
+    if account.provider().static_models().is_some() {
+        sources[2] = sources[2].take().filter(|m| listed.contains(m));
+    }
     let (model, effort, model_named) = resolve_model(
-        [
-            args.model.clone(),
-            std::env::var("SAKANA_MODEL").ok(),
-            saved.model,
-        ],
+        sources,
         [
             args.effort.clone().filter(|e| !e.is_empty()),
             std::env::var("SAKANA_REASONING_EFFORT").ok(),
             saved.reasoning_effort.filter(|e| !e.trim().is_empty()),
         ],
-        &model_catalog::model_ids(),
+        &listed,
     );
-    let client = spawn::ClientSettings {
+    Ok(spawn::ClientSettings {
+        account,
         model,
         model_named,
         effort,
         web_search,
+    })
+}
+
+async fn run(args: Cli) -> Result<()> {
+    let client = match client_settings(&args) {
+        Err(error)
+            if args.json
+                && (args.prompt.is_some()
+                    || matches!(args.command, Some(Command::Exec { .. }))) =>
+        {
+            headless::json_failure(error)
+        }
+        settings => settings?,
     };
 
     // `-C/--cwd`: the workspace subcommands report on (and, later, the
@@ -150,8 +201,25 @@ async fn run(args: Cli) -> Result<()> {
                      Pass `--browser` to use the browser flow anyway.\n"
                 );
             }
-            let extra =
-                sakanacode_core::login::login(manual || no_browser_flow || no_browser_here).await?;
+            let account = client.account;
+            let extra = sakanacode_core::login::login_with_details(
+                manual || no_browser_flow || no_browser_here,
+            )
+            .await?;
+            if args.provider.is_some() {
+                prefs::select_provider(account)?;
+                eprintln!(
+                    "Default provider set to {}.",
+                    account.provider().display_name()
+                );
+            }
+            let provider = account.provider();
+            if let Some(env) = provider
+                .api_key_env()
+                .filter(|_| provider.api_key_from_env().is_some())
+            {
+                eprintln!("Unset {env} to use the saved key.");
+            }
             if let Some(credit) = promotion_credit::PromotionCredit::from_callback(&extra) {
                 eprintln!("{}", credit.grant_message(&jiff::tz::TimeZone::system()));
             }
@@ -184,11 +252,6 @@ async fn run(args: Cli) -> Result<()> {
             } => module::build_plugins(&cwd, &manifests, all, check),
         },
         Some(Command::Doctor) => {
-            if let Some(path) = global_config_path() {
-                load_runtime_section::<ClientConfig>(&path, "client").map_err(|error| {
-                    anyhow::anyhow!("{} [runtime.client]: {error}", path.display())
-                })?;
-            }
             doctor::run(&cwd, mode, allow_network, &client, engine.as_deref()).await
         }
         Some(Command::Update) => update::update().await,
@@ -349,8 +412,22 @@ fn resolve_model(
     let model = named
         .or(saved)
         .unwrap_or_else(|| unnamed_model(None, listed));
-    let offered = model_catalog::reasoning_efforts(&model);
     let effort = effort.into_iter().flatten().find(|e| !e.trim().is_empty());
+    // A live list may choose a model with different effort levels.
+    let provider = providers::active();
+    if !model_named && provider.requires_model_discovery() {
+        return (model, effort, false);
+    }
+    let effort = resolve_effort(provider, &model, effort);
+    (model, effort, model_named)
+}
+
+fn resolve_effort(
+    provider: &providers::Provider,
+    model: &str,
+    effort: Option<String>,
+) -> Option<String> {
+    let offered = provider.efforts_for(model);
     // An effort the model doesn't accept would fail every request, as a saved
     // pick can after switching providers; drop it for the model's first level.
     let effort = effort.filter(|effort| {
@@ -365,8 +442,7 @@ fn resolve_model(
         accepted
     });
     // Always explicit: `None` only for a model that offers no efforts.
-    let effort = effort.or_else(|| offered.first().cloned());
-    (model, effort, model_named)
+    effort.or_else(|| offered.first().cloned())
 }
 
 #[cfg(test)]

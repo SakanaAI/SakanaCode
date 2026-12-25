@@ -29,6 +29,7 @@ pub struct Client {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
+    pub(super) account: Option<crate::providers::Account>,
     model: String,
     /// `reasoning.effort` for every request; `None` omits the field and leaves
     /// the effort to the provider's default.
@@ -60,6 +61,7 @@ impl Client {
                 .expect("default reqwest client must build"),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key: api_key.into(),
+            account: None,
             model: model.into(),
             reasoning_effort: None,
             enable_web_search: true,

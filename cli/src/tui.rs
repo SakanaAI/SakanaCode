@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use sakanacode_core::client::LlmClient;
-use sakanacode_core::providers::{self, Quota};
+use sakanacode_core::providers::{Account, Quota};
 use sakanacode_core::session::store::SessionStore;
 use tokio::sync::oneshot;
 
@@ -66,31 +66,23 @@ fn middleware_notes(cwd: &std::path::Path) -> Vec<String> {
 /// Model discovery: one background fetch, from the same env the client was
 /// built from. It refreshes core's model catalog and cache, which sessions
 /// read live, and answers the `/model` picker with the live list.
-pub(crate) fn spawn_model_discovery() -> oneshot::Receiver<Vec<String>> {
+pub(crate) fn spawn_model_discovery(account: Account) -> oneshot::Receiver<Vec<String>> {
     let (models_tx, models_rx) = oneshot::channel();
-    let api_key = api_key();
+    let api_key = account.api_key().unwrap_or_default();
     tokio::spawn(async move {
-        if let Ok(models) = sakanacode_core::model_catalog::refresh(&api_key).await {
+        if let Ok(models) = sakanacode_core::model_catalog::refresh_for(account, &api_key).await {
             let _ = models_tx.send(models);
         }
     });
     models_rx
 }
 
-/// The key the client is built with: the environment's, else the stored one.
-fn api_key() -> String {
-    providers::active()
-        .api_key_from_env()
-        .or_else(sakanacode_core::credentials::load_api_key)
-        .unwrap_or_default()
-}
-
 /// Ask the provider for the user's quota, for `/usage`.
-pub(crate) fn spawn_quota_query() -> oneshot::Receiver<Quota> {
+pub(crate) fn spawn_quota_query(account: Account) -> oneshot::Receiver<Quota> {
     let (quota_tx, quota_rx) = oneshot::channel();
-    let api_key = api_key();
+    let api_key = account.api_key().unwrap_or_default();
     tokio::spawn(async move {
-        let _ = quota_tx.send(providers::active().quota(&api_key).await);
+        let _ = quota_tx.send(account.provider().quota(&api_key).await);
     });
     quota_rx
 }

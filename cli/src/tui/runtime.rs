@@ -10,13 +10,15 @@ use std::time::Duration;
 use anyhow::Result;
 use crossterm::event::Event as CtEvent;
 use jiff::tz::TimeZone;
-use sakanacode_core::client::LlmClient;
-use sakanacode_core::providers::Quota;
+use sakanacode_core::client::{LlmClient, LlmError};
+use sakanacode_core::model_catalog;
+use sakanacode_core::providers::{Account, Quota};
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
 use tokio::sync::{mpsc, oneshot};
 
+use super::app::picker::ProviderModels;
 use super::app::{App, Block, Request};
 use super::notice::Notice;
 use super::onboarding;
@@ -45,6 +47,8 @@ struct Runtime {
     term_rx: mpsc::UnboundedReceiver<CtEvent>,
     /// Model discovery's one answer; `None` once it has arrived or failed.
     models_rx: Option<oneshot::Receiver<Vec<String>>>,
+    /// Requests for other accounts while the grouped picker is open.
+    provider_models: tokio::task::JoinSet<(Account, ProviderModels)>,
     /// Background self-update reports (see [`crate::update::spawn_background`]);
     /// `None` once the update task has ended, or never started.
     update_rx: Option<mpsc::Receiver<crate::update::Status>>,
@@ -63,9 +67,8 @@ struct Runtime {
     engine: spawn::EngineChoice,
     /// The session index every (re)spawn registers in and the selector lists.
     store: Arc<SessionStore>,
-    /// The session whose resume command the terminal holds (OSC 7577), and
-    /// the mode that command restores.
-    advertised: Option<(String, PermissionMode)>,
+    /// The session, mode and provider in the terminal's resume command (OSC 7577).
+    advertised: Option<(String, PermissionMode, Account)>,
     /// A message each time the process continues after a stop; `None` once
     /// the channel has closed.
     continued_rx: Option<mpsc::Receiver<()>>,
@@ -183,8 +186,13 @@ impl Runtime {
             {
                 self.models_rx = None;
                 if let Ok(models) = models {
-                    let saved = crate::prefs::load().model;
+                    let saved = crate::prefs::load_for(self.app.account).model;
                     self.app.set_known_models(models, saved.as_deref());
+                }
+            },
+            result = self.provider_models.join_next(), if !self.provider_models.is_empty() => {
+                if let Some(Ok((account, models))) = result {
+                    self.app.show_provider_models(account, models, false);
                 }
             },
             maybe_update = async { self.update_rx.as_mut().expect("guarded").recv().await },
@@ -237,9 +245,26 @@ impl Runtime {
             // conversation, keeping the session id so the transcript context
             // carries over.
             Request::Restart => {
-                self.respawn_with(self.client()?).await;
+                self.respawn_with(self.client()?).await?;
             }
-            Request::Login => self.login().await?,
+            Request::Login => {
+                self.login(onboarding::Entry::Login(self.app.account))
+                    .await?;
+            }
+            Request::DiscoverProviders => {
+                self.provider_models = tokio::task::JoinSet::new();
+                self.discover_others(None);
+            }
+            Request::RetryModels(account) => self.discover(account),
+            Request::ProviderLogin(account) => {
+                self.login(onboarding::Entry::Provider(account)).await?
+            }
+            Request::SelectModel(account, model) => {
+                self.select_model(account, model).await;
+            }
+            Request::SwitchProvider(account, model, effort) => {
+                self.switch_provider(account, model, effort).await?;
+            }
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
@@ -247,28 +272,142 @@ impl Runtime {
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
-                    self.quota_rx = Some(super::spawn_quota_query());
+                    self.quota_rx = Some(super::spawn_quota_query(self.app.account));
                 }
             }
         }
         Ok(())
     }
 
-    /// `/login` takes the whole screen for the first-run sign-in picker
-    /// (browser or paste), the way `/resume` does for the selector.
-    async fn login(&mut self) -> Result<()> {
+    fn discover_others(&mut self, signed_in: Option<Account>) {
+        for account in Account::all() {
+            if account != self.app.account && Some(account) != signed_in {
+                self.discover(account);
+            }
+        }
+    }
+
+    fn discover(&mut self, account: Account) {
+        let Some(key) = account.api_key() else {
+            self.app
+                .show_provider_models(account, ProviderModels::SignedOut, false);
+            return;
+        };
+        self.app
+            .show_provider_models(account, ProviderModels::Loading, false);
+        self.provider_models.spawn(async move {
+            let state = match model_catalog::refresh_for(account, &key).await {
+                Ok(models) if models.is_empty() => {
+                    ProviderModels::Failed("No models available".into())
+                }
+                Ok(models) => ProviderModels::Ready(models),
+                Err(LlmError::Http { status: 401, .. }) => ProviderModels::SignedOut,
+                Err(_) => ProviderModels::Failed("Could not load models".into()),
+            };
+            (account, state)
+        });
+    }
+
+    async fn select_model(&mut self, account: Account, model: String) {
+        let Some(key) = account.api_key() else {
+            self.app.note(format!(
+                "· Sign in to {} with /login first",
+                account.provider().display_name()
+            ));
+            return;
+        };
+        let known = model_catalog::model_ids_for(account);
+        if !known.contains(&model) || account.provider().requires_model_discovery() {
+            match model_catalog::refresh_for(account, &key).await {
+                Ok(models) if models.contains(&model) => {}
+                Ok(_) => {
+                    self.app.note(format!(
+                        "· Model {model} unavailable on {}",
+                        account.provider().display_name()
+                    ));
+                    return;
+                }
+                Err(error) => {
+                    // A remote error body can echo credentials.
+                    let reason = if matches!(error, LlmError::Http { status: 401, .. }) {
+                        "Sign in again with /login"
+                    } else {
+                        "Retry with /model"
+                    };
+                    self.app.note(format!(
+                        "· Could not load models for {}. {reason}",
+                        account.provider().display_name()
+                    ));
+                    return;
+                }
+            }
+        }
+        self.app.select_model(account, model);
+    }
+
+    async fn switch_provider(
+        &mut self,
+        account: Account,
+        model: String,
+        effort: Option<String>,
+    ) -> Result<()> {
+        let settings = ClientSettings {
+            account,
+            model,
+            effort,
+            model_named: false,
+            web_search: self.app.client_settings().web_search,
+        };
+        let models = model_catalog::model_ids_for(account);
+        if !models.contains(&settings.model) {
+            self.app
+                .note("· The selected model is no longer available".into());
+            return Ok(());
+        }
+        let client = match super::client(&settings) {
+            Ok(client) => client,
+            Err(error) => {
+                self.app
+                    .note(format!("· Could not switch provider: {error:#}"));
+                return Ok(());
+            }
+        };
+
+        // Only move the session's provider once we've reacquired its lock.
+        // If that fails, never present the old transcript over a fresh chat.
+        self.reopen_current(client).await?;
+        if let Err(error) =
+            crate::sessions::record_provider(&self.cwd, self.convo.session_id(), account)
+        {
+            self.reopen_current(self.client()?).await?;
+            self.app
+                .note(format!("· Could not switch provider: {error:#}"));
+            return Ok(());
+        }
+        self.provider_models = tokio::task::JoinSet::new();
+        self.models_rx = None;
+        self.quota_rx = None;
+        let saved = crate::prefs::save_switch(account, &settings.model, settings.effort.as_deref());
+        self.app.apply_provider(settings, models);
+        if let Err(error) = saved {
+            self.app.note(format!(
+                "· Provider switched, but saving the default failed: {error:#}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sign in from `/login` or the selected provider's row in `/model`.
+    async fn login(&mut self, entry: onboarding::Entry) -> Result<()> {
+        // An earlier lookup must not overwrite a replacement key's catalog.
+        self.provider_models.shutdown().await;
         self.screen.erase_tail(&mut std::io::stdout().lock())?;
         let stored = {
             // The alt-screen guard restores raw mode on drop, so the inline
             // surface has to re-enter it below.
             let mut guard = TerminalGuard::new()?;
             status::set(Status::SignIn);
-            onboarding::run(
-                &mut guard,
-                &mut self.term_rx,
-                session_picker::Context::InSession,
-            )
-            .await
+            onboarding::run(&mut guard, &mut self.term_rx, entry, None).await
         };
         self.guard.resume()?;
         self.screen.reset();
@@ -276,26 +415,51 @@ impl Runtime {
         let Some(signed_in) = stored? else {
             return Ok(());
         };
-        match self.client() {
-            Ok(client) => {
-                self.respawn_with(client).await;
-                self.app.note(format!(
-                    "· Signed in — key saved to {}; the session reconnected",
-                    signed_in.store
-                ));
-                if let Some(credit) = &signed_in.promotion_credit {
-                    self.app
-                        .note(format!("· {}", credit.grant_message(&TimeZone::system())));
-                }
-                if let Some(note) = super::app::env_key_note() {
-                    self.app.note(format!("· {note}"));
-                }
+        let account = signed_in.account;
+        if account != self.app.account {
+            self.app.note(format!(
+                "· Connected to {}. Select a model to switch.",
+                account.provider().display_name()
+            ));
+            if let Some(models) = signed_in.models {
+                self.app
+                    .show_provider_models(account, ProviderModels::Ready(models), true);
+            } else {
+                self.app
+                    .show_provider_models(account, ProviderModels::Loading, true);
+                self.discover(account);
             }
-            // Key stored but unusable (should not happen): keep the old
-            // session rather than dying inside the TUI.
-            Err(e) => self.app.note(format!(
-                "· Sign-in saved a key, but it can't be used: {e:#}"
-            )),
+            self.discover_others(Some(account));
+        } else {
+            let client = match self.client() {
+                Ok(client) => client,
+                // Keep the old session if the saved key is unusable.
+                Err(e) => {
+                    self.app.note(format!(
+                        "· Sign-in saved a key, but it can't be used: {e:#}"
+                    ));
+                    return Ok(());
+                }
+            };
+            self.respawn_with(client).await?;
+            if let Some(models) = signed_in.models {
+                self.models_rx = None;
+                self.app
+                    .set_known_models(models, crate::prefs::load_for(account).model.as_deref());
+            } else {
+                self.models_rx = Some(super::spawn_model_discovery(account));
+            }
+            self.app.note(format!(
+                "· Signed in to {} — the session reconnected",
+                account.provider().display_name()
+            ));
+        }
+        if let Some(credit) = &signed_in.promotion_credit {
+            self.app
+                .note(format!("· {}", credit.grant_message(&TimeZone::system())));
+        }
+        if let Some(note) = super::app::env_key_note(account) {
+            self.app.note(format!("· {note}"));
         }
         Ok(())
     }
@@ -307,7 +471,9 @@ impl Runtime {
     /// the fresh header from the top row.
     fn clear(&mut self) -> Result<()> {
         self.screen.hard_clear(&mut std::io::stdout().lock())?;
-        self.convo = self.spawn(self.client()?);
+        let convo = self.spawn(self.client()?);
+        crate::sessions::record_provider(&self.cwd, convo.session_id(), self.app.account)?;
+        self.convo = convo;
         self.app.set_session_id(self.convo.session_id().to_string());
         self.app.rebind(self.convo.submitter());
         Ok(())
@@ -344,7 +510,8 @@ impl Runtime {
     /// steps aside exactly as it does for `/login` — except this flow borrows
     /// an alternate screen, so the picker never lands in real scrollback.
     async fn resume(&mut self) -> Result<()> {
-        let sessions = crate::sessions::list_sessions(&self.store, self.app.cwd());
+        let sessions =
+            crate::sessions::list_sessions_for(&self.store, self.app.cwd(), self.app.account);
         if sessions.is_empty() {
             self.app
                 .note("· No past sessions in this workspace yet".to_string());
@@ -449,40 +616,44 @@ impl Runtime {
         )
     }
 
-    /// Rebuild the conversation (same session id, current mode) and rebind
-    /// the submitter — the ONE respawn sequence, shared by login and
-    /// mode-change. The old conversation holds the session until it has shut
-    /// down, so that comes first.
-    async fn respawn_with(&mut self, client: LlmClient) {
+    /// Reopen the same transcript with a replacement client.
+    async fn reopen_current(&mut self, client: LlmClient) -> Result<(), OpenSessionError> {
+        // The old conversation holds the session lock until shutdown completes.
         self.convo.shutdown().await;
-        match self.respawn(client.clone(), self.convo.session_id().to_string()) {
-            Ok(convo) => self.convo = convo,
-            // Another process took the session in between: carry on in a new one.
-            Err(in_use) => {
-                self.app
-                    .note(format!("· {in_use}; continuing in a new session"));
-                self.convo = self.spawn(client);
-                self.app.set_session_id(self.convo.session_id().to_string());
-            }
-        }
+        self.convo = self.respawn(client, self.convo.session_id().to_owned())?;
         self.app.rebind(self.convo.submitter());
+        Ok(())
     }
 
-    /// Keep the terminal's resume command on the running session and its
-    /// mode: advertised once the session has a turn to come back to,
-    /// withdrawn when a new session has none yet.
+    /// Reconnect on the same provider, falling back if another process took the session.
+    async fn respawn_with(&mut self, client: LlmClient) -> Result<()> {
+        if let Err(in_use) = self.reopen_current(client.clone()).await {
+            self.app
+                .note(format!("· {in_use}; continuing in a new session"));
+            self.convo = self.spawn(client);
+            crate::sessions::record_provider(&self.cwd, self.convo.session_id(), self.app.account)?;
+            self.app.set_session_id(self.convo.session_id().to_string());
+            self.app.rebind(self.convo.submitter());
+        }
+        Ok(())
+    }
+
+    /// Keep the terminal's resume command on the running session, mode and provider.
     fn advertise_resume(&mut self) {
         let mode = self.app.mode();
-        let wanted = self.app.resumable_session().map(|id| (id, mode));
+        let wanted = self
+            .app
+            .resumable_session()
+            .map(|id| (id, mode, self.app.account));
         let held = self.advertised.as_ref();
-        if wanted == held.map(|(id, mode)| (id.as_str(), *mode)) {
+        if wanted == held.map(|(id, mode, account)| (id.as_str(), *mode, *account)) {
             return;
         }
-        match wanted.and_then(|(id, mode)| self.resume_command(id, mode)) {
+        match wanted.and_then(|(id, mode, _)| self.resume_command(id, mode)) {
             Some(argv) => program_resume::advertise(&argv),
             None => program_resume::withdraw(),
         }
-        self.advertised = wanted.map(|(id, mode)| (id.to_owned(), mode));
+        self.advertised = wanted.map(|(id, mode, account)| (id.to_owned(), mode, account));
     }
 
     /// The command that reopens `session_id` here under `mode`. Paths are
@@ -501,9 +672,10 @@ impl Runtime {
             engine.as_deref(),
             mode,
             self.allow_network,
-            self.app.client_settings().web_search,
+            self.app.client_settings().web_search.unwrap_or(true),
         );
         let mut argv = vec![program.to_str()?.to_owned()];
+        argv.extend(["--provider".to_string(), self.app.account.id().to_string()]);
         argv.extend(args?);
         Some(argv)
     }
@@ -521,7 +693,7 @@ impl Runtime {
             if matches!(self.pump().await, Flow::Quit) {
                 return Ok(());
             }
-            if let Some(request) = self.app.take_request() {
+            while let Some(request) = self.app.take_request() {
                 self.handle(request).await?;
             }
         }
@@ -556,13 +728,14 @@ pub(super) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
     allow_network: bool,
-    settings: ClientSettings,
+    mut settings: ClientSettings,
     engine: Option<String>,
     resume: super::Resume,
     store: Arc<SessionStore>,
 ) -> Result<()> {
     // First, so the least type-ahead is lost to the terminal query.
     theme::init();
+    let startup_account = settings.account;
     let ready_client = super::client(&settings).ok();
     // Before raw mode, like onboarding: a broken engine is an error in the
     // user's shell, and the wasm compile cost is paid here rather than
@@ -577,26 +750,68 @@ pub(super) async fn run(
     // No key: onboarding runs on the alt screen, and the guard is dropped
     // before the inline surface starts, so the sign-in never lands in the
     // shell's scrollback.
-    let (client, onboarded) = match ready_client {
-        Some(client) => (client, None),
-        None => {
-            let mut guard = TerminalGuard::new()?;
-            input = Some(super::input::spawn_thread(term_tx.clone()));
-            status::set(Status::SignIn);
-            match onboarding::run(&mut guard, &mut term_rx, session_picker::Context::Launch).await?
+    let mut initial_error = None;
+    let mut initial_models = None;
+    let mut ready = ready_client;
+    if ready.is_some() {
+        match settings.discover_required_models().await {
+            Ok(models) => initial_models = models,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<LlmError>(),
+                    Some(LlmError::Http { status: 401, .. })
+                ) =>
             {
-                Some(signed_in) => (super::client(&settings)?, Some(signed_in)),
-                None => return Ok(()),
+                initial_error =
+                    Some("The provider rejected this API key. Sign in again.".to_string());
+                ready = None;
             }
+            Err(error) => return Err(error),
         }
+    }
+    let (client, onboarded) = if let Some(client) = ready {
+        (client, None)
+    } else {
+        let mut guard = TerminalGuard::new()?;
+        input = Some(super::input::spawn_thread(term_tx.clone()));
+        status::set(Status::SignIn);
+        let Some(mut signed_in) = onboarding::run(
+            &mut guard,
+            &mut term_rx,
+            onboarding::Entry::Launch(settings.account),
+            initial_error,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if startup_account != signed_in.account {
+            let account = signed_in.account;
+            let saved = crate::prefs::load_for(account);
+            settings.account = account;
+            settings.model = crate::unnamed_model(
+                saved.model.as_deref(),
+                &model_catalog::model_ids_for(account),
+            );
+            settings.effort =
+                crate::resolve_effort(account.provider(), &settings.model, saved.reasoning_effort);
+            settings.model_named = false;
+        }
+        initial_models = signed_in.models.take();
+        if let Some(models) = &initial_models {
+            settings.apply_required_models(models)?;
+        }
+        let client = super::client(&settings)?;
+        (client, Some(signed_in))
     };
+    let client = settings.configure(client);
 
     // `resume` with no id: the selector runs BEFORE anything is spawned, on
     // its own screen, so the first thing the user sees is the list — not a
     // chat UI with a list stuck inside it.
     let resume = match resume {
         super::Resume::Pick => {
-            let sessions = crate::sessions::list_sessions(&store, &cwd);
+            let sessions = crate::sessions::list_sessions_for(&store, &cwd, settings.account);
             if sessions.is_empty() {
                 eprintln!(
                     "sakana: no past sessions in {} — starting a new one",
@@ -666,6 +881,9 @@ pub(super) async fn run(
     }
     let convo = convo?;
     let session_id = convo.session_id().to_string();
+    if matches!(resume, super::Resume::Fresh) || settings.account != startup_account {
+        crate::sessions::record_provider(&cwd, &session_id, settings.account)?;
+    }
 
     // Raw mode WITHOUT the alternate screen; restored on drop and panic.
     let guard = RawGuard::new()?;
@@ -685,6 +903,13 @@ pub(super) async fn run(
     if matches!(resume, super::Resume::Session(_)) {
         app.show_resumed_session(session_id);
     }
+    if app.account != startup_account {
+        if let Err(error) = crate::prefs::select_provider(app.account) {
+            app.note(format!(
+                "· Provider switched, but saving the default failed: {error:#}"
+            ));
+        }
+    }
     // Once, under the banner, and for workspace-write whatever the mode:
     // Shift+Tab reaches it from any other, and the notice is not said again.
     let policy = spawn::policy_for(PermissionMode::WorkspaceWrite, &cwd, allow_network);
@@ -692,7 +917,9 @@ pub(super) async fn run(
         app.commit(Block::Notice(Notice::sandbox(warning)));
     }
     if let Some(signed_in) = onboarded {
-        app.note(format!("· Signed in — key saved to {}", signed_in.store));
+        if let Some(store) = signed_in.store {
+            app.note(format!("· Signed in — key saved to {store}"));
+        }
         if let Some(credit) = &signed_in.promotion_credit {
             app.note(format!("· {}", credit.grant_message(&TimeZone::system())));
         }
@@ -704,6 +931,12 @@ pub(super) async fn run(
         app.note(note.clone());
     }
 
+    let models_rx = if let Some(models) = initial_models {
+        app.set_known_models(models, crate::prefs::load_for(app.account).model.as_deref());
+        None
+    } else {
+        Some(super::spawn_model_discovery(app.account))
+    };
     let mut rt = Runtime {
         app,
         convo,
@@ -712,7 +945,8 @@ pub(super) async fn run(
         guard,
         input,
         term_rx,
-        models_rx: Some(super::spawn_model_discovery()),
+        models_rx,
+        provider_models: tokio::task::JoinSet::new(),
         update_rx: Some(crate::update::spawn_background()),
         quota_rx: None,
         tick: tokio::time::interval(Duration::from_millis(90)),

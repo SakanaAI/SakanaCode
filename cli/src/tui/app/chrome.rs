@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WidgetBlock, Borders, Paragraph, Widget};
 
 use super::super::{theme, ui};
+use super::modal::Panel;
 use super::modes::mode_status;
 use super::slash;
 use super::App;
@@ -33,13 +34,20 @@ impl App {
         shown.rows((width as usize).saturating_sub(3).max(1))
     }
 
-    /// The slash palette's rows (none while it is closed, or while a history
-    /// search has the keys).
-    fn palette_lines(&self) -> Vec<Line<'static>> {
+    /// Keep the selected command visible as the slash palette scrolls.
+    fn palette_lines(&self, room: usize) -> Vec<Line<'static>> {
         if self.history_search.is_some() {
             return Vec::new();
         }
-        slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds)
+        let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
+        if rows.len() <= room {
+            return rows;
+        }
+        let top = self
+            .palette_selected
+            .saturating_sub(room / 2)
+            .min(rows.len() - room);
+        rows.into_iter().skip(top).take(room).collect()
     }
 
     /// Rows the inline tail occupies at `width`: live region + palette +
@@ -51,11 +59,25 @@ impl App {
     /// loses its top rows, and the composer's with them.
     pub(in crate::tui) fn tail_height(&self, width: u16, height: u16) -> u16 {
         let live = self.live_lines_capped(width, Self::LIVE_TEXT_ROWS).len() as u16;
+        // A temporary menu that fills the screen pushes the whole conversation
+        // into native scrollback. Shrinking it cannot bring those rows back.
+        let menu_height = height - (height / 3).min(8);
         if let Some(modal) = &self.modal {
-            return live + modal.lines(width, height.saturating_sub(live)).len() as u16;
+            let limit = if matches!(modal.panel, Panel::Model(_)) {
+                menu_height
+            } else {
+                height
+            };
+            return live + modal.lines(width, limit.saturating_sub(live)).len() as u16;
         }
-        // Two composer rules and the status line.
-        let fixed = live + self.palette_lines().len() as u16 + 3;
+        // A slash menu needs one input row, two rules and the status line.
+        let matches = if self.history_search.is_some() {
+            0
+        } else {
+            slash::match_count(&self.composer.text, &self.ext_cmds)
+        };
+        let palette = matches.min(menu_height.saturating_sub(live + 4).max(1) as usize);
+        let fixed = live + palette as u16 + 3;
         let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS) as u16;
         fixed + text_rows.min(height.saturating_sub(fixed)).max(1)
     }
@@ -80,7 +102,8 @@ impl App {
             Paragraph::new(lines).render(chunks[1], buf);
             return None;
         }
-        let palette = self.palette_lines();
+        let room = area.height.saturating_sub(live.len() as u16 + 4);
+        let palette = self.palette_lines(room as usize);
 
         let chunks = Layout::vertical([
             Constraint::Length(live.len() as u16),
@@ -116,7 +139,10 @@ impl App {
             left.push(dotsep.clone());
             left.push(Span::styled(effort.clone(), muted));
         }
-        if !self.web_search {
+        if !self
+            .web_search
+            .unwrap_or_else(|| self.account.provider().web_search())
+        {
             left.push(dotsep.clone());
             left.push(Span::styled("no web search", muted));
         }

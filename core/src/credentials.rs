@@ -20,6 +20,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
+use crate::providers::Account;
+
 #[cfg(not(feature = "keychain"))]
 use file_store as store;
 #[cfg(feature = "keychain")]
@@ -86,14 +88,10 @@ fn validate(what: &str, part: &str, allow_separator: bool) -> Result<()> {
 }
 
 // ---- The system (sakana) API key ---------------------------------------
-// One well-known tenant of the vault: namespace `system`, key `api_key`.
-
-const SYSTEM_NAMESPACE: &str = "system";
-const SYSTEM_KEY: &str = "api_key";
 
 /// API key saved by a previous `sakana login`.
 pub fn load_api_key() -> Option<String> {
-    get(SYSTEM_NAMESPACE, SYSTEM_KEY)
+    Account::active().load_api_key()
 }
 
 /// Store the system API key.
@@ -101,7 +99,7 @@ pub fn load_api_key() -> Option<String> {
 /// # Errors
 /// When the store is not writable.
 pub fn store_api_key(key: &str) -> Result<KeyStore> {
-    set(SYSTEM_NAMESPACE, SYSTEM_KEY, key)
+    Account::active().store_api_key(key)
 }
 
 /// Returns true if a key existed and was removed.
@@ -109,7 +107,7 @@ pub fn store_api_key(key: &str) -> Result<KeyStore> {
 /// # Errors
 /// When the store cannot be updated.
 pub fn delete_api_key() -> Result<bool> {
-    delete(SYSTEM_NAMESPACE, SYSTEM_KEY)
+    Account::active().delete_api_key()
 }
 
 #[cfg(test)]

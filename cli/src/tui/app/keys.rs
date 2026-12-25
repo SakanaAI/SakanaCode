@@ -11,6 +11,7 @@ use sakanacode_core::transcript::new_session_id;
 use super::composer::Edit;
 use super::modal::Panel;
 use super::op::{Operation, TurnState};
+use super::picker::Pick;
 use super::slash;
 use super::{App, Block};
 
@@ -377,11 +378,19 @@ impl App {
             (_, KeyCode::PageDown) => modal.scroll(10),
             _ => {}
         }
-        if close || pick.is_some() {
+        if close || matches!(pick, Some(Pick::Apply(..))) {
             self.modal = None;
         }
-        if let Some((model, effort)) = pick {
-            self.apply_model_pick(model, effort);
+        match pick {
+            Some(Pick::Login(account)) => {
+                self.request = Some(super::Request::ProviderLogin(account))
+            }
+            Some(Pick::Retry(account)) => self.request = Some(super::Request::RetryModels(account)),
+            Some(Pick::Apply(account, model, effort)) if account != self.account => {
+                self.request = Some(super::Request::SwitchProvider(account, model, effort));
+            }
+            Some(Pick::Apply(_, model, effort)) => self.apply_model_pick(model, effort),
+            None => {}
         }
     }
 
@@ -1331,12 +1340,41 @@ mod tests {
         let (model, effort) = (app.model.clone(), app.effort.clone());
         app.composer.set("/model".to_string());
         app.submit();
+        assert_eq!(app.take_request(), Some(Request::DiscoverProviders));
         app.on_term_event(k(KeyCode::Down));
         app.on_term_event(k(KeyCode::Esc));
         assert!(app.modal.is_none());
         assert_eq!(app.model, model);
         assert_eq!(app.effort, effort);
         assert_eq!(app.take_request(), None, "cancel never respawns");
+    }
+
+    #[tokio::test]
+    async fn selecting_another_provider_applies_after_sign_in_and_effort() {
+        use super::super::picker::ProviderModels;
+        use sakanacode_core::providers::Account;
+        let mut app = mk();
+        let other = Account::all().nth(1).unwrap();
+        app.set_known_models(vec![app.model.clone()], None);
+        app.run_slash("model", "");
+        assert_eq!(app.take_request(), Some(Request::DiscoverProviders));
+        app.show_provider_models(other, ProviderModels::SignedOut, false);
+        app.on_term_event(k(KeyCode::Down));
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(app.take_request(), Some(Request::ProviderLogin(other)));
+        assert!(app.modal.is_some());
+        let model = app.model.clone();
+        app.show_provider_models(other, ProviderModels::Ready(vec![model.clone()]), true);
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(app.take_request().is_none());
+        assert_eq!(app.account, Account::default_account());
+        app.on_term_event(k(KeyCode::Enter));
+        let effort = other.provider().efforts_for(&model).first().cloned();
+        assert_eq!(
+            app.take_request(),
+            Some(Request::SwitchProvider(other, model, effort))
+        );
+        assert!(app.modal.is_none());
     }
 
     /// Mid-turn, `/model` is refused with a hint instead of opening.

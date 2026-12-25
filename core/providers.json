@@ -2,7 +2,9 @@
   "providers": [
     {
       "id": "sakana",
-      "display_name": "sakana.ai",
+      "display_name": "console.sakana.ai",
+      "credential_key": "api_key",
+      "web_search": true,
       "base_url": "https://api.sakana.ai/v1",
       "reasoning_efforts": ["high", "xhigh"],
       "env_keys": {
@@ -39,6 +41,24 @@
       },
       "quota": {
         "method": "sakana"
+      }
+    },
+    {
+      "id": "sakana-platform",
+      "display_name": "platform.sakana.ai",
+      "credential_key": "api_key_sakana_platform",
+      "base_url": "https://api.platform.sakana.ai/v1",
+      "reasoning_efforts": ["high"],
+      "env_keys": {
+        "api_key": "SAKANA_PLATFORM_API_KEY"
+      },
+      "login": {
+        "method": "api_key",
+        "api_key_url": "https://platform.sakana.ai"
+      },
+      "model_list": {
+        "method": "models_api",
+        "required": true
       }
     }
   ]

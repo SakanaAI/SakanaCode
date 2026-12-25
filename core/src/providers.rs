@@ -1,27 +1,138 @@
-//! The model provider: the first entry of `~/.sakana/providers.json`, or the
-//! bundled default when that file is missing.
-//!
-//! The app never writes that file, so a change to the bundled default still
-//! reaches everyone who didn't make one.
+//! The process-wide provider registry. User entries extend, override or
+//! disable bundled entries in `~/.sakana/providers.json`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::client::LlmError;
-use crate::constants::llm_api::{LIST_MODELS_TIMEOUT, QUERY_QUOTA_TIMEOUT};
+use crate::constants::llm_api::{DEFAULT_PROVIDER_ID, LIST_MODELS_TIMEOUT, QUERY_QUOTA_TIMEOUT};
 use crate::constants::path::PROVIDERS_FILE;
+use crate::credentials::{self, KeyStore};
 use crate::model_catalog::ModelMetadata;
 
 const BUNDLED_FILE: &str = include_str!("../providers.json");
 
-#[derive(Deserialize)]
+#[derive(Debug)]
 struct ProvidersFile {
     providers: Vec<Provider>,
+    legacy_console_safe: bool,
+}
+
+impl ProvidersFile {
+    fn merge(bundled: &str, user: Option<&str>) -> anyhow::Result<Self> {
+        // Keep field presence until after merging. Omission inherits a bundled
+        // field, whereas explicit false or an empty list replaces it.
+        #[derive(Deserialize)]
+        struct Entries {
+            providers: Vec<serde_json::Map<String, serde_json::Value>>,
+        }
+        let mut entries = serde_json::from_str::<Entries>(bundled)?.providers;
+        for entry in &mut entries {
+            if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
+                let key = format!("api_key_{id}");
+                entry.entry("credential_key").or_insert(key.into());
+            }
+        }
+        let mut legacy_console_safe = true;
+        if let Some(user) = user {
+            let overrides = serde_json::from_str::<Entries>(user)?.providers;
+            anyhow::ensure!(!overrides.is_empty(), "it lists no providers");
+            // Older clients used system/api_key for the first entry, even
+            // when it was a third-party endpoint. Never guess who owns it.
+            if let Some(url) = overrides[0].get("base_url") {
+                legacy_console_safe = entries.iter().any(|entry| {
+                    entry.get("id").and_then(serde_json::Value::as_str) == Some(DEFAULT_PROVIDER_ID)
+                        && entry.get("base_url") == Some(url)
+                });
+            }
+            let mut seen = BTreeSet::new();
+            for mut entry in overrides {
+                let id = entry
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("missing provider id")?
+                    .to_owned();
+                validate_id(&id)?;
+                anyhow::ensure!(seen.insert(id.clone()), "duplicate provider id {id:?}");
+                let slot = entries
+                    .iter()
+                    .position(|e| e.get("id").and_then(serde_json::Value::as_str) == Some(&id));
+                if entry
+                    .remove("disabled")
+                    .map(serde_json::from_value::<bool>)
+                    .transpose()?
+                    .unwrap_or(false)
+                {
+                    if let Some(index) = slot {
+                        entries.remove(index);
+                    }
+                    continue;
+                }
+                // Vault addresses are never user-configurable. Changing the
+                // endpoint also drops inherited browser login, quota and env.
+                entry.remove("credential_key");
+                if let Some(index) = slot {
+                    let base = &mut entries[index];
+                    if entry.contains_key("base_url")
+                        && entry.get("base_url") != base.get("base_url")
+                    {
+                        *base = entry;
+                    } else {
+                        base.extend(entry);
+                    }
+                } else {
+                    entries.push(entry);
+                }
+            }
+        }
+        anyhow::ensure!(!entries.is_empty(), "no enabled providers");
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        let mut providers = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut provider: Provider = serde_json::from_value(serde_json::Value::Object(entry))?;
+            validate_id(&provider.id)?;
+            anyhow::ensure!(
+                ids.insert(provider.id.clone()),
+                "duplicate provider id {:?}",
+                provider.id
+            );
+            provider.prepare()?;
+            if let Some(key) = &provider.credential_key {
+                anyhow::ensure!(
+                    !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic() && b != b'/'),
+                    "invalid credential key for {:?}",
+                    provider.id
+                );
+                anyhow::ensure!(keys.insert(key.clone()), "duplicate credential key {key:?}");
+            }
+            providers.push(provider);
+        }
+        Ok(Self {
+            providers,
+            legacy_console_safe,
+        })
+    }
+}
+
+fn validate_id(id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
+            && id != "."
+            && id != "..",
+        "invalid provider id {id:?}"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -29,6 +140,9 @@ struct ProvidersFile {
 enum Login {
     #[default]
     NotSupported,
+    ApiKey {
+        api_key_url: Option<String>,
+    },
     Sakana {
         console_url: String,
     },
@@ -46,9 +160,14 @@ struct EnvKeys {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(tag = "method", rename_all = "snake_case")]
 enum ModelListOp {
+    Static {
+        models: Vec<String>,
+    },
     ModelsApi {
         #[serde(default)]
         extra_headers: Vec<(String, String)>,
+        #[serde(default)]
+        required: bool,
     },
 }
 
@@ -56,6 +175,7 @@ impl Default for ModelListOp {
     fn default() -> Self {
         Self::ModelsApi {
             extra_headers: Vec::default(),
+            required: false,
         }
     }
 }
@@ -133,11 +253,19 @@ impl Default for Quota {
 }
 
 /// One `providers.json` entry.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 pub struct Provider {
     pub id: String,
+    display_name: Option<String>,
+    /// Present only for original bundled endpoints.
+    credential_key: Option<String>,
+    #[serde(skip)]
+    storage_id: String,
+    #[serde(default)]
+    web_search: bool,
     pub base_url: String,
     /// The efforts this provider's models accept.
+    #[serde(default)]
     pub reasoning_efforts: Vec<String>,
     /// Local overrides for `/models` metadata, keyed by model id.
     #[serde(default)]
@@ -148,9 +276,7 @@ pub struct Provider {
     /// Method for model listing
     #[serde(default)]
     model_list: ModelListOp,
-    /// Provider specific method for obtaining a key.
-    ///
-    /// Currently only supported for sakana providers.
+    /// Method for obtaining a key.
     #[serde(default)]
     login: Login,
     /// Method for querying the user's quota.
@@ -159,6 +285,92 @@ pub struct Provider {
 }
 
 impl Provider {
+    fn prepare(&mut self) -> anyhow::Result<()> {
+        // Freeze the URL and its storage key together before any client starts.
+        let resolved = self.resolved_base_url();
+        let url = reqwest::Url::parse(&resolved).context("invalid provider base_url")?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "invalid base_url for {:?}",
+            self.id
+        );
+        if resolved != self.base_url
+            && self
+                .env_keys
+                .sakana_console_url
+                .as_ref()
+                .and_then(|key| std::env::var(key).ok())
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            self.login = Login::NotSupported;
+        }
+        self.storage_id = if self.credential_key.is_some() && resolved == self.base_url {
+            self.id.clone()
+        } else {
+            format!("{}:{:x}", self.id, Sha256::digest(resolved.as_bytes()))
+        };
+        self.base_url = resolved;
+        self.env_keys.base_url = None;
+        if let ModelListOp::Static { models } = &self.model_list {
+            anyhow::ensure!(
+                !models.is_empty()
+                    && models.iter().all(|m| !m.trim().is_empty())
+                    && self.static_models().is_some_and(|m| !m.is_empty()),
+                "invalid or empty static model list for {:?}",
+                self.id
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether this provider enables web search by default.
+    pub fn web_search(&self) -> bool {
+        self.web_search
+    }
+
+    /// Return the configured static catalog without contacting the endpoint.
+    pub fn static_models(&self) -> Option<Vec<ModelMetadata>> {
+        let ModelListOp::Static { models } = &self.model_list else {
+            return None;
+        };
+        let values = models
+            .iter()
+            .map(|id| serde_json::json!({"id":id}))
+            .collect();
+        self.parse_models(values).ok()
+    }
+
+    /// Return the provider's display name, falling back to its id.
+    pub fn display_name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.id)
+    }
+
+    /// Return the page where a user can create a manual API key, if configured.
+    pub fn api_key_url(&self) -> Option<&str> {
+        match &self.login {
+            Login::ApiKey { api_key_url } => api_key_url.as_deref(),
+            Login::NotSupported | Login::Sakana { .. } => None,
+        }
+    }
+
+    /// Whether startup needs a live model list before choosing a model.
+    pub fn requires_model_discovery(&self) -> bool {
+        match self.model_list {
+            ModelListOp::ModelsApi { required, .. } => required,
+            ModelListOp::Static { .. } => false,
+        }
+    }
+
+    /// Return the name of the environment variable used for the API key.
+    pub fn api_key_env(&self) -> Option<&str> {
+        self.env_keys.api_key.as_deref()
+    }
+
     /// The efforts `model_id` accepts: its own list, else the provider's.
     pub fn efforts_for(&self, model_id: &str) -> Cow<'_, [String]> {
         self.model_override
@@ -195,7 +407,10 @@ impl Provider {
     /// the caller decides whether to fall back to its default choices.
     pub async fn list_models(&self, api_key: &str) -> Result<Vec<ModelMetadata>, LlmError> {
         match &self.model_list {
-            ModelListOp::ModelsApi { extra_headers } => {
+            ModelListOp::Static { .. } => self
+                .static_models()
+                .ok_or_else(|| LlmError::Transport("invalid static model list".into())),
+            ModelListOp::ModelsApi { extra_headers, .. } => {
                 self.list_models_by_models_api(api_key, extra_headers).await
             }
         }
@@ -245,8 +460,12 @@ impl Provider {
             .await
             .map_err(|e| LlmError::Transport(format!("list models: bad response: {e}")))?;
 
-        let mut models: Vec<ModelMetadata> = Vec::with_capacity(parsed.data.len());
-        for mut value in parsed.data {
+        self.parse_models(parsed.data)
+    }
+
+    fn parse_models(&self, data: Vec<serde_json::Value>) -> Result<Vec<ModelMetadata>, LlmError> {
+        let mut models: Vec<ModelMetadata> = Vec::with_capacity(data.len());
+        for mut value in data {
             let updates = value
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -310,9 +529,7 @@ impl Provider {
 
     /// Return API key from the environment variable, if configured.
     pub fn api_key_from_env(&self) -> Option<String> {
-        self.env_keys
-            .api_key
-            .as_ref()
+        self.api_key_env()
             .and_then(|k| std::env::var(k).ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -333,16 +550,155 @@ impl Provider {
     }
 }
 
+static SELECTED: OnceLock<Option<Account>> = OnceLock::new();
+static REGISTRY: LazyLock<anyhow::Result<ProvidersFile>> = LazyLock::new(|| {
+    file_path().map_or_else(
+        || ProvidersFile::merge(BUNDLED_FILE, None),
+        |path| load(&path),
+    )
+});
+
+/// Enabled providers in configuration order. Call [`check`] first for configuration errors.
+pub fn all() -> &'static [Provider] {
+    REGISTRY
+        .as_ref()
+        .map_or(&[], |file| file.providers.as_slice())
+}
+
+/// An enabled provider account, independent of the process's startup selection.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Account(usize);
+
+impl Account {
+    /// Enumerate all enabled accounts in configuration order.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..all().len()).map(Self)
+    }
+
+    /// Return the first enabled account after [`check`] succeeds.
+    pub fn default_account() -> Self {
+        Self(0)
+    }
+
+    /// Find an enabled account by id without selecting it.
+    pub fn by_id(id: &str) -> Option<Self> {
+        Self::all().find(|account| account.id() == id)
+    }
+
+    /// Return the explicitly selected account or the default.
+    pub fn active() -> Self {
+        SELECTED
+            .get_or_init(|| None)
+            .unwrap_or_else(Self::default_account)
+    }
+
+    /// Return this account's provider.
+    pub fn provider(self) -> &'static Provider {
+        // Legacy core callers may read the active provider before check().
+        // An invalid registry cannot select a real endpoint or vault slot.
+        static UNAVAILABLE: LazyLock<Provider> = LazyLock::new(Provider::default);
+        all().get(self.0).unwrap_or(&UNAVAILABLE)
+    }
+
+    /// Return the account's configured identifier.
+    pub fn id(self) -> &'static str {
+        &self.provider().id
+    }
+
+    /// Stable identifier for endpoint-specific preferences and sessions.
+    pub fn storage_id(self) -> &'static str {
+        &self.provider().storage_id
+    }
+
+    /// Whether this is the bundled Console account.
+    pub fn is_console(self) -> bool {
+        self.id() == DEFAULT_PROVIDER_ID
+            && self.provider().credential_key.is_some()
+            && self.provider().sakana_console_url().is_some()
+    }
+
+    /// Resolve this account's environment key before its saved credential.
+    pub fn api_key(self) -> Option<String> {
+        self.provider()
+            .api_key_from_env()
+            .or_else(|| self.load_api_key())
+    }
+
+    fn vault_slot(self) -> (&'static str, &'static str) {
+        match &self.provider().credential_key {
+            Some(key) if self.storage_id() == self.id() && self.id() != DEFAULT_PROVIDER_ID => {
+                ("system", key)
+            }
+            _ => ("provider", self.storage_id()),
+        }
+    }
+
+    fn legacy_key(self) -> Option<&'static str> {
+        if self.storage_id() == DEFAULT_PROVIDER_ID
+            && REGISTRY.as_ref().is_ok_and(|file| file.legacy_console_safe)
+        {
+            self.provider().credential_key.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Read this account's saved key, ignoring environment overrides.
+    pub fn load_api_key(self) -> Option<String> {
+        let (namespace, key) = self.vault_slot();
+        credentials::get(namespace, key).or_else(|| credentials::get("system", self.legacy_key()?))
+    }
+
+    /// Save a key for this account.
+    ///
+    /// # Errors
+    /// When the store is not writable.
+    pub fn store_api_key(self, value: &str) -> anyhow::Result<KeyStore> {
+        let (namespace, key) = self.vault_slot();
+        credentials::set(namespace, key, value)
+    }
+
+    /// Remove this account's saved key, returning whether it existed.
+    ///
+    /// # Errors
+    /// When the store cannot be updated.
+    pub fn delete_api_key(self) -> anyhow::Result<bool> {
+        let (namespace, key) = self.vault_slot();
+        // Delete the fallback first so a partial logout cannot restore it.
+        let legacy = self
+            .legacy_key()
+            .map(|old| credentials::delete("system", old))
+            .transpose()?;
+        Ok(credentials::delete(namespace, key)? || legacy.unwrap_or_default())
+    }
+}
+
+/// Select a provider by id before the first use of the client.
+///
+/// # Errors
+/// An invalid configuration, unknown id or a provider already in use.
+pub fn select(id: &str) -> anyhow::Result<()> {
+    check()?;
+    let account = Account::by_id(id).with_context(|| {
+        let ids = Account::all().map(Account::id).collect::<Vec<_>>();
+        format!(
+            "unknown provider {id:?} (expected one of {})",
+            ids.join(", ")
+        )
+    })?;
+    SELECTED
+        .set(Some(account))
+        .map_err(|_| anyhow::anyhow!("provider already selected"))
+}
+
+/// The explicitly selected provider, if any.
+pub fn selected_id() -> Option<&'static str> {
+    SELECTED.get().copied().flatten().map(Account::id)
+}
+
 /// The active provider, read once per process.
 pub fn active() -> &'static Provider {
-    static ACTIVE: LazyLock<Provider> = LazyLock::new(|| {
-        file_path()
-            .and_then(|path| first_provider(&path).ok())
-            .unwrap_or_else(|| {
-                parse_first_provider(BUNDLED_FILE).expect("bundled providers.json parses")
-            })
-    });
-    &ACTIVE
+    Account::active().provider()
 }
 
 /// The API-key variables of every provider in the user's file and the bundled
@@ -361,47 +717,47 @@ pub(crate) fn api_key_envs() -> &'static [String] {
 
 /// The API-key variables named in `text`; none when it does not parse.
 fn api_key_envs_in(text: &str) -> Vec<String> {
-    serde_json::from_str::<ProvidersFile>(text)
-        .map_or_else(|_| Vec::new(), |file| file.providers)
+    let Ok(file) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    file["providers"]
+        .as_array()
         .into_iter()
-        .filter_map(|provider| provider.env_keys.api_key)
+        .flatten()
+        .filter_map(|p| p["env_keys"]["api_key"].as_str().map(str::to_owned))
         .collect()
 }
 
-/// Errors if `~/.sakana/providers.json` exists but can't be used. Clients stop
-/// on this at startup: falling back to the bundled provider would send the
-/// user's key to the wrong endpoint.
+/// Validate the merged provider registry before accessing the active provider.
+///
+/// # Errors
+/// A malformed file, no enabled providers or an unreadable configuration.
 pub fn check() -> anyhow::Result<()> {
-    file_path().map_or(Ok(()), |path| check_at(&path))
+    REGISTRY
+        .as_ref()
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
 fn file_path() -> Option<PathBuf> {
     Some(crate::project_config::global_config_dir()?.join(PROVIDERS_FILE))
 }
 
-fn check_at(path: &Path) -> anyhow::Result<()> {
-    if path.exists() {
-        first_provider(path).with_context(|| {
-            format!(
-                "can't use {} (fix or delete it, then restart)",
-                path.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
-/// The first entry of the file at `path`.
-fn first_provider(path: &Path) -> anyhow::Result<Provider> {
-    parse_first_provider(&std::fs::read_to_string(path)?)
-}
-
-fn parse_first_provider(text: &str) -> anyhow::Result<Provider> {
-    let file: ProvidersFile = serde_json::from_str(text)?;
-    file.providers
-        .into_iter()
-        .next()
-        .context("it lists no providers")
+fn load(path: &Path) -> anyhow::Result<ProvidersFile> {
+    let read = || {
+        let file = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        ProvidersFile::merge(BUNDLED_FILE, file.as_deref())
+    };
+    read().with_context(|| {
+        format!(
+            "can't use {} (fix or delete it, then restart)",
+            path.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -410,8 +766,14 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    fn parse_first_provider(text: &str) -> anyhow::Result<Provider> {
+        let file = ProvidersFile::merge(text, None)?;
+        Ok(file.providers.into_iter().next().unwrap())
+    }
+
     fn provider_for(server: &MockServer) -> Provider {
-        let mut provider = parse_first_provider(BUNDLED_FILE).unwrap();
+        let mut provider = Account::default_account().provider().clone();
+        provider.env_keys.base_url = None;
         provider.base_url = server.uri();
         provider
     }
@@ -420,6 +782,200 @@ mod tests {
         let path = dir.path().join(PROVIDERS_FILE);
         std::fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn extra_bundled_provider_needs_only_a_json_entry() {
+        let config = serde_json::json!({"providers": [
+            {"id": "first", "base_url": "https://first.invalid", "reasoning_efforts": []},
+            {"id": "second", "base_url": "https://second.invalid", "reasoning_efforts": []},
+            {
+                "id": "example",
+                "base_url": "https://api.example.com/v1",
+                "reasoning_efforts": ["high"],
+                "env_keys": {"api_key": "EXAMPLE_API_KEY"},
+                "login": {"method": "api_key", "api_key_url": "https://example.com/keys"},
+                "model_list": {"method": "models_api", "required": true}
+            }
+        ]});
+        let file = ProvidersFile::merge(&config.to_string(), None).unwrap();
+        let provider = &file.providers[2];
+        assert_eq!(provider.display_name(), "example");
+        assert_eq!(provider.credential_key.as_deref(), Some("api_key_example"));
+        assert_eq!(provider.api_key_env(), Some("EXAMPLE_API_KEY"));
+        assert_eq!(provider.api_key_url(), Some("https://example.com/keys"));
+        assert!(provider.requires_model_discovery());
+        assert!(provider.sakana_console_url().is_none());
+        let default = &file.providers[0];
+        assert!(!default.requires_model_discovery());
+        assert!(default.api_key_url().is_none());
+    }
+
+    #[test]
+    fn bundled_accounts_reject_ambiguous_ids_and_credentials() {
+        assert!(ProvidersFile::merge(r#"{"providers":[]}"#, None).is_err());
+        for (id, key) in [
+            ("a", "other_key"),
+            ("b", "api_key_a"),
+            ("../bad", "other_key"),
+            ("b", "bad/key"),
+        ] {
+            let config = serde_json::json!({"providers": [
+                {"id": "a", "base_url": "https://a.invalid", "reasoning_efforts": []},
+                {"id": id, "base_url": "https://b.invalid", "reasoning_efforts": [],
+                 "credential_key": key}
+            ]});
+            assert!(
+                ProvidersFile::merge(&config.to_string(), None).is_err(),
+                "{config}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "keychain"))]
+    #[test]
+    fn a_custom_first_entry_quarantines_only_the_unscoped_login() {
+        const CASE: &str = "SAKANACODE_TEST_LEGACY_LOGIN";
+        if let Ok(step) = std::env::var(CASE) {
+            check().unwrap();
+            let console = Account::default_account();
+            assert_eq!(console.storage_id(), DEFAULT_PROVIDER_ID);
+            match step.as_str() {
+                "ambiguous" => {
+                    credentials::set("system", "api_key", "unknown-owner").unwrap();
+                    assert_eq!(console.load_api_key(), None);
+                    assert_eq!(Account::by_id("local").unwrap().load_api_key(), None);
+                    assert!(!console.delete_api_key().unwrap());
+                    assert!(credentials::get("system", "api_key").is_some());
+                }
+                "sign-in" => {
+                    console.store_api_key("new-console").unwrap();
+                    assert_eq!(console.load_api_key().as_deref(), Some("new-console"));
+                }
+                "added" => {
+                    assert_eq!(console.load_api_key().as_deref(), Some("new-console"));
+                    assert!(console.delete_api_key().unwrap());
+                    assert_eq!(console.load_api_key(), None);
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        for (step, home) in [("ambiguous", &old), ("sign-in", &new), ("added", &new)] {
+            if step != "sign-in" {
+                write(
+                    home,
+                    r#"{"providers":[{"id":"local","base_url":"https://local.invalid"}]}"#,
+                );
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env_clear()
+                .env(CASE, step)
+                .env("SAKANA_HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{step}: {output:?}");
+        }
+    }
+
+    #[cfg(not(feature = "keychain"))]
+    #[test]
+    fn startup_and_credentials_are_scoped_by_account() {
+        // Isolate the startup OnceLock, environment and file vault from other tests.
+        const CASE: &str = "SAKANACODE_TEST_ACCOUNT_CASE";
+        const CODE_ID: &str = "sakana";
+        const PLATFORM_ID: &str = "sakana-platform";
+        let Ok(case) = std::env::var(CASE) else {
+            for case in ["default", "custom", CODE_ID, PLATFORM_ID, "override", "env"] {
+                let home = tempfile::tempdir().unwrap();
+                match case {
+                    "custom" => {
+                        write(
+                            &home,
+                            r#"{"providers":[{"id":"custom","base_url":"https://custom.invalid","credential_key":"api_key"}]}"#,
+                        );
+                    }
+                    "override" => {
+                        write(
+                            &home,
+                            r#"{"providers":[{"id":"sakana","base_url":"https://custom.invalid","credential_key":"api_key"}]}"#,
+                        );
+                    }
+                    _ => {}
+                }
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env_clear()
+                    .env(CASE, case)
+                    .env("SAKANA_HOME", home.path());
+                match case {
+                    "env" => {
+                        child.env("SAKANA_BASE_URL", "https://override.invalid");
+                    }
+                    "override" => {
+                        child.env("SAKANA_API_KEY", "console-only");
+                    }
+                    PLATFORM_ID => {
+                        child.env("SAKANA_PLATFORM_API_KEY", " platform-env ");
+                    }
+                    _ => {}
+                }
+                let output = child.output().unwrap();
+                assert!(output.status.success(), "{case}: {output:?}");
+                let vault = home.path().join(crate::constants::path::CREDENTIALS_FILE);
+                assert!(vault.is_file(), "{case}: child did not exercise the vault");
+            }
+            return;
+        };
+
+        check().unwrap();
+        let code = Account::default_account();
+        let platform = Account::by_id(PLATFORM_ID).unwrap();
+        credentials::set("system", "api_key", "individual").unwrap();
+        platform.store_api_key("workspace").unwrap();
+        assert_eq!(
+            credentials::get("system", "api_key_sakana_platform").as_deref(),
+            Some("workspace")
+        );
+        let selection = match case.as_str() {
+            "default" | "env" | "override" => None,
+            id => Some(id),
+        };
+        assert!(select("unknown").is_err());
+        if let Some(id) = selection {
+            select(id).unwrap();
+        }
+        assert_eq!(selected_id(), selection);
+        let account = Account::active();
+        assert_eq!(account.id(), selection.unwrap_or(CODE_ID));
+        assert!(select(PLATFORM_ID).is_err());
+        match case.as_str() {
+            "custom" | "override" | "env" => {
+                assert_eq!(account.api_key(), None);
+                assert!(account.provider().sakana_console_url().is_none());
+            }
+            PLATFORM_ID => assert_eq!(account.api_key().as_deref(), Some("platform-env")),
+            _ => assert_eq!(account.api_key().as_deref(), Some("individual")),
+        }
+        credentials::store_api_key("replacement").unwrap();
+        assert_eq!(credentials::load_api_key().as_deref(), Some("replacement"));
+        assert!(credentials::delete_api_key().unwrap());
+        assert_eq!(account.load_api_key(), None);
+        if account.storage_id() != CODE_ID {
+            assert_eq!(
+                credentials::get("system", "api_key").as_deref(),
+                Some("individual")
+            );
+        }
+        if account != platform {
+            assert_eq!(platform.load_api_key().as_deref(), Some("workspace"));
+        }
+        assert_eq!(code.id(), CODE_ID);
     }
 
     #[test]
@@ -432,41 +988,96 @@ mod tests {
             {"id": "c", "base_url": "https://c.invalid", "reasoning_efforts": []}
         ]}"#;
         assert_eq!(api_key_envs_in(listed), ["A_API_KEY", "B_API_KEY"]);
-        assert_eq!(api_key_envs_in(BUNDLED_FILE), ["SAKANA_API_KEY"]);
+        let bundled = api_key_envs_in(BUNDLED_FILE);
+        for account in Account::all() {
+            if let Some(key) = account.provider().api_key_env() {
+                assert!(bundled.iter().any(|name| name == key));
+            }
+        }
         assert!(api_key_envs_in("{ not json").is_empty());
     }
 
     #[test]
-    fn first_entry_wins_and_bad_files_are_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(first_provider(&dir.path().join("missing.json")).is_err());
-        assert!(first_provider(&write(&dir, "{ not json")).is_err());
-        assert!(first_provider(&write(&dir, r#"{"providers": []}"#)).is_err());
-        let no_efforts =
-            r#"{"providers": [{"id": "openai", "base_url": "https://api.openai.com/v1"}]}"#;
-        assert!(first_provider(&write(&dir, no_efforts)).is_err());
-
-        let path = write(
-            &dir,
-            r#"{"providers": [
-                {"id": "openai", "base_url": "https://api.openai.com/v1", "reasoning_efforts": []},
-                {"id": "sakana", "base_url": "https://api.sakana.ai/v1", "reasoning_efforts": ["high"]}
-            ]}"#,
+    fn user_entries_merge_in_place_and_do_not_replace_the_default() {
+        let config = r#"{"providers":[
+            {"id":"custom","base_url":"https://custom.invalid"},
+            {"id":"sakana","web_search":false},
+            {"id":"sakana-platform","disabled":true}
+        ]}"#;
+        let file = ProvidersFile::merge(BUNDLED_FILE, Some(config)).unwrap();
+        let first = &file.providers[0];
+        assert_eq!(first.id, DEFAULT_PROVIDER_ID);
+        assert!(!first.web_search());
+        assert_eq!(first.api_key_env(), Some("SAKANA_API_KEY"));
+        assert_eq!(file.providers.len(), 2);
+        assert_eq!(file.providers[1].id, "custom");
+        let entries = r#"{"providers":[{"id":"sakana","disabled":true}]}"#;
+        let file = ProvidersFile::merge(BUNDLED_FILE, Some(entries)).unwrap();
+        assert_eq!(file.providers[0].id, "sakana-platform");
+        assert_eq!(
+            file.providers[0].credential_key.as_deref(),
+            Some("api_key_sakana_platform")
         );
-        let provider = first_provider(&path).unwrap();
-        assert_eq!(provider.id, "openai");
-        assert_eq!(provider.base_url, "https://api.openai.com/v1");
-        assert!(provider.reasoning_efforts.is_empty());
     }
 
     #[test]
-    fn check_allows_a_missing_file_and_names_a_bad_one() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(check_at(&dir.path().join("missing.json")).is_ok());
+    fn changing_a_custom_endpoint_cannot_reuse_its_saved_key() {
+        let first = r#"{"providers":[{"id":"custom","base_url":"https://a.invalid"}]}"#;
+        let second = r#"{"providers":[{"id":"custom","base_url":"https://b.invalid"}]}"#;
+        let last = |entry| {
+            ProvidersFile::merge(BUNDLED_FILE, Some(entry))
+                .unwrap()
+                .providers
+                .pop()
+                .unwrap()
+        };
+        assert_ne!(last(first).storage_id, last(second).storage_id);
+        assert_eq!(last(first).storage_id, last(first).storage_id);
+    }
 
-        let path = write(&dir, "{ not json");
-        let message = format!("{:#}", check_at(&path).unwrap_err());
-        assert!(message.contains(&path.display().to_string()), "{message}");
+    #[test]
+    fn invalid_user_files_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(&dir.path().join("missing.json")).is_ok());
+        for invalid in [
+            "{not json",
+            r#"{"providers":[]}"#,
+            r#"{"providers":[{"id":"sakana"},{"id":"sakana","disabled":true}]}"#,
+            r#"{"providers":[{"id":"sakana","disabled":true},{"id":"sakana-platform","disabled":true}]}"#,
+            r#"{"providers":[{"id":"custom"}]}"#,
+            r#"{"providers":[{"id":"custom","base_url":"bogus"}]}"#,
+            r#"{"providers":[{"id":"sakana","model_list":{"method":"static","models":[]}}]}"#,
+            r#"{"providers":[{"id":"a/b","base_url":"https://a.test"}]}"#,
+        ] {
+            let path = write(&dir, invalid);
+            let error = load(&path).unwrap_err();
+            assert!(
+                error.to_string().contains(&path.display().to_string()),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_models_keep_wire_ids_and_apply_metadata_without_network() {
+        let file = ProvidersFile::merge(
+            BUNDLED_FILE,
+            Some(
+                r#"{"providers":[{
+            "id":"local","base_url":"http://localhost:8000/v1",
+            "model_list":{"method":"static","models":["org/coder","org/coder","hidden"]},
+            "model_override":{"org/coder":{"context_window":12345},"hidden":{"disabled":true}}
+        }]}"#,
+            ),
+        )
+        .unwrap();
+        let p = file.providers.last().unwrap();
+        assert!(!p.requires_model_discovery());
+        assert!(!p.web_search());
+        let models = p.list_models("").await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "org/coder");
+        assert_eq!(models[0].context_window, Some(12345));
     }
 
     #[test]
@@ -515,6 +1126,47 @@ mod tests {
             with_sakana_login.sakana_console_url().as_deref(),
             Some("https://console.example.test")
         );
+    }
+
+    #[tokio::test]
+    async fn platform_lists_workspace_ids_without_code_overrides_or_fallbacks() {
+        let server = MockServer::start().await;
+        let mut platform = Account::by_id("sakana-platform")
+            .unwrap()
+            .provider()
+            .clone();
+        assert_eq!(platform.env_keys.base_url, None);
+        platform.base_url = format!("{}/v1", server.uri());
+        for (key, response) in [
+            (
+                "workspace",
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{"id": "workspace/model"}, {"id": "fugu"}]
+                })),
+            ),
+            (
+                "empty",
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})),
+            ),
+            ("denied", ResponseTemplate::new(403)),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .and(header("authorization", format!("Bearer {key}")))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let models = platform.list_models("workspace").await.unwrap();
+        let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["workspace/model", "fugu"]);
+        assert!(platform.list_models("empty").await.unwrap().is_empty());
+        assert!(matches!(
+            platform.list_models("denied").await,
+            Err(LlmError::Http { status: 403, .. })
+        ));
     }
 
     #[tokio::test]

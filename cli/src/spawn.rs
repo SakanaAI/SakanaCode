@@ -16,8 +16,9 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use sakanacode_core::agent::{AgentState, UiKind};
-use sakanacode_core::client::LlmClient;
+use sakanacode_core::client::{LlmClient, LlmError};
 use sakanacode_core::engine::EngineBuilder;
+pub use sakanacode_core::login::validate_login;
 use sakanacode_core::policy::Policy;
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
@@ -29,21 +30,96 @@ use crate::cli::PermissionMode;
 /// environment and `login` supply.
 #[derive(Clone, Debug)]
 pub struct ClientSettings {
+    pub account: sakanacode_core::providers::Account,
     pub model: String,
     /// Whether the flag or the environment named the model; one that neither
     /// named follows the model list.
     pub model_named: bool,
-    /// `None` only when the model offers none.
+    /// Unset until required model discovery completes, or for models without effort levels.
     pub effort: Option<String>,
-    pub web_search: bool,
+    pub web_search: Option<bool>,
 }
 
 impl ClientSettings {
+    /// Use the account default unless the command or user configuration overrides it.
+    pub fn web_search(&self) -> bool {
+        self.web_search
+            .unwrap_or_else(|| self.account.provider().web_search())
+    }
+
+    /// Build the session client with this account's credentials.
     pub fn client(&self) -> Result<LlmClient> {
-        Ok(LlmClient::from_env()?
+        Ok(self.configure(LlmClient::for_account(self.account)?))
+    }
+
+    /// Apply the selected model and reasoning settings to a client.
+    pub fn configure(&self, client: LlmClient) -> LlmClient {
+        client
             .with_model(&self.model)
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
-            .with_web_search(self.web_search))
+            .with_web_search(self.web_search())
+    }
+
+    /// Resolve the model before the first turn when a live list is required.
+    pub async fn discover_required_models(&mut self) -> Result<Option<Vec<String>>> {
+        let provider = self.account.provider();
+        if !provider.requires_model_discovery() {
+            return Ok(None);
+        }
+        let key = self
+            .account
+            .api_key()
+            .context("missing API key for model discovery")?;
+        let models = validate_login(self.account, &key).await.map_err(|error| {
+            if !matches!(
+                error.downcast_ref::<LlmError>(),
+                Some(LlmError::Http { status: 401, .. })
+            ) {
+                return error;
+            }
+            let name = provider.display_name();
+            if let Some(env) = provider
+                .api_key_env()
+                .filter(|_| provider.api_key_from_env().is_some())
+            {
+                error.context(format!(
+                    "{name} rejected the key in {env}. Update or unset {env} and try again."
+                ))
+            } else {
+                let flag = format!(" --provider {}", self.account.id());
+                error.context(format!(
+                    "{name} rejected the saved API key. Run `sakana{flag} login` to replace it."
+                ))
+            }
+        })?;
+        if let Some(models) = &models {
+            self.apply_required_models(models)?;
+        }
+        Ok(models)
+    }
+
+    /// Apply a live model list returned by a successful sign-in.
+    pub fn apply_required_models(&mut self, models: &[String]) -> Result<()> {
+        let provider = self.account.provider();
+        anyhow::ensure!(
+            !models.is_empty(),
+            "No models available for {} with this API key",
+            provider.display_name()
+        );
+        if self.model_named {
+            anyhow::ensure!(
+                models.contains(&self.model),
+                "{} does not offer {} with this API key. Available: {}",
+                provider.display_name(),
+                self.model,
+                models.join(", ")
+            );
+        } else {
+            let saved = crate::prefs::load_for(self.account);
+            self.model = crate::unnamed_model(saved.model.as_deref(), models);
+            self.effort = crate::resolve_effort(provider, &self.model, self.effort.take());
+        }
+        Ok(())
     }
 }
 

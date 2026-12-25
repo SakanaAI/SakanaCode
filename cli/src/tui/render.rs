@@ -667,6 +667,39 @@ mod tests {
         );
     }
 
+    /// Even a single frame of a full-screen menu would scroll the chat away.
+    #[tokio::test]
+    async fn slash_and_model_menus_keep_the_last_exchange_on_screen() {
+        let mut app = mk();
+        let mut screen = Screen::new();
+        let mut term = MiniTerm::new();
+        let models = (0..30).map(|i| format!("model-{i:02}")).collect();
+        app.set_known_models(models, Some("model-00"));
+        app.commit(Block::User("recent question".into()));
+        app.commit(Block::Assistant("recent answer".into()));
+        frame(&mut app, &mut screen, &mut term);
+
+        let mut press = |code| {
+            app.on_term_event(k(code));
+            frame(&mut app, &mut screen, &mut term);
+            let visible = term.rows.join("\n");
+            assert!(visible.contains("recent question"), "{visible}");
+            assert!(visible.contains("recent answer"), "{visible}");
+            visible
+        };
+        assert!(press(KeyCode::Char('/')).contains("/help"));
+        assert!(press(KeyCode::Up).contains("><> /exit"));
+        for c in "model".chars() {
+            press(KeyCode::Char(c));
+        }
+        assert!(press(KeyCode::Enter).contains("model-00"));
+        for _ in 0..20 {
+            press(KeyCode::Down);
+        }
+        assert!(press(KeyCode::Down).contains("><> model-21"));
+        assert!(press(KeyCode::Esc).contains("Ask Sakana Code"));
+    }
+
     /// A committed block mid-stream (a finished tool) flushes ABOVE the
     /// still-streaming window, in order.
     #[tokio::test]
@@ -738,7 +771,7 @@ mod tests {
             "the composer is on screen before the exit"
         );
 
-        // Typing `/` opens the full 13-row slash palette and scrolls the
+        // Typing `/` opens the slash palette and scrolls the
         // viewport up; typing `exit` narrows the palette to `/exit`.
         typ(&mut app, "/");
         frame(&mut app, &mut screen, &mut term);

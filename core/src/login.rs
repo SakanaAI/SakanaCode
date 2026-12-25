@@ -10,9 +10,10 @@ use std::borrow::Cow;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::client::LlmError;
 use crate::constants::login::{LOGIN_TIMEOUT, MAX_REQUEST_BYTES};
 use crate::error::CodedError;
-use crate::providers;
+use crate::providers::{self, Account};
 use crate::sliceutils::find_subslice;
 
 /// Error returned when obtaining or storing an API key during login fails.
@@ -86,7 +87,34 @@ pub struct BrowserCallback {
 /// Returns the callback's other fields ([`BrowserCallback::extra`]); the
 /// manual flow has none.
 pub async fn login(manual: bool) -> Result<serde_json::Map<String, serde_json::Value>, LoginError> {
-    let console = providers::active().sakana_console_url();
+    // Keep the original error contract for callers matching on LoginError.
+    login_with_details(manual).await.map_err(|error| {
+        error
+            .downcast::<LoginError>()
+            .unwrap_or(LoginError::LoadKey)
+    })
+}
+
+/// Sign in and save the key, preserving model discovery errors for the caller.
+///
+/// # Errors
+/// Returns an error if login, required discovery or credential storage fails.
+pub async fn login_with_details(
+    manual: bool,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let callback = request_key(manual).await?;
+    let account = Account::active();
+    validate_login(account, &callback.api_key).await?;
+    let store = account
+        .store_api_key(&callback.api_key)
+        .map_err(|_| LoginError::StoreKey)?;
+    eprintln!("Logged in. Key saved to {store}.");
+    Ok(callback.extra)
+}
+
+async fn request_key(manual: bool) -> Result<BrowserCallback, LoginError> {
+    let provider = providers::active();
+    let console = provider.sakana_console_url();
 
     if manual {
         if let Some(console) = console {
@@ -94,6 +122,11 @@ pub async fn login(manual: bool) -> Result<serde_json::Map<String, serde_json::V
             let url = format!("{console}/cli-auth?manual=1&host={}", percent_encode(&host));
             eprintln!(
                 "Open this URL in a browser, sign in, then paste the API key below:\n\n  {url}\n"
+            );
+        } else if let Some(url) = provider.api_key_url() {
+            eprintln!(
+                "Paste an API key for {} from {url}:",
+                provider.display_name()
             );
         } else {
             eprintln!("Paste your API key below:");
@@ -106,9 +139,10 @@ pub async fn login(manual: bool) -> Result<serde_json::Map<String, serde_json::V
         if key.is_empty() {
             return Err(LoginError::EmptyKey);
         }
-        let store = crate::credentials::store_api_key(key).map_err(|_| LoginError::StoreKey)?;
-        eprintln!("Logged in. Key saved to {store}.");
-        return Ok(serde_json::Map::new());
+        return Ok(BrowserCallback {
+            api_key: key.to_owned(),
+            extra: serde_json::Map::new(),
+        });
     }
 
     let console = console.ok_or(LoginError::ProviderNotSupported)?;
@@ -122,11 +156,51 @@ pub async fn login(manual: bool) -> Result<serde_json::Map<String, serde_json::V
     );
     open_browser(&login.url);
 
-    let callback = login.finish().await.map_err(|_| LoginError::Timeout)?;
-    let store =
-        crate::credentials::store_api_key(&callback.api_key).map_err(|_| LoginError::StoreKey)?;
-    eprintln!("Logged in. Key saved to {store}.");
-    Ok(callback.extra)
+    login.finish().await.map_err(|_| LoginError::Timeout)
+}
+
+/// Check a candidate key and return the model list when discovery is required.
+///
+/// # Errors
+/// Returns an error if the key is empty, discovery fails or no models are available.
+pub async fn validate_login(account: Account, key: &str) -> Result<Option<Vec<String>>> {
+    anyhow::ensure!(!key.trim().is_empty(), LoginError::EmptyKey);
+    let provider = account.provider();
+    if !provider.requires_model_discovery() {
+        return Ok(None);
+    }
+    let models = crate::model_catalog::refresh_for(account, key)
+        .await
+        .map_err(|error| discovery_error(provider.display_name(), error))?;
+    anyhow::ensure!(
+        !models.is_empty(),
+        "No models available for {} with this API key",
+        provider.display_name()
+    );
+    Ok(Some(models))
+}
+
+fn discovery_error(name: &str, error: LlmError) -> anyhow::Error {
+    // A provider can echo an API key in a response. Retain the status for
+    // callers that offer another sign-in attempt, never the response body.
+    if let LlmError::Http {
+        status,
+        retry_after,
+        ..
+    } = error
+    {
+        let message = match status {
+            401 => format!("{name} rejected this API key. Check the key and try again."),
+            _ => format!("Could not check the API key for {name} (HTTP {status})."),
+        };
+        return anyhow::Error::new(LlmError::Http {
+            status,
+            body: String::new(),
+            retry_after,
+        })
+        .context(message);
+    }
+    anyhow::anyhow!("Could not check the API key for {name}. Check your connection and try again.")
 }
 
 /// A browser login in progress: the console URL to open and the loopback
@@ -338,6 +412,30 @@ async fn read_line_from_stdin() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_errors_keep_auth_status_without_echoing_untrusted_responses() {
+        for status in [401, 403, 503] {
+            let error = discovery_error(
+                "Example",
+                LlmError::from_http_status(status, "sensitive-key".to_owned(), None),
+            );
+            assert!(!format!("{error:#}").contains("sensitive-key"));
+            assert!(error.to_string().contains("Example"));
+            assert!(matches!(
+                error.downcast_ref::<LlmError>(),
+                Some(LlmError::Http { status: actual, .. }) if *actual == status
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_discovery_never_requires_network_during_sign_in() {
+        let default = Account::default_account();
+        assert!(!default.provider().requires_model_discovery());
+        assert!(validate_login(default, "   ").await.is_err());
+        assert_eq!(validate_login(default, "test-key").await.unwrap(), None);
+    }
 
     fn url_param<'a>(url: &'a str, name: &str) -> &'a str {
         url.split(&format!("{name}="))

@@ -31,7 +31,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use sakanacode_core::providers;
 use sakanacode_core::session::store::SessionStore;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -69,14 +68,16 @@ pub async fn run(
 ) -> Result<()> {
     match run_inner(cwd, prompt, mode, allow_network, client, engine, &opts).await {
         Ok(()) => Ok(()),
-        Err(e) if opts.json => {
-            // The exit below skips `main`, which logs every other fatal error.
-            log::error!("{e:#}");
-            println!("{}", turn_failed(&format!("{e:#}")));
-            std::process::exit(1);
-        }
+        Err(e) if opts.json => json_failure(e),
         Err(e) => Err(e),
     }
+}
+
+/// Emit an exec startup error without breaking the JSON-lines contract.
+pub(crate) fn json_failure(error: anyhow::Error) -> ! {
+    log::error!("{error:#}");
+    println!("{}", turn_failed(&format!("{error:#}")));
+    std::process::exit(1);
 }
 
 async fn run_inner(
@@ -109,17 +110,20 @@ async fn run_inner(
         builder: engine,
         label: engine_label,
     } = spawn::resolve_engine(engine.as_deref(), &cwd)?;
-    let model = client.model.clone();
+    let mut settings = client;
+    let client = settings.client()?;
+    if settings.discover_required_models().await?.is_none() {
+        drop(crate::tui::spawn_model_discovery(settings.account));
+    }
+    let client = settings.configure(client);
+    let model = settings.model;
     let client = client
-        .client()?
         .with_metadata([("client", "Sakana Code (headless)")])
         .with_client_name(&format!(
             "sakana-code-cli-headless/{}",
             crate::update::VERSION
         ))
         .with_retry();
-    // Only for the model catalog; no picker reads the answer.
-    drop(crate::tui::spawn_model_discovery());
     // The permission mode binds as the session policy at spawn — the same
     // seam the TUI and the GUI use.
     let mut convo = spawn::spawn(
@@ -130,6 +134,7 @@ async fn run_inner(
         engine,
         Arc::clone(&opts.store),
     );
+    crate::sessions::record_provider(&cwd, convo.session_id(), settings.account)?;
     let mut log = EventLog::beside(convo.transcript_path());
     let mut out = tokio::io::stdout();
 
@@ -155,8 +160,18 @@ async fn run_inner(
         eprintln!("Sakana Code v{}", crate::update::VERSION);
         eprintln!("--------");
         eprintln!("workdir: {}", cwd.display());
+        let provider = settings.account.provider();
+        eprintln!("provider: {}", settings.account.id());
         eprintln!("model: {model}");
-        eprintln!("base url: {}", providers::active().resolved_base_url());
+        eprintln!("base url: {}", provider.resolved_base_url());
+        eprintln!(
+            "api key: {}",
+            if provider.api_key_from_env().is_some() {
+                "env"
+            } else {
+                "login"
+            }
+        );
         eprintln!("engine: {engine_label}");
         eprintln!("sandbox: {}", mode_word(mode));
         let network = spawn::network_allowed(mode, allow_network);

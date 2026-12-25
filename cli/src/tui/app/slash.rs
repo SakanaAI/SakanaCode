@@ -117,7 +117,7 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         name: "model",
         aliases: &[],
-        desc: "Switch the model and reasoning effort",
+        desc: "Choose a provider, model and reasoning effort",
         needs_idle: true,
         run: model::run,
     },
@@ -233,6 +233,7 @@ fn help(app: &mut App, _args: &str) {
 
 fn status(app: &mut App, _args: &str) {
     app.modal = Some(Modal::new(Panel::Status(StatusInfo {
+        account: app.account,
         model: app.model.clone(),
         effort: app.effort.clone(),
         session: transcript::short_id(&app.session_id),
@@ -240,7 +241,7 @@ fn status(app: &mut App, _args: &str) {
         workspace: app.cwd_label.clone(),
         mode: app.mode,
         allow_network: app.allow_network,
-        web_search: app.web_search,
+        web_search: app.client_settings().web_search(),
         running: app.is_busy(),
     })));
 }
@@ -282,8 +283,7 @@ fn fork(app: &mut App, _args: &str) {
     }
 }
 
-/// `/login`: the sign-in picker takes the whole screen and the session
-/// respawns with the new key, so `tui::run` owns the flow.
+/// Sign in to reconnect this session or choose another provider's model.
 fn login(app: &mut App, _args: &str) {
     app.request = Some(Request::Login);
 }

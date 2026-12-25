@@ -18,15 +18,13 @@
 //! This file owns only the RUN ORCHESTRATION (gates → spawn → submit →
 //! settle); the reusable pieces live in submodules so both stay small as the
 //! surface grows: [`schema`] is the codex output contract, [`event_log`] the
-//! native-event JSONL, [`drain`] the per-turn event pump, and [`stop`] the
-//! signals that end a run early.
+//! native-event JSONL, and [`drain`] the per-turn event pump.
 //!
 //! [`Policy`]: sakanacode_core::policy::Policy
 
 mod drain;
 mod event_log;
 mod schema;
-mod stop;
 
 pub(crate) use drain::without_pragmas;
 
@@ -42,6 +40,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Stdout};
 
 use crate::cli::PermissionMode;
+use crate::signals::StopSignals;
 use crate::spawn::{self, ClientSettings};
 use event_log::EventLog;
 use schema::{outcome_word, turn_failed};
@@ -186,14 +185,14 @@ async fn run_inner(
 
     // Before the turn is submitted: from then on it can start a command, which
     // a signal's default action would leave running.
-    let signals = stop::listen();
+    let mut stop_signals = StopSignals::listen();
     let sub_id = convo.submitter().user_input(prompt);
     let interrupter = convo.submitter();
     let mut stop_code = None;
     let mut exit_code = tokio::select! {
         code = settle(&mut convo, &sub_id, &cwd, opts, &mut out, &mut log) => code,
         () = async {
-            stop_code = Some(stop::first(signals).await);
+            stop_code = Some(stop_signals.recv().await);
             interrupter.interrupt();
             tokio::time::sleep(STOP_GRACE).await;
         } => {

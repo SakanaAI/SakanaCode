@@ -195,7 +195,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 
 ### Voice Input
 
-Voice input turns speech into text in the composer. It is off until you set it up. Press `Ctrl+T` or run `/voice` to start, also while a response is running. The row under the composer shows `● Starting the recorder`, then `● Recording`. Speak when it says `Recording`. Before that, the recorder is still opening the microphone, and it does not record what you say. The `●` mark stays for as long as the recorder runs.
+Voice input turns speech into text in the composer. It is off until you set it up. Press `Ctrl+T` or run `/voice` to start, also while a response is running. The row under the composer shows `● Starting the recorder`, then `● Recording`. Speak when it says `Recording`. Before that, the recorder is still opening the microphone, and it does not record what you say. The `●` mark is on until Sakana Code has stopped `record`.
 
 - **`Ctrl+T`** finishes the recording. The transcript goes in at the cursor as text that you can edit. It is never sent for you, and `Ctrl+Z` takes it out again.
 - **`Esc`** or **`Ctrl+C`** cancels the recording or the transcription. Your draft does not change, and a running response continues.
@@ -215,8 +215,9 @@ transcribe = 'whisper-cli -m ~/models/ggml-large-v3-turbo.bin -l auto -nt -np -s
 The commands follow these rules:
 
 - Each command runs with `sh -c`, without a terminal, in a private temporary directory that is deleted afterwards. Use absolute paths or `~` for your own files.
-- `record` writes audio to `$SAKANA_VOICE_FILE`, a path that ends in `.wav`, until it receives `SIGINT` (what `Ctrl+C` sends in a terminal). Sakana Code sends `SIGINT` again one second later if the command still runs. The command has 3 seconds to finish the file. If it exits successfully by itself, for example after a silence, transcription starts.
-- A recording that you do not finish stops after 10 minutes and is transcribed. For a shorter limit, use the recorder's own option. For example, `trim 0 120` at the end of the `rec` command stops it after 2 minutes.
+- `record` writes audio to `$SAKANA_VOICE_FILE`, a path that ends in `.wav`, until it receives `SIGINT` (what `Ctrl+C` sends in a terminal). It then has 3 seconds to finish the file. If it exits successfully by itself, for example after a silence, transcription starts.
+- The row says `Recording` once `record` has written to the file. A recorder that writes the file only when it stops shows `Starting the recorder` the whole time.
+- A recording that you do not finish is discarded after 10 minutes, and nothing is transcribed. To make a recording end by itself and be transcribed, use the recorder's own option. For example, `trim 0 120` at the end of the `rec` command stops it after 2 minutes.
 - Sakana Code stops a command through its process group. A program that leaves the group keeps running and can keep the microphone open. Do not use GNU `timeout` without `--foreground`, `setsid`, or a shell with job control in `record`.
 - `transcribe` reads `$SAKANA_VOICE_FILE` and prints the text to stdout. Line breaks are joined.
 - If either command fails, Sakana Code shows the last line that the command wrote to stderr. If the command printed its usage after the error, Sakana Code shows the line before the usage.

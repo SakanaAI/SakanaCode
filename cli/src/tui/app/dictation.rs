@@ -24,7 +24,7 @@ pub(super) fn render_into(dictation: &Dictation, buf: &mut Buffer, area: Rect) {
             theme::glyph::MIC_ON,
             theme::brand(),
             "Starting the recorder",
-            "esc cancel",
+            "ctrl+t finish · esc cancel",
         ),
         Phase::Recording => (
             theme::glyph::MIC_ON,
@@ -472,7 +472,7 @@ mod tests {
             shown.starts_with("  ● Starting the recorder  0:0"),
             "{shown}"
         );
-        assert!(shown.ends_with("  esc cancel"), "{shown}");
+        assert!(shown.ends_with("  ctrl+t finish · esc cancel"), "{shown}");
 
         std::fs::write(&go, "").unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);

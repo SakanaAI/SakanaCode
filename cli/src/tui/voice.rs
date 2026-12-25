@@ -43,9 +43,9 @@ const DELETE_RETRY: Duration = Duration::from_millis(20);
 const SUPERVISOR: &str = concat!(
     "exec 3<&0 </dev/null; ",
     "{ trap '' INT TERM; ",
-    // Twice: the first can arrive while a shell is still starting the
-    // recorder, which then never hears it.
-    "while read -r line; do kill -INT 0; sleep 1; kill -INT 0; done; ",
+    // Once. A second interrupt would end the clean-up of a recorder that
+    // takes its time over the file, a Python `finally` for one.
+    "while read -r line; do kill -INT 0; done; ",
     // Only the CLI holds the other end, so stdin ends however the CLI goes,
     // SIGKILL included. The commands are told to end a second before the
     // directory is emptied, so that they add nothing to it meanwhile.
@@ -110,7 +110,7 @@ pub enum Progress {
 pub struct Dictation {
     phase: Phase,
     command_started: Instant,
-    finish_at: Instant,
+    discard_at: Instant,
     transcribe: String,
     // In drop order: nothing writes to the directory once it is removed.
     running: Running,
@@ -147,7 +147,7 @@ impl Dictation {
         Ok(Self {
             phase: Phase::Recording,
             command_started: now,
-            finish_at: now + RECORDING_LIMIT,
+            discard_at: now + RECORDING_LIMIT,
             transcribe: commands.transcribe,
             running,
             recording,
@@ -185,22 +185,28 @@ impl Dictation {
     /// it returns loses nothing. Not to be called again after
     /// [`Progress::Ended`].
     pub async fn next(&mut self) -> Progress {
-        let output = loop {
-            let deadline = match self.phase {
-                Phase::Recording => self.finish_at,
-                Phase::Stopping { kill_at } => kill_at,
-                Phase::Transcribing => break (&mut self.running.output).await,
-            };
-            match self.running.output_by(deadline).await {
-                Some(output) => break output,
-                None if matches!(self.phase, Phase::Recording) => self.finish(),
-                None => {
-                    return Progress::Ended(Err(failed(format!(
-                        "`record` did not stop within {}s",
-                        STOP_GRACE.as_secs()
-                    ))))
-                }
-            }
+        let deadline = match self.phase {
+            Phase::Recording => Some(self.discard_at),
+            Phase::Stopping { kill_at } => Some(kill_at),
+            Phase::Transcribing => None,
+        };
+        let output = match deadline {
+            Some(deadline) => self.running.output_by(deadline).await,
+            None => Some((&mut self.running.output).await),
+        };
+        let Some(output) = output else {
+            return Progress::Ended(Err(match self.phase {
+                // Not transcribed: with a recognizer in the cloud, that would
+                // send out minutes of a room nobody meant to record.
+                Phase::Recording => format!(
+                    "· Voice input stopped — a recording is discarded after {} minutes",
+                    RECORDING_LIMIT.as_secs() / 60
+                ),
+                _ => failed(format!(
+                    "`record` did not stop within {}s",
+                    STOP_GRACE.as_secs()
+                )),
+            }));
         };
         let progress = match self.phase {
             Phase::Transcribing => transcript(output).map(|text| Progress::Ended(Ok(text))),
@@ -625,15 +631,13 @@ mod tests {
         assert_eq!(next(&mut dictation).await, end);
     }
 
+    /// As a Python recorder does that saves the file in a `finally`.
     #[tokio::test]
-    async fn a_stop_the_recorder_missed_is_sent_again() {
+    async fn a_recorder_whose_clean_up_a_second_interrupt_would_end_gets_only_one() {
         let dir = tempfile::tempdir().unwrap();
-        let once = dir.path().join("once");
-        let deaf_once = format!(
-            "if [ -e {0} ]; then {SPEAK}; exit 0; else : >{0}; fi",
-            once.display()
-        );
-        let mut dictation = dictation(&program(dir.path(), &deaf_once), REPEAT);
+        // The write depends on a step that a second interrupt would kill.
+        let slowly = format!("sleep 1.5 && {SPEAK}; exit 0");
+        let mut dictation = dictation(&program(dir.path(), &slowly), REPEAT);
         pid_in(dir.path()).await;
         dictation.finish();
         assert_eq!(next(&mut dictation).await, Progress::Transcribing);
@@ -642,15 +646,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_recording_left_alone_is_finished_at_the_limit() {
+    async fn a_recording_left_alone_is_discarded_at_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let recorder = program(dir.path(), &format!("{SPEAK}; exit 0"));
-        let mut dictation = dictation(&recorder, REPEAT);
-        pid_in(dir.path()).await;
-        dictation.finish_at = Instant::now();
-        assert_eq!(next(&mut dictation).await, Progress::Transcribing);
-        let end = Progress::Ended(Ok("hello".to_string()));
-        assert_eq!(next(&mut dictation).await, end);
+        let mut dictation = dictation(&recorder, "touch transcribed");
+        let recording = dictation.recording.0.clone();
+        let pid = pid_in(dir.path()).await;
+        dictation.discard_at = Instant::now();
+        let Progress::Ended(Err(notice)) = next(&mut dictation).await else {
+            panic!("no transcript of a recording nobody finished");
+        };
+        assert!(notice.contains("10 minutes"), "{notice}");
+        assert!(!recording.join("transcribed").exists());
+        drop(dictation);
+        assert!(!recording.exists());
+        assert_stops(pid).await;
     }
 
     #[tokio::test]

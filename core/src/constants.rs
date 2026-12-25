@@ -389,9 +389,6 @@ pub(crate) mod tool {
     pub const BASH_WAIT: std::time::Duration =
         std::time::Duration::from_secs(if cfg!(test) { 1 } else { 240 });
 
-    /// Maximum number of running `bash` jobs one turn can leave to `bash_poll`.
-    pub const BASH_MAX_JOBS: usize = 4;
-
     /// How the `powershell` tool starts a confined command on Windows, before
     /// its script; `sandbox::backend` proves the sandbox with the same line.
     ///

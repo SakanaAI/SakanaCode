@@ -8,7 +8,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +16,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::run;
-use crate::constants::tool::{BASH_MAX_JOBS, BASH_WAIT, CAPTURE_MAX_BYTES};
+use crate::constants::tool::{BASH_WAIT, CAPTURE_MAX_BYTES};
 use crate::policy::Policy;
 use crate::tools::tooldefs::ToolOutput;
 
@@ -49,38 +48,11 @@ pub async fn stop_turn_jobs() {
     }
 }
 
-/// A note for a model that ends its turn with uncollected jobs: they would be
-/// stopped with their output unread. Each job is named in one note at most.
-pub fn turn_jobs_reminder() -> Option<String> {
-    JOBS.try_with(|jobs| {
-        let jobs = jobs.borrow();
-        let mut ids: Vec<_> = jobs
-            .iter()
-            .filter(|(_, job)| !job.reminded.swap(true, Ordering::Relaxed))
-            .map(|(id, _)| id.as_str())
-            .collect();
-        ids.sort_unstable();
-        (!ids.is_empty()).then(|| {
-            format!(
-                "Bash jobs {} have not been collected. Call bash_poll for each one to wait \
-                 for its result, or with terminate to stop it. Jobs left at the end of this \
-                 turn are stopped and their output is lost.",
-                ids.join(", ")
-            )
-        })
-    })
-    .ok()
-    .flatten()
-}
-
 struct Job {
     started: Instant,
     output: Arc<Mutex<Unread>>,
     stop: CancellationToken,
-    /// `bash_poll` asked for the stop, so it is not an error.
-    terminated: AtomicBool,
     task: tokio::sync::Mutex<JoinHandle<anyhow::Result<ToolOutput>>>,
-    reminded: AtomicBool,
 }
 
 impl Drop for Job {
@@ -169,11 +141,8 @@ pub(super) async fn start(
             run(&policy, &workdir, &command, timeout, &stop, &sink).await
         }
     };
-    // Outside a turn or at capacity, wait for the command to end.
-    if !matches!(
-        JOBS.try_with(|jobs| jobs.borrow().len() < BASH_MAX_JOBS),
-        Ok(true)
-    ) {
+    // Outside a turn nothing could collect a job: wait for the command to end.
+    if JOBS.try_with(|_| ()).is_err() {
         return finish(command.await, &output, false);
     }
 
@@ -182,12 +151,10 @@ pub(super) async fn start(
         started,
         output,
         stop,
-        terminated: AtomicBool::new(false),
         task: tokio::sync::Mutex::new(tokio::spawn(command)),
-        reminded: AtomicBool::new(false),
     });
     JOBS.with(|jobs| jobs.borrow_mut().insert(id.clone(), Arc::clone(&job)));
-    wait(&id, &job).await
+    wait(&id, &job, false).await
 }
 
 /// Wait for a job again, stopping it first if `terminate`.
@@ -198,16 +165,15 @@ pub(super) async fn poll(id: &str, terminate: bool) -> anyhow::Result<ToolOutput
         .flatten()
         .context("unknown or expired bash job")?;
     if terminate {
-        job.terminated.store(true, Ordering::Relaxed);
         job.stop.cancel();
     }
-    wait(id, &job).await
+    wait(id, &job, terminate).await
 }
 
 /// Wait for `job` to end. While it runs, return only its new output.
-async fn wait(id: &str, job: &Job) -> anyhow::Result<ToolOutput> {
+async fn wait(id: &str, job: &Job, terminate: bool) -> anyhow::Result<ToolOutput> {
     let Ok(mut task) = job.task.try_lock() else {
-        if job.terminated.load(Ordering::Relaxed) {
+        if terminate {
             return Ok(ToolOutput::text(
                 "Termination requested. The active poll will return the result.",
             ));
@@ -216,7 +182,7 @@ async fn wait(id: &str, job: &Job) -> anyhow::Result<ToolOutput> {
     };
     if let Ok(result) = tokio::time::timeout(BASH_WAIT, &mut *task).await {
         JOBS.with(|jobs| jobs.borrow_mut().remove(id));
-        return finish(result?, &job.output, job.terminated.load(Ordering::Relaxed));
+        return finish(result?, &job.output, terminate);
     }
     Ok(ToolOutput::text(format!(
         "Process running with job ID {id}\nelapsed {:.1}s\nUse bash_poll before ending this turn.\n{}",

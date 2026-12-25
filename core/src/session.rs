@@ -1359,22 +1359,23 @@ impl Session {
                 session: self,
                 retry_count: 0,
             };
-            let reply = self
+            let reply = match self
                 .client()
                 .stream(&messages, &tool_specs, handler, cancel)
-                .await;
-            if reply.is_err() {
-                // The `Error` below ends the turn for clients.
-                crate::tools::builtins::stop_turn_jobs().await;
-            }
-            let reply = reply.map_err(|e| {
-                if matches!(e, LlmError::ContextWindowExceeded(_)) {
-                    self.token_count.mark_full(self.compact_limit());
+                .await
+            {
+                Ok(reply) => reply,
+                Err(e) => {
+                    if matches!(e, LlmError::ContextWindowExceeded(_)) {
+                        self.token_count.mark_full(self.compact_limit());
+                    }
+                    // The `Error` event ends the turn for clients.
+                    crate::tools::builtins::stop_turn_jobs().await;
+                    self.emit_turn_failed(id, &e);
+                    log::error!("{e:#}");
+                    return Err(SessionError::LlmCall(e));
                 }
-                self.emit_turn_failed(id, &e);
-                log::error!("{e:#}");
-                SessionError::LlmCall(e)
-            })?;
+            };
             let mut reply_msg = reply.message().clone();
 
             if let Some(usage) = reply.usage() {

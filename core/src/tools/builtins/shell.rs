@@ -86,7 +86,7 @@ define_tool!(
 
 define_tool!(
     name = "bash_poll",
-    description = "Wait for a running bash job. Returns its new output as soon as it exits, or after 4 minutes if it is still running. Jobs still running when you end your turn are stopped.",
+    description = "Wait for a running bash job. Returns its new output as soon as it exits, or after 4 minutes if it is still running. Collect every job before you end your turn: any left are stopped and their output is lost.",
     args = {
         job_id: String => ( type = "string", description = "Job ID returned by bash in this turn." ),
         terminate: Option<bool> => ( type = "boolean", description = "Stop this job and everything it started now." ),
@@ -413,27 +413,17 @@ mod tests {
         (running_id(&out.output).to_owned(), read_pid(&pidfile).await)
     }
 
-    /// At the limit a command still runs, but its call waits for the end.
     #[tokio::test]
-    async fn bash_waits_for_the_command_at_the_job_limit() {
+    async fn parallel_bash_calls_all_yield_and_can_be_terminated() {
         jobs::with_turn_scope(async {
             let cancel = nocancel();
             let active =
-                futures::future::join_all((0..4).map(|_| yield_sleep(&cancel, 30_000))).await;
-            let start = || {
-                bash(tool_args(
-                    r#"{"command":"sleep 1.5; echo done"}"#,
-                    &cwd(),
-                    &nopolicy(),
-                    &cancel,
-                    AgentState::test_default(LlmClient::new_null()),
-                ))
-            };
-            assert_eq!(start().await.unwrap().exit_code, Some(0));
-            let stopped = jobs::poll(&active[0].0, true).await.unwrap();
-            assert!(stopped.output.starts_with("Process terminated"));
-            assert!(stops_running(active[0].1));
-            running_id(&start().await.unwrap().output);
+                futures::future::join_all((0..5).map(|_| yield_sleep(&cancel, 30_000))).await;
+            for (id, pid) in active {
+                let stopped = jobs::poll(&id, true).await.unwrap();
+                assert!(stopped.output.starts_with("Process terminated"));
+                assert!(stops_running(pid));
+            }
         })
         .await;
     }
@@ -486,7 +476,7 @@ mod tests {
             let duplicate = duplicate.unwrap_err().to_string();
             assert!(duplicate.contains("already being polled"));
             assert!(stop.unwrap().output.contains("Termination requested"));
-            assert!(result.unwrap().output.starts_with("Process terminated"));
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
             assert!(stops_running(pid));
         })
         .await;

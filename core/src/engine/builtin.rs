@@ -7,7 +7,7 @@ use super::common_tasks::{run_compaction, spawn_compaction};
 use crate::client::message::Message;
 use crate::protocol::{Op, Submission, UserInputPayload};
 use crate::session::Session;
-use crate::tools::builtins::{stop_turn_jobs, turn_jobs_reminder};
+use crate::tools::builtins::stop_turn_jobs;
 use crate::transcript::CompactionReason;
 
 pub fn handle_submission(session: Arc<Session>, sub: Submission) -> ControlFlow<()> {
@@ -130,14 +130,6 @@ pub async fn run_turn(
         session.record(reply); // reply moved here.
 
         if calls.is_empty() {
-            // Name uncollected bash jobs once rather than stop them unread.
-            // An interrupted call also replies empty, but ends the turn.
-            if !cancel.is_cancelled() {
-                if let Some(note) = turn_jobs_reminder() {
-                    session.record(Message::user(note).with_author(Some("bash")));
-                    continue;
-                }
-            }
             if session.try_close_mailbox().is_ok() {
                 // no tool-call and no pending mail => end turn
                 break;
@@ -539,99 +531,6 @@ mod tests {
             .await;
         run(Arc::new(Session::new("yield", agent))).await;
         server.verify().await;
-    }
-
-    /// A final answer that leaves a bash job uncollected gets one reminder
-    /// naming it. Answering again ends the turn and stops the job.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn final_answer_names_an_uncollected_bash_job_once() {
-        check_bash_reminder(false).await;
-    }
-
-    /// An interrupted model call also replies empty. The job stops and no
-    /// reminder is left in history.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn interrupted_reply_leaves_no_bash_reminder() {
-        check_bash_reminder(true).await;
-    }
-
-    #[cfg(unix)]
-    async fn check_bash_reminder(interrupt: bool) {
-        use serde_json::{json, Value};
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, Request};
-
-        use crate::process_tree::testing::{is_running, stops_running};
-
-        let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("pid");
-        let read_pid = move || -> u32 {
-            std::fs::read_to_string(&pidfile)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap()
-        };
-        let server = MockServer::start().await;
-        let (agent, _events) = AgentState::test_with_cwd_and_event_rx(
-            LlmClient::new_http(server.uri(), "test-key", "test-model"),
-            dir.path(),
-        );
-        let args = json!({"command": "echo $$ > pid; exec sleep 30"});
-        let bash = sse(
-            &[json!({
-                "type": "response.output_item.done", "output_index": 0,
-                "item": {"type": "function_call", "call_id": "call_bash", "name": "bash",
-                         "arguments": args.to_string()},
-            })],
-            1,
-        );
-        let session = Arc::new(Session::new("remind", agent));
-        let mock_session = Arc::clone(&session);
-        let mock_pid = read_pid.clone();
-        Mock::given(method("POST"))
-            .respond_with(move |request: &Request| {
-                let body = request.body_json::<Value>().unwrap();
-                let input = body["input"].as_array().unwrap();
-                let last = input.last().unwrap();
-                if last["content"] == "run" {
-                    return bash.clone();
-                }
-                if last["call_id"] == "call_bash" {
-                    if interrupt {
-                        // The user interrupts before the reply arrives.
-                        mock_session.interrupt_turn();
-                        return text_reply("late").set_delay(Duration::from_secs(5));
-                    }
-                    return text_reply("started");
-                }
-                let id = input
-                    .iter()
-                    .find_map(|item| item["output"].as_str()?.lines().next())
-                    .and_then(|line| line.strip_prefix("Process running with job ID "))
-                    .unwrap();
-                let note = last["content"].as_str().unwrap();
-                assert!(last["role"] == "user" && note.contains(id) && note.contains("bash_poll"));
-                assert!(is_running(mock_pid()));
-                text_reply("still started")
-            })
-            .expect(if interrupt { 2 } else { 3 })
-            .mount(&server)
-            .await;
-        assert!(!session.set_busy());
-        spawn_turn(
-            Arc::clone(&session),
-            "turn-1".to_owned(),
-            UserInputPayload::new("run"),
-        );
-        session.wait_task().await;
-        server.verify().await;
-        assert!(stops_running(read_pid()));
-        let messages = session.messages();
-        let reminded = messages.iter().any(|m| m.author.as_deref() == Some("bash"));
-        assert_eq!(reminded, !interrupt);
     }
 
     /// A turn stops its bash jobs before it reports its end: `sakana exec` may

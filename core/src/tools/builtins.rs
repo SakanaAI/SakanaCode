@@ -29,7 +29,7 @@ mod sub_agent;
 mod testing;
 
 #[cfg(not(windows))]
-pub(crate) use shell::jobs::{stop_turn_jobs, turn_jobs_reminder, with_turn_scope};
+pub(crate) use shell::jobs::{stop_turn_jobs, with_turn_scope};
 
 #[cfg(windows)]
 pub(crate) async fn with_turn_scope<F: std::future::Future>(turn: F) -> F::Output {
@@ -38,11 +38,6 @@ pub(crate) async fn with_turn_scope<F: std::future::Future>(turn: F) -> F::Outpu
 
 #[cfg(windows)]
 pub(crate) async fn stop_turn_jobs() {}
-
-#[cfg(windows)]
-pub(crate) fn turn_jobs_reminder() -> Option<String> {
-    None
-}
 
 use std::sync::Arc;
 

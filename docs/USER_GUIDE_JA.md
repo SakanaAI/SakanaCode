@@ -206,6 +206,15 @@ WSL以外のLinuxホストでは、bubblewrap がインストールされてい�
 
 WSL では、Linux のコマンドから Windows プログラムを起動でき、起動されたプログラムはサンドボックスの外で動作します。そのため Sakana Code は、`full-access` 以外のすべてのモードで bubblewrap を使用して WSL の相互運用ソケット（`/run/WSL`）をシェルコマンドから隠し、`cmd.exe` などの Windows プログラムを起動できないようにします。WSL ではフォールバックはありません。bubblewrap がインストールされていない、または実行できない場合、`full-access` 以外ではシェルコマンドの実行が拒否されます。
 
+Windows では、シェルコマンドは PowerShell で実行され、Microsoft MXC のサンドボックス内で動作します。Windows 11 24H2 ビルド 26100.9278 以降が必要です。それより古い Windows では、`read-only` と `workspace-write` ではシェルコマンドを実行せず、`full-access` ではサンドボックスなしで実行します。
+
+次のツールは Windows のサンドボックス内では動作しないため、`full-access` で使用してください：
+
+- Git for Windows の bash と MSYS のツール（`sh`、`sed`、`grep`）、WSL、`winget`。`git.exe` は使えます。
+- Windows 資格情報マネージャーに保存されたサインイン（HTTPS の Git リモートや `gh` など）。
+- リンク（ハードリンク、ジャンクション、シンボリックリンク）を作成するツール（`pnpm install` や npm workspaces など）。
+- MSVC コンパイラ（`cl.exe`）。
+
 現在のサンドボックス構成は `sakana doctor` で確認できます。
 
 ---

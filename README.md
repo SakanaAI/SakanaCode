@@ -54,6 +54,14 @@ for extra protection when available).
 cargo install sakanacode
 ```
 
+On Windows, install with this setting, which stops the sandbox library
+(Microsoft MXC) from reporting usage to Microsoft. Without it, the sandbox
+refuses to run shell commands:
+
+```sh
+cargo install --config "env.MXC_TELEMETRY_COMPONENT_PATH=''" sakanacode
+```
+
 ### Build CLI from source
 
 See [cli/README.md](cli/README.md).

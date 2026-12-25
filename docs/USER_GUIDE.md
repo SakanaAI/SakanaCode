@@ -206,6 +206,15 @@ On non-WSL Linux hosts, if bubblewrap is unavailable or cannot run, Sakana Code 
 
 On WSL, a Linux command can start Windows programs, which run outside the sandbox. Sakana Code therefore uses bubblewrap in every mode except `full-access` to hide WSL's interop sockets (`/run/WSL`) from shell commands, so they cannot start Windows programs such as `cmd.exe`. There is no fallback on WSL: if bubblewrap is unavailable or cannot run, shell commands are refused outside `full-access`.
 
+On Windows, shell commands run in PowerShell inside a Microsoft MXC sandbox, which needs Windows 11 24H2 build 26100.9278 or later. On older Windows, `read-only` and `workspace-write` refuse shell commands, and `full-access` runs them without a sandbox.
+
+Some tools do not work inside the Windows sandbox; use `full-access` for them:
+
+- Git for Windows' bash and its MSYS tools (`sh`, `sed`, `grep`), WSL, and `winget`. `git.exe` works.
+- Saved sign-ins from Windows Credential Manager, such as HTTPS Git remotes and `gh`.
+- Tools that create links (hard links, junctions, symbolic links), such as `pnpm install` and npm workspaces.
+- The MSVC compiler (`cl.exe`).
+
 Run `sakana doctor` to check the active sandbox configuration.
 
 ---

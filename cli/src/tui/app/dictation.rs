@@ -163,10 +163,12 @@ mod tests {
         fn hearing(speech: &str) -> Self {
             let session = Self::new("");
             let heard = session.workspace.path().join("heard");
+            // Nothing runs in the foreground once the trap is set: bash drops
+            // an interrupt that arrives while such a command exits by itself.
             let record = format!(
                 "trap 'exit 0' INT; printf %s \"{speech}\" >\"$SAKANA_VOICE_FILE\"; \
-                 echo \"$SAKANA_VOICE_FILE\" >'{0}.new'; mv '{0}.new' '{0}'; \
-                 while :; do sleep 0.02; done",
+                 echo \"$SAKANA_VOICE_FILE\" >'{}'; \
+                 while :; do sleep 0.02 & wait $!; done",
                 heard.display()
             );
             let config = config(&record, REPEAT);
@@ -178,8 +180,10 @@ mod tests {
             let heard = self.workspace.path().join("heard");
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                if let Ok(path) = std::fs::read_to_string(&heard) {
-                    return PathBuf::from(path.trim_end());
+                let written = std::fs::read_to_string(&heard).unwrap_or_default();
+                // The line break says that the shell has written all of it.
+                if let Some(path) = written.strip_suffix('\n') {
+                    return PathBuf::from(path);
                 }
                 assert!(Instant::now() < deadline, "nothing recorded");
                 tokio::time::sleep(Duration::from_millis(5)).await;

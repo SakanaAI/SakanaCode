@@ -516,25 +516,39 @@ mod tests {
         }
     }
 
-    fn program(dir: &Path, on_interrupt: &str) -> String {
+    fn script(dir: &Path, on_interrupt: &str) -> PathBuf {
         let script = dir.join("program.sh");
+        // Nothing runs in the foreground once the trap is set: bash drops an
+        // interrupt that arrives while such a command exits by itself.
+        //
         // It ends with `dir` too, so a failed test leaves nothing running.
         let body = format!(
             "trap '{on_interrupt}' INT\n\
-             echo $$ >'{dir}/pid.new'; mv '{dir}/pid.new' '{dir}/pid'\n\
-             while [ -e '{dir}/pid' ]; do sleep 0.02; done\n",
+             echo $$ >'{dir}/pid'\n\
+             while [ -e '{dir}/pid' ]; do sleep 0.02 & wait $!; done\n",
             dir = dir.display()
         );
         std::fs::write(&script, body).unwrap();
+        script
+    }
+
+    fn program(dir: &Path, on_interrupt: &str) -> String {
+        let script = script(dir, on_interrupt);
         // Not the last command, so the shell cannot become the program.
         format!("true; sh '{}'; exit $?", script.display())
     }
 
     async fn pid_in(dir: &Path) -> libc::pid_t {
         let file = dir.join("pid");
-        until("the program is up", || file.exists()).await;
-        let pid = std::fs::read_to_string(file).unwrap();
-        pid.trim().parse().unwrap()
+        let mut pid = None;
+        until("the program is up", || {
+            let written = std::fs::read_to_string(&file).ok();
+            // The line break says that the shell has written all of it.
+            pid = written.and_then(|text| text.strip_suffix('\n')?.parse().ok());
+            pid.is_some()
+        })
+        .await;
+        pid.unwrap()
     }
 
     async fn assert_stops(pid: libc::pid_t) {
@@ -595,8 +609,10 @@ mod tests {
     #[tokio::test]
     async fn a_stop_right_after_the_start_is_not_lost() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = program(dir.path(), &format!("{SPEAK}; exit 0"));
-        let mut dictation = dictation(&recorder, REPEAT);
+        // The recorder is the command itself. A shell in between can lose an
+        // interrupt that arrives while it starts the recorder.
+        let recorder = script(dir.path(), &format!("{SPEAK}; exit 0"));
+        let mut dictation = dictation(&format!("sh '{}'", recorder.display()), REPEAT);
         dictation.finish();
         let end = loop {
             if let Progress::Ended(end) = next(&mut dictation).await {
@@ -768,7 +784,7 @@ mod tests {
             return;
         };
         let dir = PathBuf::from(dir);
-        program(&dir, "");
+        script(&dir, "");
         let keeps_adding_files = format!(
             "sh '{}/program.sh' & i=0; while :; do i=$((i+1)); : >\"$SAKANA_VOICE_FILE.$i\"; done",
             dir.display()

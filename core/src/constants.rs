@@ -131,7 +131,17 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
 
     /// Token budget for recent user messages kept verbatim in the compacted
     /// history. Matches codex's `COMPACT_USER_MESSAGE_MAX_TOKENS`.
+    ///
+    /// Text counts at its estimated size and each attached image at
+    /// [`IMAGE_ATTACHMENT_TOKENS`].
     pub const COMPACT_USER_MESSAGE_MAX_TOKENS: u64 = 20_000;
+
+    /// Estimated tokens one image a user attached takes in a model request.
+    ///
+    /// A flat estimate: an image's cost depends on its dimensions and the
+    /// model, not on its size in bytes. Other attached files count nothing,
+    /// since the message text already names them by path.
+    pub const IMAGE_ATTACHMENT_TOKENS: u64 = 1_500;
 
     /// Default interval at which `wait_sub_tasks` checks sub-task status.
     ///

@@ -6,6 +6,8 @@
 //!   - `(none)`                      → interactive terminal UI.
 //!   - `resume [ID] [--last]`        → reopen a past session (picker with no
 //!     id); `--fork` opens a copy of it.
+//!   - `sessions delete <SESSION>`   → delete one past session; `--yes` skips
+//!     the question.
 //!   - `exec [PROMPT]` / `-p`        → one headless turn; stdin when piped.
 //!   - `module list|check`           → inspect / validate wasm middlewares.
 //!   - `module new|build`            → scaffold / build wasm plugins.
@@ -38,7 +40,7 @@ use clap::{Parser, Subcommand, ValueEnum};
     version = crate::update::VERSION,
     about = "Sakana Code — a coding agent in your terminal.",
     disable_help_subcommand = true,
-    after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana login                 sign in and store an API key\n  sakana doctor                check config + auth\n  sakana update                install the latest release"
+    after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana sessions delete <name>  delete a past session for good\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana login                 sign in and store an API key\n  sakana doctor                check config + auth\n  sakana update                install the latest release"
 )]
 pub struct Cli {
     /// Override the model for this run (over SAKANA_MODEL).
@@ -146,6 +148,11 @@ pub enum Command {
         #[arg(long, requires = "target")]
         fork: bool,
     },
+    /// Manage the past sessions of this workspace.
+    Sessions {
+        #[command(subcommand)]
+        cmd: SessionsCmd,
+    },
     /// Sign in and store an API key on this machine.
     Login {
         /// Paste an API key manually instead of the browser flow.
@@ -185,6 +192,25 @@ pub enum Command {
     /// all; `cli/build.rs` decides.
     #[cfg(has_third_party_licenses)]
     ShowThirdPartyLicenses,
+}
+
+/// `sakana sessions …`: the past-session commands.
+#[derive(Debug, Subcommand)]
+pub enum SessionsCmd {
+    /// Delete one past session: its transcript, attached files and title.
+    ///
+    /// Shows the session and asks first. A session that is open in another
+    /// process is refused. The exit status is 0 only when the session was
+    /// deleted, so declining gives 1.
+    Delete {
+        /// The session to delete: its name or any part of it, otherwise a
+        /// session id, whole or unambiguously partial, as in `resume`.
+        session: String,
+        /// Delete without asking. SESSION must then be the full id or the
+        /// exact name.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// `sakana module …`: the module inspection commands.
@@ -504,6 +530,26 @@ mod tests {
             parse(&["resume", "--last", "-C", "/repo"]).cwd.as_deref(),
             Some(std::path::Path::new("/repo"))
         );
+    }
+
+    #[test]
+    fn sessions_delete_needs_a_session() {
+        for (args, expected) in [
+            (&["sessions", "delete", "flaky hunt"][..], false),
+            (&["sessions", "delete", "flaky hunt", "--yes"][..], true),
+        ] {
+            match parse(args).command {
+                Some(Command::Sessions {
+                    cmd: SessionsCmd::Delete { session, yes },
+                }) => assert_eq!((session.as_str(), yes), ("flaky hunt", expected)),
+                other => panic!("expected Sessions Delete, got {other:?}"),
+            }
+        }
+        assert!(try_parse(&["sessions", "delete"]).is_err());
+        assert!(try_parse(&["sessions", "delete", "--yes"]).is_err());
+        assert!(try_parse(&["sessions"]).is_err());
+        // Skipping the question takes the whole word.
+        assert!(try_parse(&["sessions", "delete", "flaky hunt", "-y"]).is_err());
     }
 
     #[test]

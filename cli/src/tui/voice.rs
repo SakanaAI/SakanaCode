@@ -97,7 +97,7 @@ pub enum Phase {
     Transcribing,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Progress {
     Transcribing,
     /// The dictation is over, with the transcript on one line or a notice
@@ -129,7 +129,8 @@ impl Dictation {
         if cfg!(windows) {
             return Err("· Voice input is not available on Windows yet".to_string());
         }
-        let path = user_config.ok_or("· Voice input is off — no user config to set it up in")?;
+        let path = user_config
+            .ok_or("· Voice input is off — it needs $SAKANA_HOME set to an absolute path")?;
         Self::record(Commands::load(path)?)
     }
 
@@ -296,19 +297,26 @@ fn error_line(name: &str, stderr: &[u8]) -> Option<String> {
     Some(line.chars().take(DETAIL_MAX_CHARS).collect())
 }
 
-fn one_line(text: &str) -> String {
-    // A line is the recognizer's segment, not the speaker's. Japanese and
-    // Chinese are written without spaces; Korean, as wide on screen, is not.
+/// Whether two words that meet at these characters are written with a space
+/// between them.
+pub fn spaced(before: char, after: char) -> bool {
+    // Japanese and Chinese are written without spaces; Korean, as wide on
+    // screen, is not.
     let spaceless = |c: char| {
         let hangul = ('\u{ac00}'..='\u{d7a3}').contains(&c);
         ui::cols(c.encode_utf8(&mut [0; 4])) == 2 && !hangul
     };
+    !spaceless(before) && !spaceless(after)
+}
+
+fn one_line(text: &str) -> String {
+    // A line is the recognizer's segment, not the speaker's.
     let mut out = String::new();
     for line in text.lines() {
         let line = without_controls(&line.replace('\t', " "));
         let line = line.trim();
         if let (Some(before), Some(after)) = (out.chars().last(), line.chars().next()) {
-            if !spaceless(before) && !spaceless(after) {
+            if spaced(before, after) {
                 out.push(' ');
             }
         }
@@ -322,6 +330,7 @@ fn without_controls(text: &str) -> String {
 }
 
 /// The directory of one recording, private to the user and deleted on drop.
+#[derive(Debug)]
 struct Recording(PathBuf);
 
 impl Recording {
@@ -482,6 +491,7 @@ async fn output_of(
 }
 
 /// The process group led by this pid, killed on drop.
+#[derive(Debug)]
 struct ProcessGroup(Option<u32>);
 
 impl Drop for ProcessGroup {
@@ -500,8 +510,6 @@ impl Drop for ProcessGroup {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     const VICTIM_VAR: &str = "SAKANA_VOICE_TEST_VICTIM";
@@ -520,12 +528,13 @@ mod tests {
         let script = dir.join("program.sh");
         // Nothing runs in the foreground once the trap is set. bash 3.2, the
         // `sh` of macOS, now and then misses an interrupt that arrives while a
-        // script loops over foreground commands. With `wait` it did not.
+        // script loops over foreground commands.
         //
         // It ends with `dir` too, so a failed test leaves nothing running.
         let body = format!(
             "trap '{on_interrupt}' INT\n\
              echo $$ >'{dir}/pid'\n\
+             : >'{dir}/up'\n\
              while [ -e '{dir}/pid' ]; do sleep 0.02 & wait $!; done\n",
             dir = dir.display()
         );
@@ -533,23 +542,16 @@ mod tests {
         script
     }
 
-    fn program(dir: &Path, on_interrupt: &str) -> String {
+    fn behind_a_shell(dir: &Path, on_interrupt: &str) -> String {
         let script = script(dir, on_interrupt);
         // Not the last command, so the shell cannot become the program.
         format!("true; sh '{}'; exit $?", script.display())
     }
 
     async fn pid_in(dir: &Path) -> libc::pid_t {
-        let file = dir.join("pid");
-        let mut pid = None;
-        until("the program is up", || {
-            let written = std::fs::read_to_string(&file).ok();
-            // The line break says that the shell has written all of it.
-            pid = written.and_then(|text| text.strip_suffix('\n')?.parse().ok());
-            pid.is_some()
-        })
-        .await;
-        pid.unwrap()
+        until("the program is up", || dir.join("up").exists()).await;
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
+        pid.trim().parse().unwrap()
     }
 
     async fn assert_stops(pid: libc::pid_t) {
@@ -590,7 +592,7 @@ mod tests {
     #[tokio::test]
     async fn finishing_transcribes_what_the_recorder_wrote_on_its_way_out() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = program(dir.path(), &format!("sleep 0.2; {SPEAK}; exit 255"));
+        let recorder = behind_a_shell(dir.path(), &format!("sleep 0.2; {SPEAK}; exit 255"));
         let mut dictation = dictation(&recorder, REPEAT);
         let recording = dictation.recording.0.clone();
         let pid = pid_in(dir.path()).await;
@@ -655,7 +657,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // The write depends on a step that a second interrupt would kill.
         let slowly = format!("sleep 1.5 && {SPEAK}; exit 0");
-        let mut dictation = dictation(&program(dir.path(), &slowly), REPEAT);
+        let mut dictation = dictation(&behind_a_shell(dir.path(), &slowly), REPEAT);
         pid_in(dir.path()).await;
         dictation.finish();
         assert_eq!(next(&mut dictation).await, Progress::Transcribing);
@@ -666,7 +668,7 @@ mod tests {
     #[tokio::test]
     async fn a_recording_left_alone_is_discarded_at_the_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = program(dir.path(), &format!("{SPEAK}; exit 0"));
+        let recorder = behind_a_shell(dir.path(), &format!("{SPEAK}; exit 0"));
         let mut dictation = dictation(&recorder, "touch transcribed");
         let recording = dictation.recording.0.clone();
         let pid = pid_in(dir.path()).await;
@@ -689,7 +691,7 @@ mod tests {
         assert_eq!(by_itself.as_deref(), Ok("hello"));
 
         let dir = tempfile::tempdir().unwrap();
-        let stopped = program(dir.path(), &format!("{SPEAK}; exit 0"));
+        let stopped = behind_a_shell(dir.path(), &format!("{SPEAK}; exit 0"));
         let mut dictation = dictation(&format!("{helper} {stopped}"), REPEAT);
         pid_in(dir.path()).await;
         dictation.finish();
@@ -743,7 +745,7 @@ mod tests {
     #[tokio::test]
     async fn a_recorder_that_ignores_the_stop_is_killed() {
         let dir = tempfile::tempdir().unwrap();
-        let mut dictation = dictation(&program(dir.path(), ""), REPEAT);
+        let mut dictation = dictation(&behind_a_shell(dir.path(), ""), REPEAT);
         let pid = pid_in(dir.path()).await;
         dictation.finish();
         let Progress::Ended(Err(notice)) = next(&mut dictation).await else {
@@ -758,7 +760,7 @@ mod tests {
     async fn dropping_stops_either_command_and_deletes_the_recording() {
         for transcribing in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let endless = program(dir.path(), "");
+            let endless = behind_a_shell(dir.path(), "");
             let mut dictation = if transcribing {
                 dictation(SPEAK, &endless)
             } else {
@@ -770,6 +772,12 @@ mod tests {
             let recording = dictation.recording.0.clone();
             let pid = pid_in(dir.path()).await;
             assert!(recording.exists());
+            // What keeps a command off the CLI's terminal, also where the test
+            // run has no terminal to try it with.
+            // SAFETY: plain syscalls that only read.
+            let (session, ours) = unsafe { (libc::getsid(pid), libc::getsid(0)) };
+            assert!(session > 0, "the command runs");
+            assert_ne!(session, ours, "the command is in a session of its own");
 
             drop(dictation);
             assert!(!recording.exists());

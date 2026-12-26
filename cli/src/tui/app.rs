@@ -185,6 +185,12 @@ pub struct App {
     dictation: Option<Dictation>,
     /// The user-level config whose `[runtime.voice]` turns voice input on.
     voice_config: Option<PathBuf>,
+    /// When Ctrl+T last arrived or a dictation last started, whichever is
+    /// later. A Ctrl+T soon after it is a repeat of a held key.
+    held_key_from: Option<Instant>,
+    /// When a dictation last ended by itself. Tells an Esc or Ctrl+C that came
+    /// just too late to cancel it.
+    dictation_ended: Option<Instant>,
     /// Models the endpoint offers, fetched once at startup. `None` until
     /// discovery answers; the picker falls back to its static list meanwhile.
     known_models: Option<Vec<String>>,
@@ -252,6 +258,8 @@ impl App {
             history_search: None,
             dictation: None,
             voice_config: None,
+            held_key_from: None,
+            dictation_ended: None,
             known_models: None,
             model_due: None,
             update: None,

@@ -144,6 +144,9 @@ impl App {
             self.on_dictation_key(&key);
             return;
         }
+        if self.is_late_cancel(&key) {
+            return;
+        }
 
         // Editing chords first; what is left below is the app's own keys.
         if let Some(edit) = Edit::from_key(&key) {
@@ -176,7 +179,7 @@ impl App {
                 self.open_history_search()
             }
             KeyCode::Char('t') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.start_dictation()
+                self.on_ctrl_t()
             }
             // While the slash palette is open, the arrow keys and Tab/Enter drive
             // the selection instead of the composer or a turn — unless a

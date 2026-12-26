@@ -535,20 +535,27 @@ pub(crate) mod policy {
     /// `WorkspaceAndConfinedHome` read modes. The rule does not apply to
     /// `WorkspaceAndHome` or `Full`.
     pub const SECRET_SUBPATHS: &[&str] = &[
-        // TODO: ".ssh" protection is disabled because cloning a private
-        //       repository may need it. An ssh-agent sidecar might be a
-        //       better long-term solution.
-        // ".ssh",
+        ".ssh",
         ".aws",
+        ".git-credentials",
         ".gnupg",
         ".netrc",
         ".config/gh",
+        ".config/git/credentials",
         ".config/gcloud",
+        ".config/glab-cli",
+        ".config/containers/auth.json",
+        ".config/heroku",
+        ".config/hub",
         ".cargo/credentials",
         ".cargo/credentials.toml",
         ".sakana/credentials.json",
         ".sakana/trusted_repos.json",
+        ".databrickscfg",
+        ".azure",
         "Library/Keychains",
+        ".local/share/keyrings",
+        ".password-store",
         // Credentials stored next to common toolchain state: future read
         // exemptions or nearby workspace roots must not expose them.
         ".npmrc",                    // npm registry tokens
@@ -560,6 +567,7 @@ pub(crate) mod policy {
         ".docker/config.json",       // Docker registry credentials
         ".kube",                     // Kubernetes cluster credentials
         ".terraform.d",              // Terraform Cloud tokens
+        ".terraformrc",              // Terraform Cloud tokens
     ];
 
     /// Workspace-relative trap files unwritable even inside a writable root.

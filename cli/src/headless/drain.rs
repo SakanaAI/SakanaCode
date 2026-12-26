@@ -13,7 +13,7 @@ use tokio::io::{AsyncWriteExt, Stdout};
 
 use super::event_log::EventLog;
 use super::schema::{command_execution, oneline, turn_failed, web_search, ItemIds, Metrics};
-use super::Options;
+use super::{note, Options};
 use crate::web_search::{describe, Search, Searches};
 
 /// Drain ONE submitted turn to its terminal event: `--json` emits the
@@ -219,19 +219,22 @@ pub async fn drain_turn(
                 }
             }
             EventMsg::ToolCallBegin { tool, args, .. } if !opts.json => {
-                eprintln!("  · {tool}({})", oneline(&args));
+                note(&format!("  · {tool}({})", oneline(&args))).await;
             }
             EventMsg::ToolCallEnd {
                 exit_code: Some(code),
                 ..
             } if !opts.json => {
-                eprintln!("  · exit {code}");
+                note(&format!("  · exit {code}")).await;
             }
             EventMsg::Compacted {
                 tokens_before,
                 tokens_after,
             } if !opts.json => {
-                eprintln!("  · compacted {tokens_before} → {tokens_after} tokens");
+                note(&format!(
+                    "  · compacted {tokens_before} → {tokens_after} tokens"
+                ))
+                .await;
             }
             EventMsg::StreamRetry {
                 attempt,
@@ -244,8 +247,10 @@ pub async fn drain_turn(
                 searches.retry();
                 match max_attempts {
                     _ if opts.json => {}
-                    Some(max_attempts) => eprintln!("  · reconnecting {attempt}/{max_attempts}"),
-                    None => eprintln!("  · reconnecting {attempt}"),
+                    Some(max_attempts) => {
+                        note(&format!("  · reconnecting {attempt}/{max_attempts}")).await
+                    }
+                    None => note(&format!("  · reconnecting {attempt}")).await,
                 }
             }
             EventMsg::TokenUsage {
@@ -283,7 +288,7 @@ pub async fn drain_turn(
                         let _ = out.write_all(partial.as_bytes()).await;
                         finish_line(out).await;
                     }
-                    eprintln!("[interrupted]");
+                    note("[interrupted]").await;
                 }
                 exit_code = 130;
                 break;
@@ -292,7 +297,7 @@ pub async fn drain_turn(
                 saw_terminal = true;
                 if !opts.json {
                     // The buffer belongs to the failed attempt; drop it.
-                    eprintln!("error: {message}");
+                    note(&format!("error: {message}")).await;
                 }
                 exit_code = 1;
                 break;
@@ -310,7 +315,7 @@ pub async fn drain_turn(
             let _ = out.write_all(b"\n").await;
             let _ = out.flush().await;
         } else {
-            eprintln!("error: event stream ended without a terminal event");
+            note("error: event stream ended without a terminal event").await;
         }
         exit_code = 1;
     }
@@ -326,7 +331,7 @@ async fn emit_terminal(out: &mut Stdout, opts: &Options, line: Value, note: &str
         let _ = out.write_all(b"\n").await;
         let _ = out.flush().await;
     } else {
-        eprintln!("[{note}]");
+        super::note(&format!("[{note}]")).await;
     }
 }
 
@@ -387,7 +392,7 @@ async fn report_searches(
         } else {
             let query = describe(search.action.as_ref()).1;
             let failed = if search.failed { " failed" } else { "" };
-            eprintln!("  · web_search({query}){failed}");
+            note(&format!("  · web_search({query}){failed}")).await;
         }
     }
 }

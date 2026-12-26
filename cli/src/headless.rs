@@ -8,7 +8,9 @@
 //! stdout is codex-schema JSON Lines and stderr stays silent, so even a
 //! `2>&1` consumer parses cleanly. Every native event is also appended to
 //! `<session>.events.jsonl` beside the transcript, so metrics survive any
-//! pipe. Exit codes: 0 complete, 1 error, 130 interrupted.
+//! pipe. Exit codes: 0 complete, 1 error, 130 interrupted; a run interrupted
+//! by a signal exits with 128 plus its number (SIGINT 130, SIGTERM 143, SIGHUP
+//! 129).
 //!
 //! The core has no approval prompts — the sandbox [`Policy`] bound at spawn
 //! decides all tool access — so a headless run can never block on a human.
@@ -28,18 +30,23 @@ pub(crate) use drain::without_pragmas;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use sakanacode_core::providers;
+use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Stdout};
 
 use crate::cli::PermissionMode;
+use crate::signals::StopSignals;
 use crate::spawn::{self, ClientSettings};
 use event_log::EventLog;
 use schema::{outcome_word, turn_failed};
+
+/// How long an interrupted run may take to write its last output.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Headless run options.
 pub struct Options {
@@ -52,8 +59,12 @@ pub struct Options {
 }
 
 /// Run a single turn and exit. `Error` terminal → exit(1); `TurnAborted` →
-/// exit(130); `TurnComplete` → exit(0). `prompt: None` reads the prompt from
-/// stdin (the `echo "…" | sakana -p` shape).
+/// exit(130), or 128 plus the number of the signal that interrupted the turn;
+/// `TurnComplete` → exit(0). `prompt: None` reads the prompt from stdin (the
+/// `echo "…" | sakana -p` shape).
+///
+/// A signal that finds the run unable to wind down ends it after a grace
+/// period, with that signal's code.
 ///
 /// In `--json` mode even pre-flight failures (no key, empty prompt, broken
 /// engine) keep the contract: a `turn.failed` line on stdout, exit 1, stderr
@@ -179,18 +190,47 @@ async fn run_inner(
         eprintln!("Sakana Code");
     }
 
+    // Before the turn is submitted: from then on it can start a command, which
+    // a signal's default action would leave running.
+    let mut stop_signals = StopSignals::listen();
     let sub_id = convo.submitter().user_input(prompt);
-    let started = Instant::now();
-    // First Ctrl-C interrupts the turn (drains to TurnAborted → exit 130);
-    // a second one falls back to the OS default and kills the process.
     let interrupter = convo.submitter();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
+    let mut stop_code = None;
+    let mut exit_code = tokio::select! {
+        code = settle(&mut convo, &sub_id, &cwd, opts, &mut out, &mut log) => code,
+        () = async {
+            stop_code = Some(stop_signals.recv().await);
             interrupter.interrupt();
-        }
-    });
+            tokio::time::sleep(STOP_GRACE).await;
+        } => 130,
+    };
+    if exit_code == 130 {
+        exit_code = stop_code.unwrap_or(exit_code);
+    }
+
+    // Exiting before the turn is gone could leave its command running. The
+    // cost is that a slow middleware hook can delay the exit.
+    convo.shutdown().await;
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+    Ok(())
+}
+
+/// Drain the turn, then write the output file and the footer.
+///
+/// Returns the exit code, which is 130 for every interrupt.
+async fn settle(
+    convo: &mut Conversation,
+    sub_id: &str,
+    cwd: &Path,
+    opts: &Options,
+    out: &mut Stdout,
+    log: &mut EventLog,
+) -> i32 {
+    let started = Instant::now();
     let (mut exit_code, last_message, metrics) =
-        drain::drain_turn(&mut convo, &sub_id, opts, &mut out, &mut log).await;
+        drain::drain_turn(convo, sub_id, opts, out, log).await;
 
     // `-o/--output-last-message`: persist the final assistant text. A run that
     // did not complete leaves the file alone: its last message is an interim
@@ -203,16 +243,18 @@ async fn run_inner(
         };
         if let Some(reason) = skipped {
             if !opts.json {
-                eprintln!("{reason}; {} not written", path.display());
+                note(&format!("{reason}; {} not written", path.display())).await;
             }
-        } else if let Err(e) = write_last_message(&cwd, path, &last_message)
+        } else if let Err(e) = write_last_message(cwd, path, &last_message)
             .with_context(|| format!("writing last message to {}", path.display()))
         {
             log::error!("{e:#}");
             if opts.json {
-                println!("{}", json!({"type": "error", "message": format!("{e:#}")}));
+                let line = json!({"type": "error", "message": format!("{e:#}")});
+                let _ = out.write_all(format!("{line}\n").as_bytes()).await;
+                let _ = out.flush().await;
             } else {
-                eprintln!("error: {e:#}");
+                note(&format!("error: {e:#}")).await;
             }
             exit_code = 1;
         }
@@ -221,19 +263,19 @@ async fn run_inner(
     // The metrics footer outlives the pipe (the log file holds the rest).
     // Silent in `--json`: `turn.completed` already carried the usage.
     if !opts.json {
-        eprintln!("tokens used");
-        eprintln!(
-            "{}",
-            metrics.footer(outcome_word(exit_code), started.elapsed().as_secs_f32())
-        );
+        note("tokens used").await;
+        note(&metrics.footer(outcome_word(exit_code), started.elapsed().as_secs_f32())).await;
     }
+    exit_code
+}
 
-    // Drop the conversation explicitly (cascades core shutdown) before exit.
-    drop(convo);
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
-    Ok(())
+/// Write a line to stderr, if stderr still takes it.
+async fn note(line: &str) {
+    // `eprintln!` would panic once the terminal is gone. While nobody reads
+    // stderr it would also block this thread, which waits for the signals.
+    let mut err = tokio::io::stderr();
+    let _ = err.write_all(format!("{line}\n").as_bytes()).await;
+    let _ = err.flush().await;
 }
 
 /// The CLI's kebab name for a sandbox mode.

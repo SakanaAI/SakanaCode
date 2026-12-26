@@ -27,6 +27,7 @@ mod module;
 mod prefs;
 mod promotion_credit;
 mod sessions;
+mod signals;
 mod spawn;
 mod tui;
 mod update;

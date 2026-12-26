@@ -17,6 +17,7 @@ use sakanacode_core::providers::Quota;
 use crate::cli::PermissionMode;
 
 use super::super::{markdown, theme, ui};
+use super::context::ContextUsage;
 use super::modes::mode_status;
 use super::picker::ModelPicker;
 use super::usage;
@@ -193,6 +194,8 @@ pub struct StatusInfo {
     pub model: String,
     /// The reasoning effort sent with requests; `None` when the model offers none.
     pub effort: Option<String>,
+    /// The context size, once the core has reported one.
+    pub context: Option<ContextUsage>,
     /// Shortened session id.
     pub session: String,
     /// The name given with `/rename`, when the session has one.
@@ -383,6 +386,9 @@ fn status_lines(info: &StatusInfo, width: usize) -> Vec<Line<'static>> {
         info.effort.clone().unwrap_or_else(|| "None".to_string()),
         value,
     ));
+    if let Some(context) = &info.context {
+        out.extend(row("Context", context.panel_value(), value));
+    }
     out.extend(row("Workspace", info.workspace.clone(), value));
     out.extend(row(
         "Permission",
@@ -418,6 +424,7 @@ mod tests {
         StatusInfo {
             model: "fugu".to_string(),
             effort: None,
+            context: None,
             session: "a1b2c3d4".to_string(),
             name: None,
             workspace: "sakanacode (main)".to_string(),
@@ -585,6 +592,7 @@ mod tests {
         let info = StatusInfo {
             model: "fugu".to_string(),
             effort: Some("xhigh".to_string()),
+            context: None,
             session: "a1b2c3d4".to_string(),
             name: None,
             workspace: "sakanacode (main)".to_string(),
@@ -653,6 +661,7 @@ mod tests {
         let info = StatusInfo {
             model: "q".repeat(60),
             effort: None,
+            context: None,
             session: "a1b2c3d4".to_string(),
             name: None,
             workspace: format!("sakanacode ({})", "z".repeat(50)),
@@ -689,6 +698,7 @@ mod tests {
         let info = StatusInfo {
             model: "q".repeat(30),
             effort: None,
+            context: None,
             session: "a1b2c3d4".to_string(),
             name: None,
             workspace: "sakanacode (main)".to_string(),

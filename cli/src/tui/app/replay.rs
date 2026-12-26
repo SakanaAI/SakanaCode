@@ -34,7 +34,7 @@ impl App {
     /// - There are no timings, so replayed cards show none.
     pub(super) fn replay_session(&mut self) -> usize {
         let path = sakanacode_core::transcript::session_file_path(&self.cwd, &self.session_id);
-        self.context_tokens = None;
+        self.context = None;
         let Ok(events) = sakanacode_core::transcript::history_events(&path) else {
             return 0;
         };
@@ -87,7 +87,7 @@ impl App {
 // test rather than as a silent behaviour change.
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::mk_in;
+    use super::super::test_support::{mk_in, status_row};
     use super::*;
     use crate::sessions::fixture::{calls, compaction, message, result, seed, token_usage};
     use std::path::Path;
@@ -454,11 +454,11 @@ mod tests {
         );
         let mut app = replayed(&cwd, &id);
         assert_eq!(shown(&app).len(), 4);
-        assert_eq!(app.context_tokens, Some(3_400));
+        assert!(status_row(&mut app, 200).contains(" · 3.4k / 128k (2%) · "));
         // A session with no count does not keep the last one's.
         app.session_id = "no-such-session".to_owned();
         app.replay_session();
-        assert_eq!(app.context_tokens, None);
+        assert!(!status_row(&mut app, 200).contains("128k"));
         let _ = std::fs::remove_dir_all(&cwd);
     }
 }

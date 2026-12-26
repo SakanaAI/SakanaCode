@@ -155,7 +155,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | Command | Description |
 | --- | --- |
 | `/help` | List all slash commands and keyboard shortcuts |
-| `/status` | Show active session ID/name, model, effort, workspace, permission mode, network, and web search state |
+| `/status` | Show active session ID/name, model, effort, context usage, workspace, permission mode, network, and web search state |
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
 | `/effort [level]` | Switch reasoning effort (`high`, `xhigh`) |

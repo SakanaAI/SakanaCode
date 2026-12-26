@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WidgetBlock, Borders, Paragraph, Widget};
 
 use super::super::{theme, ui};
+use super::context::ContextUsage;
 use super::modes::mode_status;
 use super::slash;
 use super::App;
@@ -138,11 +139,13 @@ impl App {
         cursor
     }
 
-    /// The always-on status line under the composer: model · cwd (branch) ·
-    /// permission mode, and the update notice at the right end.
+    /// The always-on status line under the composer: model · context usage ·
+    /// cwd (branch) · permission mode, and the update notice at the right end.
+    /// The context is there once the core has reported its size.
     ///
-    /// Too narrow for all of it, the key hint goes first, then the cwd
-    /// shortens and drops out; the model and the mode always stay.
+    /// Too narrow for all of it, the key hint goes first, then the context
+    /// shortens, then the cwd shortens and drops out, and the context goes
+    /// last. The model and the mode always stay.
     fn render_status_into(&self, buf: &mut Buffer, area: Rect) {
         let dim = Style::default().fg(theme::dim());
         let muted = Style::default().fg(theme::muted());
@@ -158,15 +161,30 @@ impl App {
             left.push(Span::styled("no web search", muted));
         }
         // The key hint names what it changes while there is room; the bare
-        // key comes next, and the cwd keeps its room before either.
+        // key comes next, and the context and the cwd keep their room before
+        // either.
         const HINTS: [&str; 2] = ["  shift+tab change mode", "  shift+tab"];
         let sep = dotsep.width();
         let fixed = left.iter().map(Span::width).sum::<usize>() + sep + ui::cols(mode_text);
         let room = (area.width as usize).saturating_sub(fixed + sep);
+        let context = self.context.as_ref();
+        let usage = context.map_or_else(Vec::new, ContextUsage::status_parts);
+        let unshortened =
+            ui::cols(&self.cwd_label) + usage.first().map_or(0, |part| sep + ui::cols(part));
         let hint = HINTS
             .into_iter()
-            .find(|hint| ui::cols(&self.cwd_label) + ui::cols(hint) <= room);
-        if let Some(cwd) = ui::fit_label(&self.cwd_label, room) {
+            .find(|hint| unshortened + ui::cols(hint) <= room);
+        let part = if unshortened <= room {
+            usage.first()
+        } else {
+            usage.last().filter(|part| ui::cols(part) <= room)
+        };
+        let taken = part.map_or(0, |part| sep + ui::cols(part));
+        let cwd = ui::fit_label(&self.cwd_label, room.saturating_sub(taken));
+        if let Some(part) = part {
+            left.extend([dotsep.clone(), Span::styled(part.clone(), muted)]);
+        }
+        if let Some(cwd) = cwd {
             left.extend([dotsep.clone(), Span::styled(cwd, dim)]);
         }
         left.extend([
@@ -521,6 +539,114 @@ mod tests {
                 "{width}: {status:?}"
             );
         }
+    }
+
+    /// The context sits between what the model runs with and the cwd, and is
+    /// there only once the core has reported a size. A window the core does
+    /// not know leaves the token count alone.
+    #[tokio::test]
+    async fn the_status_line_shows_the_context_the_core_reported() {
+        let mut app = mk();
+        app.cwd_label = "ws (main)".into();
+        app.effort = Some("xhigh".into());
+        app.web_search = false;
+        assert_eq!(
+            status_row(&mut app, 120),
+            " fugu · xhigh · no web search · ws (main) · workspace-write  shift+tab change mode"
+        );
+        app.on_core_event(token_usage(42_000, 200_000, 170_000));
+        assert_eq!(
+            status_row(&mut app, 120),
+            " fugu · xhigh · no web search · 42k / 200k (21%) · ws (main) · workspace-write  shift+tab change mode"
+        );
+        app.on_core_event(token_usage(42_000, 0, 170_000));
+        assert_eq!(
+            status_row(&mut app, 120),
+            " fugu · xhigh · no web search · 42k context · ws (main) · workspace-write  shift+tab change mode"
+        );
+    }
+
+    /// A narrowing terminal takes the status line apart in one order: the
+    /// hint, the long context, the cwd, the short context. The hint and the
+    /// context never come back or grow; only a cwd that fits where the short
+    /// context no longer does comes back. No row is ever cut at the edge.
+    #[tokio::test]
+    async fn the_short_context_outlives_the_hint_and_the_cwd() {
+        const HINTS: [&str; 2] = ["  shift+tab change mode", "  shift+tab"];
+        const CONTEXTS: [&str; 2] = ["42k / 200k (21%) · ", "21% context · "];
+        let mut app = mk();
+        app.on_core_event(token_usage(42_000, 200_000, 170_000));
+        let mut steps = |label: &str| -> Vec<(u16, [&'static str; 3])> {
+            app.cwd_label = label.to_string();
+            let name = label.split(" (").next().unwrap();
+            let mut steps: Vec<(u16, [&'static str; 3])> = Vec::new();
+            for width in (23..=120).rev() {
+                let row = status_row(&mut app, width);
+                let hint = HINTS.into_iter().find(|hint| row.ends_with(hint));
+                let middle = row
+                    .strip_suffix(hint.unwrap_or(""))
+                    .and_then(|row| row.strip_suffix("workspace-write"))
+                    .and_then(|row| row.strip_prefix(" fugu · "))
+                    .unwrap_or_else(|| panic!("{width}: {row:?}"));
+                let context = CONTEXTS.into_iter().find(|c| middle.starts_with(c));
+                let cwd = middle.strip_prefix(context.unwrap_or("")).unwrap();
+                let cwd = match cwd.strip_suffix(" · ") {
+                    Some(cwd) if cwd == label => "whole",
+                    Some(cwd) if cwd == name => "name",
+                    Some(cwd) if cwd.contains('…') => "cut",
+                    None if cwd.is_empty() => "-",
+                    _ => panic!("{width}: {row:?}"),
+                };
+                let step = [
+                    context.map_or("-", |c| c.trim_end_matches(" · ")),
+                    cwd,
+                    hint.map_or("-", str::trim),
+                ];
+                if steps.last().map(|(_, last)| last) != Some(&step) {
+                    steps.push((width, step));
+                }
+            }
+            steps
+        };
+
+        assert_eq!(
+            steps("apple-sign-key-bundled-app-71afa2 (feat/tui)"),
+            [
+                (120, ["42k / 200k (21%)", "whole", "shift+tab change mode"]),
+                (111, ["42k / 200k (21%)", "whole", "shift+tab"]),
+                (99, ["42k / 200k (21%)", "whole", "-"]),
+                (88, ["21% context", "whole", "-"]),
+                (83, ["21% context", "name", "-"]),
+                (72, ["21% context", "cut", "-"]),
+                (52, ["21% context", "-", "-"]),
+                (36, ["-", "-", "-"]),
+            ]
+        );
+        assert_eq!(
+            steps("acme-api (main)"),
+            [
+                (120, ["42k / 200k (21%)", "whole", "shift+tab change mode"]),
+                (82, ["42k / 200k (21%)", "whole", "shift+tab"]),
+                (70, ["42k / 200k (21%)", "whole", "-"]),
+                (59, ["21% context", "whole", "-"]),
+                (54, ["21% context", "name", "-"]),
+                (47, ["21% context", "-", "-"]),
+                (36, ["-", "name", "-"]),
+                (33, ["-", "-", "-"]),
+            ]
+        );
+        assert_eq!(
+            steps("ws"),
+            [
+                (120, ["42k / 200k (21%)", "whole", "shift+tab change mode"]),
+                (69, ["42k / 200k (21%)", "whole", "shift+tab"]),
+                (57, ["42k / 200k (21%)", "whole", "-"]),
+                (46, ["21% context", "whole", "-"]),
+                (41, ["21% context", "-", "-"]),
+                (36, ["-", "whole", "-"]),
+                (27, ["-", "-", "-"]),
+            ]
+        );
     }
 
     /// The update notice hugs the status line's right end, shortens as the

@@ -208,7 +208,7 @@ record = 'rec -q -c 1 -r 16000 -b 16 "$SAKANA_VOICE_FILE"'
 transcribe = 'whisper-cli -m ~/models/ggml-large-v3-turbo.bin -l auto -nt -np -sns -f "$SAKANA_VOICE_FILE"'
 ```
 
-`-l auto` detects the language. For Japanese speech with English technical terms, `-l ja` is steadier, and a `--prompt` that lists your terms, such as `--prompt "Rust, cargo clippy, Policy"`, helps with their spelling. Use a multilingual model, not one whose name ends in `.en`.
+`-l auto` detects the language. If it picks the wrong language for a short recording, set the language, for example `-l ja`. English technical terms in Japanese speech often come out in katakana. A `--prompt` that lists your terms, such as `--prompt "Rust, cargo clippy, Policy"`, helps with their spelling. Use a multilingual model, not one whose name ends in `.en`.
 
 **Where your audio goes:** the commands you choose decide. With the example above, audio stays on your machine. If `transcribe` calls a cloud service, your audio goes to that service. The transcript is part of your prompt, so it goes to the model when you press `Enter`. Sakana Code deletes the recording after the transcription, a cancellation, or a failure.
 

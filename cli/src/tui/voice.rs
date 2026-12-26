@@ -252,7 +252,8 @@ fn transcript(output: std::io::Result<Output>) -> Result<String, String> {
         return Err(command_failed("transcribe", output.status, &output.stderr));
     }
     let text = one_line(&String::from_utf8_lossy(&output.stdout));
-    if text.is_empty() {
+    // A recognizer given room noise can print a lone full stop.
+    if !text.chars().any(char::is_alphanumeric) {
         return Err(
             "· No speech recognized — check the microphone, and that this terminal may use it"
                 .to_string(),
@@ -712,6 +713,7 @@ mod tests {
                 vec!["`transcribe`: x: error: bad flag (exit status: 2)"],
             ),
             (SPEAK, quiet, vec!["No speech"]),
+            (SPEAK, "echo ' . '; echo '。'", vec!["No speech"]),
         ] {
             let notice = result_of(record, transcribe).await.unwrap_err();
             assert!(!notice.contains(char::is_control), "{notice:?}");

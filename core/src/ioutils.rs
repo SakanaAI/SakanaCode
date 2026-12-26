@@ -1,7 +1,7 @@
 //! I/O helpers shared by file and process-output code.
 
 use std::fs::OpenOptions;
-use std::io::{self, Write as _};
+use std::io::{self, BufRead, Write as _};
 use std::path::Path;
 
 use anyhow::Context as _;
@@ -169,6 +169,37 @@ fn unfinished_tail(bytes: &[u8]) -> usize {
     0
 }
 
+/// Read one line, failing if it exceeds `max_bytes`.
+///
+/// Returns the number of bytes read, including the delimiter. Returns `0` at
+/// EOF. The line is appended to `line` by [`BufRead::read_line`].
+///
+/// # Errors
+///
+/// When reading fails or the line exceeds `max_bytes`.
+pub fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    let mut total = 0usize;
+    loop {
+        let read = reader
+            .read_line(line)
+            .map_err(|e| format!("read failed: {e}"))?;
+        if read == 0 {
+            return Ok(total);
+        }
+        total += read;
+        if total > max_bytes {
+            return Err(format!("response line exceeds {max_bytes} bytes"));
+        }
+        if line.ends_with('\n') {
+            return Ok(total);
+        }
+    }
+}
+
 /// Collect both process outputs and the exit code under a deadline.
 ///
 /// Reading continues to EOF for each stream. `cap` bounds each retained
@@ -276,6 +307,19 @@ mod tests {
         let (capture, ()) = tokio::join!(read_capped(Some(rx), 1024, &sink), write);
         assert_eq!(capture.unwrap().total, 5);
         assert_eq!(seen.into_inner().unwrap(), "a\u{fffd}日");
+    }
+
+    #[test]
+    fn read_bounded_line_enforces_the_limit() {
+        let mut line = String::new();
+        let mut reader = std::io::Cursor::new(b"abc\n");
+        assert_eq!(read_bounded_line(&mut reader, &mut line, 4).unwrap(), 4);
+        assert_eq!(line, "abc\n");
+
+        let mut line = String::new();
+        let mut reader = std::io::Cursor::new(b"abcdef");
+        let error = read_bounded_line(&mut reader, &mut line, 3).unwrap_err();
+        assert!(error.contains("exceeds 3 bytes"), "{error}");
     }
 
     #[tokio::test]

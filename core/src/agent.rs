@@ -29,6 +29,7 @@ use crate::project_config::{
 use crate::protocol::{Event, EventMsg, UserInputPayload};
 use crate::session::store::SessionStore;
 use crate::session::Session;
+use crate::subprocess::ProcGroup;
 use crate::tools::capability::ToolCapability;
 use crate::tools::registry::root_registry;
 use crate::tools::tooldefs::{ToolArgs, ToolOutput};
@@ -233,6 +234,8 @@ pub struct AgentState {
     parent_agent: Option<Weak<Self>>,
     /// The project/session index the frontend opened, if any.
     session_store: Option<Arc<SessionStore>>,
+    /// Processes owned by this agent and its descendants.
+    proc_group: Arc<Mutex<ProcGroup>>,
     /// Additional slash commands that middleware can handle.
     ext_cmds: Mutex<Vec<ExtCmd>>,
 }
@@ -269,6 +272,7 @@ impl AgentState {
             parent_agent: Some(Arc::downgrade(self)),
             // Subagents are not listed.
             session_store: None,
+            proc_group: Arc::clone(&self.proc_group),
             // Users cannot type slash commands to a sub-agent.
             ext_cmds: Mutex::new(Vec::new()),
         })
@@ -300,6 +304,7 @@ impl AgentState {
             ui_kind: UiKind::Unknown,
             parent_agent: None,
             session_store: None,
+            proc_group: Arc::new(Mutex::new(ProcGroup::default())),
             ext_cmds: Mutex::new(Vec::new()),
         }
     }
@@ -343,6 +348,7 @@ impl AgentState {
                 ui_kind: UiKind::Unknown,
                 parent_agent: None,
                 session_store: None,
+                proc_group: Arc::new(Mutex::new(ProcGroup::default())),
                 ext_cmds: Mutex::new(Vec::new()),
             }),
             rx,
@@ -379,6 +385,7 @@ impl AgentState {
                 ui_kind: UiKind::Unknown,
                 parent_agent: None,
                 session_store: None,
+                proc_group: Arc::new(Mutex::new(ProcGroup::default())),
                 ext_cmds: Mutex::new(Vec::new()),
             }),
             rx,
@@ -604,6 +611,11 @@ impl AgentState {
 
     pub fn ui_kind(&self) -> &UiKind {
         &self.ui_kind
+    }
+
+    /// Processes owned by this agent and its descendants.
+    pub(crate) fn proc_group(&self) -> Arc<Mutex<ProcGroup>> {
+        Arc::clone(&self.proc_group)
     }
 
     pub async fn dispatch_tool(
@@ -926,6 +938,21 @@ mod tests {
         let fork = state.fork_for_subagent("test").unwrap();
 
         assert!(!Arc::ptr_eq(&state.middleware_host, &fork.middleware_host));
+    }
+
+    #[test]
+    fn subagent_fork_shares_its_process_group() {
+        let state = AgentState::test_default(LlmClient::new_null());
+
+        let fork = Arc::new(state.fork_for_subagent("test").unwrap());
+        let grandchild = fork.fork_for_subagent("grandchild").unwrap();
+
+        assert!(Arc::ptr_eq(&state.proc_group, &fork.proc_group));
+        assert!(Arc::ptr_eq(&state.proc_group, &grandchild.proc_group));
+        assert!(!Arc::ptr_eq(
+            &state.proc_group,
+            &AgentState::test_default(LlmClient::new_null()).proc_group
+        ));
     }
 
     #[test]

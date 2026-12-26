@@ -14,6 +14,7 @@ env:
 jobs:
 
   protocol:
+    name: protocol (Linux)
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
@@ -47,6 +48,7 @@ jobs:
   # build.rs, so compile them once here and hand the components to the jobs
   # that need them.
   std_modules:
+    name: std modules (Linux)
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
@@ -88,13 +90,21 @@ jobs:
         if-no-files-found: error
 
   tests:
+    name: tests (${{ matrix.dir }}, ${{ matrix.os.name }})
     needs: std_modules
     strategy:
+      # A failure on one OS must not hide the result on the other.
+      fail-fast: false
       matrix:
+        os:
+          - name: Linux
+            runner: ubuntu-latest
+          - name: macOS
+            runner: macos-latest
         dir:
           - core
           - cli
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os.runner }}
     steps:
     - uses: actions/checkout@v7
 
@@ -163,9 +173,10 @@ jobs:
           ln -sf "../../std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm"
           ln -sf "../../std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
         done
-    # ts-rs never prunes, so wipe first to catch removed types.
+    # ts-rs never prunes, so wipe first to catch removed types. The bindings
+    # do not depend on the OS, so one leg is enough.
     - name: Check TypeScript bindings are up to date
-      if: matrix.dir == 'core'
+      if: matrix.dir == 'core' && runner.os == 'Linux'
       run: |
         rm -f core/bindings/*.ts
         cargo test --manifest-path core/Cargo.toml export_bindings
@@ -182,7 +193,7 @@ jobs:
     # A writable workspace is sandboxed with bubblewrap. Ubuntu lets only
     # profiled binaries create user namespaces, so lift that for bwrap.
     - name: Set up bubblewrap
-      if: matrix.dir == 'core'
+      if: matrix.dir == 'core' && runner.os == 'Linux'
       run: |
         sudo apt-get update -o Acquire::Languages=none
         sudo apt-get install -y --no-install-recommends bubblewrap
@@ -197,6 +208,7 @@ jobs:
         directory: ${{ matrix.dir }}
 
   lints:
+    name: lints (${{ matrix.dir }}, Linux)
     needs: std_modules
     strategy:
       matrix:
@@ -286,6 +298,7 @@ jobs:
         directory: ${{ matrix.dir }}
 
   windows:
+    name: lints and sandbox tests (Windows)
     needs: std_modules
     runs-on: windows-latest
     defaults:

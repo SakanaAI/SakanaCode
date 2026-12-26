@@ -633,4 +633,52 @@ mod tests {
 
         drop(std::fs::remove_dir_all(&cwd));
     }
+
+    /// A turn that opens over the limit compacts before its first model call;
+    /// the image sent with that turn must still reach the model.
+    #[tokio::test]
+    async fn image_sent_over_the_compact_limit_still_reaches_the_model() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(text_reply("ok"))
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let (agent_state, _events) = AgentState::test_with_cwd_and_event_rx(
+            LlmClient::new_http(server.uri(), "test-key", "test-model"),
+            cwd.path(),
+        );
+        let session = Session::new("compact-image".to_owned(), agent_state);
+        session.record(Message::user("earlier question"));
+        session.record_usage(&crate::client::protocol::Usage {
+            prompt_tokens: session.compact_limit(),
+            ..Default::default()
+        });
+        assert!(session.over_compact_limit());
+
+        std::fs::write(cwd.path().join("shot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let image = crate::attachments::inspect(&cwd.path().join("shot.png")).unwrap();
+        let kept = crate::attachments::keep(cwd.path(), session.id(), vec![image]).unwrap();
+        run_turn(
+            &session,
+            "turn-1",
+            &UserInputPayload::new("what is in this image?").with_attachments(kept),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "one summarization call, one turn call");
+        let turn_call: serde_json::Value = requests[1].body_json().unwrap();
+        let has_image = turn_call["input"].as_array().unwrap().iter().any(|item| {
+            item["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_image"))
+        });
+        assert!(has_image, "{}", turn_call["input"]);
+    }
 }

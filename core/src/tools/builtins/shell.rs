@@ -1,8 +1,9 @@
 //! `@std/shell` — `bash`, run under the session's OS sandbox.
 
-use std::path::Path;
+pub(super) mod jobs;
 mod shell_env;
 
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -36,17 +37,24 @@ impl BuiltinModule for ShellModule {
     }
 
     fn tools(&self) -> Vec<(ToolSpec, Arc<ToolImpl>, Vec<ToolCapability>)> {
-        vec![(
-            bash_spec(),
-            ToolImpl::from_async_fn(bash),
-            vec![ToolCapability::ProcessExec],
-        )]
+        vec![
+            (
+                bash_spec(),
+                ToolImpl::from_async_fn(bash),
+                vec![ToolCapability::ProcessExec],
+            ),
+            (
+                bash_poll_spec(),
+                ToolImpl::from_async_fn(bash_poll),
+                vec![ToolCapability::ProcessExec],
+            ),
+        ]
     }
 }
 
 define_tool!(
     name = "bash",
-    description = "Run a shell command and return its combined stdout/stderr and exit code.",
+    description = "Run a shell command and return its combined stdout/stderr and exit code. A command still running after 4 minutes returns its output so far and a job ID for bash_poll. Start servers and watchers in the background with their output redirected to a file.",
     args = {
         command: String => ( type = "string", description = "Shell command to execute." ),
         workdir: Option<String> => (
@@ -55,7 +63,7 @@ define_tool!(
         ),
         timeout_ms: Option<u64> => (
             type = "integer",
-            description = "Time limit in milliseconds (default 600000, i.e. 10 min; max 1800000, i.e. 30 min). On expiry the command is killed and reported as timed out."
+            description = "Time limit in milliseconds (default 600000, i.e. 10 min; max 1800000, i.e. 30 min). On expiry the command is killed and reported as timed out, with its output."
         ),
     },
     required = ["command"],
@@ -72,7 +80,21 @@ define_tool!(
         // in-band as the tool result, so the model can adapt and continue.
         let timeout =
             std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
-        run(&policy, &workdir, &args.command, timeout, &cancel, &|_| {}).await
+        jobs::start(policy, workdir, args.command, timeout, cancel).await
+    }
+);
+
+define_tool!(
+    name = "bash_poll",
+    description = "Wait for a running bash job. Returns its new output as soon as it exits, or after 4 minutes if it is still running. Collect every job before you end your turn: any left are stopped and their output is lost.",
+    args = {
+        job_id: String => ( type = "string", description = "Job ID returned by bash in this turn." ),
+        terminate: Option<bool> => ( type = "boolean", description = "Stop this job and everything it started now." ),
+    },
+    required = ["job_id"],
+    spec_fn = bash_poll_spec,
+    async fn bash_poll(args, _cwd, _policy, _cancel) {
+        jobs::poll(&args.job_id, args.terminate.unwrap_or(false)).await
     }
 );
 
@@ -175,16 +197,19 @@ mod tests {
     use crate::client::LlmClient;
     use crate::process_tree::testing::{is_running, stops_running};
 
+    fn running_id(output: &str) -> &str {
+        output
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Process running with job ID ")
+            .unwrap_or_else(|| panic!("not running: {output}"))
+    }
+
     #[tokio::test]
-    #[ignore = "flaky test"]
-    async fn bash_times_out_and_reports_in_band() {
-        // No wall-clock assertion: `expect_err` IS the proof the limit cut
-        // the wait — if the timeout mechanism broke, the command would run
-        // to completion and return Ok. A clock bound only re-proved that
-        // with a flake surface (a loaded CI runner stalled this task past
-        // an earlier 5s bound).
-        let err = bash(tool_args(
-            r#"{"command":"sleep 120","timeout_ms":150}"#,
+    async fn bash_timeout_reports_the_output_so_far() {
+        let error = bash(tool_args(
+            r#"{"command":"echo OUT; echo ERR >&2; sleep 30","timeout_ms":2000}"#,
             &cwd(),
             &nopolicy(),
             &nocancel(),
@@ -192,7 +217,42 @@ mod tests {
         ))
         .await
         .expect_err("must time out");
-        assert!(format!("{err:#}").contains("timed out after"));
+        let message = error.to_string();
+        assert!(message.starts_with("command timed out after 2s\n"));
+        assert!(message.contains("OUT\n") && message.contains("ERR\n"));
+    }
+
+    /// Yielding must not drop diagnostics from the middle of a captured log,
+    /// nor deliver any output twice.
+    #[tokio::test]
+    async fn bash_yield_and_poll_deliver_all_output_once() {
+        jobs::with_turn_scope(async {
+            let dir = tempfile::tempdir().unwrap();
+            let filler = "printf '%010240d' 0";
+            let command = format!(
+                "echo FIRST; {filler}; echo FIRST_ERROR; {filler}; \
+                 while [ ! -f release ]; do sleep 0.05; done; \
+                 echo LATER; {filler}; echo LATER_ERROR >&2; {filler}; echo DONE; exit 1"
+            );
+            let out = bash(tool_args(
+                &serde_json::json!({ "command": command }).to_string(),
+                dir.path(),
+                &nopolicy(),
+                &nocancel(),
+                AgentState::test_default(LlmClient::new_null()),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(out.exit_code, None);
+            assert!(out.output.contains("FIRST_ERROR"));
+            std::fs::write(dir.path().join("release"), "").unwrap();
+            let done = jobs::poll(running_id(&out.output), false).await.unwrap();
+            assert_eq!(done.exit_code, Some(1));
+            assert!(done.output.starts_with("exit code 1\nelapsed "));
+            assert!(done.output.contains("LATER_ERROR") && done.output.contains("DONE\n"));
+            assert!(!done.output.contains("FIRST") && !done.output.contains("omitted"));
+        })
+        .await;
     }
 
     /// The capture cap bounds retention per stream while every byte is still
@@ -333,6 +393,119 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("{} never named a pid", pidfile.display());
+    }
+
+    /// Start a command that outlives the first wait. Returns its job ID and the
+    /// pid of its background `sleep`.
+    async fn yield_sleep(cancel: &CancellationToken, timeout_ms: u64) -> (String, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let out = bash(tool_args(
+            &background_sleep(&pidfile, "; wait", timeout_ms),
+            &cwd(),
+            &nopolicy(),
+            cancel,
+            AgentState::test_default(LlmClient::new_null()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, None);
+        (running_id(&out.output).to_owned(), read_pid(&pidfile).await)
+    }
+
+    #[tokio::test]
+    async fn parallel_bash_calls_all_yield_and_can_be_terminated() {
+        jobs::with_turn_scope(async {
+            let cancel = nocancel();
+            let active =
+                futures::future::join_all((0..5).map(|_| yield_sleep(&cancel, 30_000))).await;
+            for (id, pid) in active {
+                let stopped = jobs::poll(&id, true).await.unwrap();
+                assert!(stopped.output.starts_with("Process terminated"));
+                assert!(stops_running(pid));
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn aborting_turn_drops_bash_process_group() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let turn = tokio::spawn(jobs::with_turn_scope(async move {
+            let (_, pid) = yield_sleep(&nocancel(), 30_000).await;
+            tx.send(pid).unwrap();
+            std::future::pending::<()>().await;
+        }));
+        let pid = rx.await.unwrap();
+        turn.abort();
+        assert!(turn.await.unwrap_err().is_cancelled());
+        assert!(tokio::task::spawn_blocking(move || stops_running(pid))
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn bash_job_expires_without_a_poll() {
+        jobs::with_turn_scope(async {
+            let (id, pid) = yield_sleep(&nocancel(), 2000).await;
+            assert!(is_running(pid));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while is_running(pid) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let error = jobs::poll(&id, false).await.unwrap_err();
+            assert!(error.to_string().contains("timed out after 2s"));
+            assert!(jobs::poll(&id, false).await.is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bash_stop_interrupts_an_active_poll_and_rejects_double_reads() {
+        jobs::with_turn_scope(async {
+            let (id, pid) = yield_sleep(&nocancel(), 30_000).await;
+            let (result, duplicate, stop) = tokio::join!(
+                biased;
+                jobs::poll(&id, false),
+                jobs::poll(&id, false),
+                jobs::poll(&id, true),
+            );
+            let duplicate = duplicate.unwrap_err().to_string();
+            assert!(duplicate.contains("already being polled"));
+            assert!(stop.unwrap().output.contains("Termination requested"));
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+            assert!(stops_running(pid));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bash_jobs_are_isolated_and_killed_at_turn_end() {
+        let pid = jobs::with_turn_scope(async {
+            let (id, pid) = yield_sleep(&nocancel(), 30_000).await;
+            let foreign = jobs::with_turn_scope(jobs::poll(&id, true)).await;
+            assert!(foreign.unwrap_err().to_string().contains("unknown"));
+            assert!(is_running(pid));
+            pid
+        })
+        .await;
+        assert!(stops_running(pid));
+    }
+
+    #[tokio::test]
+    async fn bash_cancel_after_yield_kills_the_process_group() {
+        jobs::with_turn_scope(async {
+            let cancel = nocancel();
+            let (id, pid) = yield_sleep(&cancel, 30_000).await;
+            cancel.cancel();
+            let error = jobs::poll(&id, false).await.unwrap_err();
+            assert!(error.to_string().contains("cancelled"));
+            assert!(stops_running(pid));
+        })
+        .await;
     }
 
     #[tokio::test]

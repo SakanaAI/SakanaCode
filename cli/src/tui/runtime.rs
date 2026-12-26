@@ -370,6 +370,7 @@ impl Runtime {
                 Some(self.convo.session_id().to_string()),
                 session_picker::Context::InSession,
                 &self.workspace_label,
+                |id| crate::sessions::delete_saved_session(self.app.cwd(), id),
             )
             .await
         };
@@ -618,6 +619,7 @@ pub(super) async fn run(
                     None,
                     session_picker::Context::Launch,
                     &workspace_label,
+                    |id| crate::sessions::delete_saved_session(&cwd, id),
                 )
                 .await;
                 drop(picker_guard);

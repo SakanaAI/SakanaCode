@@ -8,12 +8,12 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use sakanacode_core::attachments;
 use sakanacode_core::protocol::UserInputPayload;
 use sakanacode_core::session::store::{SessionRow, SessionStore};
 pub use sakanacode_core::transcript::PreviewLine;
-use sakanacode_core::transcript::{self, session_file_path, Record, TranscriptSummary};
+use sakanacode_core::transcript::{self, session_file_path, Record, Transcript, TranscriptSummary};
 
 /// A session's name, or `None` when it was never named.
 pub fn read_name(store: &SessionStore, id: &str) -> Option<String> {
@@ -175,6 +175,42 @@ pub fn fork_session(store: &SessionStore, cwd: &Path, source_id: &str) -> Result
         let _ = store.delete(&id);
     }
     copied.map(|()| id)
+}
+
+/// Delete session `id` of `cwd` for good: its transcript, the files kept
+/// beside it, and its row in the store.
+///
+/// # Errors
+///
+/// When the session is open, in this or another process, or its files cannot
+/// be removed.
+pub fn delete_session(store: &SessionStore, cwd: &Path, id: &str) -> Result<()> {
+    // Held until the files are gone, so nothing opens the session meanwhile.
+    let transcript = Transcript::open(cwd, id);
+    ensure!(!transcript.in_use(), "the session is open elsewhere");
+    // The row goes last: it still lists the session if a file stays behind.
+    transcript::remove_session_files(cwd, id)?;
+    // A folder that cannot be listed counts as success above.
+    ensure!(
+        !session_file_path(cwd, id).try_exists()?,
+        "its files could not be removed"
+    );
+    store.delete(id)
+}
+
+/// Delete session `id` of `cwd` as [`delete_session`] does, from the saved
+/// index.
+///
+/// # Errors
+///
+/// As [`delete_session`], and when the saved index cannot be opened; nothing
+/// is removed then.
+pub fn delete_saved_session(cwd: &Path, id: &str) -> Result<()> {
+    // The app may be running on an in-memory index. Deleting through that one
+    // would remove the files and leave the title in the saved index.
+    let path = SessionStore::default_path().context("no home folder for $SAKANA_HOME")?;
+    let store = SessionStore::open(&path).context("the session index is unavailable")?;
+    delete_session(&store, cwd, id)
 }
 
 /// The name for a fork of `source`: its label with a `(fork)` suffix,
@@ -411,6 +447,63 @@ mod tests {
         assert_eq!(store.get(&fork).unwrap().unwrap().turns, 1);
         let transcripts = std::fs::read_dir(transcript::sessions_dir(&cwd)).unwrap();
         assert_eq!(transcripts.count(), 2, "nothing half-written is left");
+
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// Deleting removes one session's files and row and no other's; a session
+    /// held open is refused and left whole.
+    #[test]
+    fn delete_session_removes_only_that_session_and_refuses_an_open_one() {
+        let cwd = tmp_dir("delete");
+        let store = store_in(&cwd);
+        let (gone, kept) = ("0000000001000-aaaaaaaa", "0000000002000-bbbbbbbb");
+        seed_session(&cwd, gone, &[("user", "scratch")]);
+        seed_session(&cwd, kept, &[("user", "keep me")]);
+        let files = transcript::sessions_dir(&cwd).join(format!("{gone}.files"));
+        std::fs::create_dir_all(&files).unwrap();
+        assert_eq!(list_sessions(&store, &cwd).len(), 2);
+
+        let open = Transcript::open(&cwd, gone);
+        assert!(delete_session(&store, &cwd, gone).is_err());
+        assert_eq!(list_sessions(&store, &cwd).len(), 2);
+        drop(open);
+
+        delete_session(&store, &cwd, gone).unwrap();
+        assert!(!session_file_path(&cwd, gone).exists() && !files.exists());
+        assert!(store.get(gone).unwrap().is_none());
+        let left = list_sessions(&store, &cwd);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].transcript.id, kept);
+
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A sessions folder that hides its files keeps the session listed, so
+    /// deleting it can be tried again.
+    #[cfg(unix)]
+    #[test]
+    fn delete_session_keeps_the_row_when_the_files_stay() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cwd = tmp_dir("delete_denied");
+        let store = store_in(&cwd);
+        let id = "0000000001000-aaaaaaaa";
+        seed_session(&cwd, id, &[("user", "scratch")]);
+        assert_eq!(list_sessions(&store, &cwd).len(), 1);
+        let set_mode = |mode| {
+            let folder = transcript::sessions_dir(&cwd);
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o300);
+        let deleted = delete_session(&store, &cwd, id);
+        set_mode(0o700);
+        assert!(deleted.is_err());
+        assert!(store.get(id).unwrap().is_some());
+
+        delete_session(&store, &cwd, id).unwrap();
+        assert!(store.get(id).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&cwd);
     }

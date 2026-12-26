@@ -49,7 +49,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the prompt in `$VISUAL` or `$EDITOR` |
 | `/clear` | Clear the screen and start a new chat |
-| `/resume` | Reopen a past session in this workspace |
+| `/resume` | Reopen a past session in this workspace (`Ctrl+D` in the list deletes one) |
 | `/fork` | Continue in a copy of this session |
 | `/rename <name>` | Name this session so `/resume` can find it |
 | `/login` | Sign in and store an API key on this machine |

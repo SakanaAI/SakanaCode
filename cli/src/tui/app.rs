@@ -5,13 +5,14 @@
 //! concern lives in its own file: input in `keys`/`composer`, protocol
 //! folding in `events`, painting in `transcript`/`chrome`, permission modes
 //! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`, the
-//! Ctrl+R search in `history_search`.
+//! Ctrl+R search in `history_search`, the `@` completion in `mention`.
 
 mod chrome;
 mod composer;
 mod events;
 mod history_search;
 mod keys;
+mod mention;
 mod modal;
 mod modes;
 mod op;
@@ -167,6 +168,8 @@ pub struct App {
     transient_note: Option<&'static str>,
     /// Selected row in the slash palette (only meaningful while it is open).
     palette_selected: usize,
+    /// The `@` path completion over the draft (see [`mention`]).
+    mentions: mention::Mentions,
     /// Additional slash commands published by this conversation's middleware.
     ext_cmds: Vec<ExtCmd>,
     /// The bottom modal (`/usage`, `/status`, `/help`, `/model`). While open it owns
@@ -239,6 +242,7 @@ impl App {
             clear_armed: false,
             transient_note: None,
             palette_selected: 0,
+            mentions: mention::Mentions::new(),
             ext_cmds: Vec::new(),
             modal: None,
             tool_view: None,
@@ -394,11 +398,13 @@ impl App {
     }
 
     /// Time tick from the event loop: advances the animation frame and, while
-    /// an operation runs, the swimming fish.
+    /// an operation runs, the swimming fish, and refreshes the `@` path list
+    /// when a walk has finished.
     pub fn on_tick(&mut self) {
         self.anim_frame = self.anim_frame.wrapping_add(1);
         self.swim
             .tick(self.op.is_active(), fish::roam_bound(self.last_width));
+        self.tick_mentions();
         if let Some(modal) = &mut self.modal {
             if modal.usage_due(Instant::now()) {
                 self.request = Some(Request::Usage);

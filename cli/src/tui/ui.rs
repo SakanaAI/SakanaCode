@@ -168,7 +168,7 @@ pub(super) fn find_fold(text: &str, query: &str) -> Option<(usize, usize)> {
 }
 
 /// The characters of `text` in lowercase, every Greek sigma as `σ`.
-fn fold(text: &str) -> impl Iterator<Item = char> + '_ {
+pub(super) fn fold(text: &str) -> impl Iterator<Item = char> + '_ {
     // `Σ` lowercases to `ς` only at the end of a word, which one character
     // on its own cannot tell.
     text.chars()

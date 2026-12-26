@@ -178,6 +178,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move cursor across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
 | `Ctrl+R` | Search earlier prompts for the text you type (`Ctrl+R` again for an older match, `Enter` to edit it in the composer, `Esc` to go back to your draft) |
+| `@` + part of a name | Complete a workspace file path: `Up` / `Down` choose, `Tab` completes, `Esc` closes the list. `Enter` still submits. Line numbers can follow the path, as in `@src/main.rs:120-160`. Files that `.gitignore` excludes and hidden files are not listed |
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
 | `Ctrl+G` | Open the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |

@@ -1,4 +1,4 @@
-//! The persisted `/model` pick, in `$SAKANA_HOME/state.json`.
+//! The persisted `/model` and `/verbosity` picks, in `$SAKANA_HOME/state.json`.
 //!
 //! Not in `config.toml`: that file is hand-authored, and rewriting it on every
 //! pick would destroy its comments and formatting.
@@ -13,12 +13,17 @@ const STATE_FILE_NAME: &str = "state.json";
 /// The persisted CLI state.
 #[derive(Debug, Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ModelPrefs {
+pub struct Prefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Absent means the model's first level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// How much of the tool calls the chat shows.
+    // Text, so a level this version does not know leaves the rest of the file
+    // readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbosity: Option<String>,
 }
 
 fn state_file_path() -> Option<PathBuf> {
@@ -29,7 +34,7 @@ fn state_file_path() -> Option<PathBuf> {
 
 /// The saved defaults; a missing or malformed file reads as empty rather than
 /// failing startup.
-pub fn load() -> ModelPrefs {
+pub fn load() -> Prefs {
     state_file_path()
         .map(|path| load_from(&path))
         .unwrap_or_default()
@@ -37,25 +42,50 @@ pub fn load() -> ModelPrefs {
 
 /// Persist a `/model` pick as the default for future runs.
 pub fn save(model: &str, effort: Option<&str>) -> Result<()> {
-    let path = state_file_path().context("no home directory for the state file")?;
-    save_to(&path, model, effort)
+    save_to(&state_file_to_write()?, model, effort)
 }
 
-fn load_from(path: &Path) -> ModelPrefs {
+/// Persist a `/verbosity` pick as the default for future runs.
+pub fn save_verbosity(level: &str) -> Result<()> {
+    save_verbosity_to(&state_file_to_write()?, level)
+}
+
+fn state_file_to_write() -> Result<PathBuf> {
+    state_file_path().context("no home directory for the state file")
+}
+
+fn load_from(path: &Path) -> Prefs {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
+fn save_to(path: &Path, model: &str, effort: Option<&str>) -> Result<()> {
+    write_to(
+        path,
+        &Prefs {
+            model: Some(model.to_owned()),
+            reasoning_effort: effort.map(str::to_owned),
+            ..load_from(path)
+        },
+    )
+}
+
+fn save_verbosity_to(path: &Path, level: &str) -> Result<()> {
+    write_to(
+        path,
+        &Prefs {
+            verbosity: Some(level.to_owned()),
+            ..load_from(path)
+        },
+    )
+}
+
 /// Atomic write (temp file + rename): a crash mid-write must not leave an
 /// unparseable state file.
-fn save_to(path: &Path, model: &str, effort: Option<&str>) -> Result<()> {
-    let prefs = ModelPrefs {
-        model: Some(model.to_owned()),
-        reasoning_effort: effort.map(str::to_owned),
-    };
-    let json = serde_json::to_string_pretty(&prefs).context("serialize model default")?;
+fn write_to(path: &Path, prefs: &Prefs) -> Result<()> {
+    let json = serde_json::to_string_pretty(prefs).context("serialize the saved picks")?;
     let parent = path.parent().context("state file has no parent dir")?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("create state dir {}", parent.display()))?;
@@ -105,10 +135,26 @@ mod tests {
     #[test]
     fn missing_or_malformed_state_reads_as_empty() {
         let path = temp_state();
-        assert_eq!(load_from(&path), ModelPrefs::default(), "missing file");
+        assert_eq!(load_from(&path), Prefs::default(), "missing file");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{ not valid json ]").unwrap();
-        assert_eq!(load_from(&path), ModelPrefs::default(), "malformed file");
+        assert_eq!(load_from(&path), Prefs::default(), "malformed file");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Each command saves its own pick and keeps the other's.
+    #[test]
+    fn the_model_and_the_verbosity_are_saved_side_by_side() {
+        let path = temp_state();
+        save_verbosity_to(&path, "quiet").expect("save");
+        save_to(&path, "fugu", Some("high")).expect("save");
+        assert_eq!(load_from(&path).verbosity.as_deref(), Some("quiet"));
+
+        save_verbosity_to(&path, "normal").expect("save");
+        let prefs = load_from(&path);
+        assert_eq!(prefs.verbosity.as_deref(), Some("normal"));
+        assert_eq!(prefs.model.as_deref(), Some("fugu"));
+        assert_eq!(prefs.reasoning_effort.as_deref(), Some("high"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

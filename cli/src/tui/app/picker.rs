@@ -1,11 +1,12 @@
-//! The `/model` picker: a two-step selector (model, then reasoning effort)
-//! shown in the bottom modal. The modal owns the frame and the keys; this
-//! type owns the steps, the selections, and the list rows.
+//! The pickers shown in the bottom modal: `/model`, a two-step selector
+//! (model, then reasoning effort), and `/verbosity`. The modal owns the frame
+//! and the keys; these types own the steps, the selections, and the list rows.
 
 use ratatui::text::{Line, Span};
 use sakanacode_core::model_catalog;
 
 use super::super::ui;
+use super::super::verbosity::Verbosity;
 
 /// Fallback models when discovery hasn't answered. Mirrors the GUI's fallback
 /// list (`src/lib/state.ts`).
@@ -202,25 +203,67 @@ impl ModelPicker {
                 })
                 .collect(),
         };
-        let selected = self.selected();
-        let name_w = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(6);
+        choice_rows(rows, self.selected())
+    }
+}
 
-        rows.into_iter()
-            .enumerate()
-            .map(|(i, (name, desc))| {
-                // The marked, bold, bright row is the selection even without
-                // color; the rest sink a step.
-                let on = i == selected;
-                Line::from(vec![
-                    ui::marker(on),
-                    Span::styled(
-                        format!("{name:<width$}", width = name_w + 1),
-                        ui::name_style(on),
-                    ),
-                    Span::styled(format!("  {desc}"), ui::desc_style(on)),
-                ])
-            })
-            .collect()
+/// Paint `(name, description)` choices, the `selected` one marked.
+fn choice_rows(rows: Vec<(String, String)>, selected: usize) -> Vec<Line<'static>> {
+    let name_w = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(6);
+
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, (name, desc))| {
+            // The marked, bold, bright row is the selection even without
+            // color; the rest sink a step.
+            let on = i == selected;
+            Line::from(vec![
+                ui::marker(on),
+                Span::styled(
+                    format!("{name:<width$}", width = name_w + 1),
+                    ui::name_style(on),
+                ),
+                Span::styled(format!("  {desc}"), ui::desc_style(on)),
+            ])
+        })
+        .collect()
+}
+
+/// The `/verbosity` picker state: which of [`Verbosity::ALL`] is selected.
+#[derive(Clone, Debug)]
+pub(super) struct VerbosityPicker {
+    selected: usize,
+}
+
+impl VerbosityPicker {
+    /// A picker preselecting the `current` level.
+    pub(super) fn new(current: &Verbosity) -> Self {
+        let at = Verbosity::ALL.iter().position(|level| level == current);
+        Self {
+            selected: at.unwrap_or(0),
+        }
+    }
+
+    /// Move the selection by `delta`, wrapping.
+    pub(super) fn move_sel(&mut self, delta: isize) {
+        let len = Verbosity::ALL.len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+    }
+
+    /// The selected level.
+    pub(super) fn pick(&self) -> Verbosity {
+        Verbosity::ALL[self.selected].clone()
+    }
+
+    /// The selected row's index in [`VerbosityPicker::rows`].
+    pub(super) fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// The list, one marked row per level.
+    pub(super) fn rows(&self) -> Vec<Line<'static>> {
+        let rows = Verbosity::ALL.map(|level| (level.name().to_owned(), level.desc().to_owned()));
+        choice_rows(rows.into(), self.selected)
     }
 }
 

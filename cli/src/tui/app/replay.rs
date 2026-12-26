@@ -105,6 +105,36 @@ mod tests {
         &app.transcript.blocks()[1..]
     }
 
+    /// A resumed session prints at the saved `/verbosity` level: in quiet,
+    /// the calls between two replies are one row.
+    #[tokio::test]
+    async fn replay_prints_at_the_saved_verbosity() {
+        let command = |id: &str| calls("", id, "bash", r#"{"command":"make"}"#);
+        let (cwd, id) = seed(
+            "replay_verbosity",
+            &[
+                message("user", "build it"),
+                command("c1"),
+                result("c1", Some(0), "exit code 0\nnoise"),
+                command("c2"),
+                result("c2", Some(0), "exit code 0\nnoise"),
+                message("assistant", "green"),
+            ],
+        );
+        let mut app = mk_in(cwd.clone());
+        app.restore_verbosity(Some("quiet"));
+        app.show_resumed_session(id);
+        let rows: Vec<String> = app
+            .take_unflushed_lines(80)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let row = "● 2 tool calls  Ran 2";
+        assert_eq!(rows.iter().filter(|r| *r == row).count(), 1, "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains("noise")), "{rows:#?}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
     /// The replayed view pairs each tool call back with its result and drops
     /// the system prompt — what the user reads is the conversation, not the
     /// plumbing.

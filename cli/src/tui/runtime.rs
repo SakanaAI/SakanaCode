@@ -700,6 +700,7 @@ pub(super) async fn run(
         settings,
         Arc::clone(&store),
     );
+    app.restore_verbosity(crate::prefs::load().verbosity.as_deref());
     // Before the notes below: the replay resets the transcript, so anything
     // committed first would be wiped.
     if matches!(resume, super::Resume::Session(_)) {

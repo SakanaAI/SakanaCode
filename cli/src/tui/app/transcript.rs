@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use super::super::notice::Notice;
 use super::super::toolcard::{self, CardStatus, CardView, Detail};
+use super::super::verbosity::Verbosity;
 use super::super::{banner, edits, fish, markdown, theme, ui, working};
-use super::op::Operation;
+use super::op::{Operation, TurnState};
 use super::App;
 
 /// A committed scrollback entry, stored by SOURCE (not painted text) so it can
@@ -84,6 +85,7 @@ fn render_block(
     width: u16,
     recent: &[(String, String)],
     cwd: &Path,
+    verbosity: &Verbosity,
 ) -> Vec<Line<'static>> {
     let mut out = vec![Line::raw("")];
     match block {
@@ -155,7 +157,7 @@ fn render_block(
                 status,
                 *duration,
                 width as usize,
-                Detail::Row,
+                settled_detail(tool, output, *is_error, verbosity),
                 cwd,
             ));
         }
@@ -237,10 +239,7 @@ pub(super) fn tool_card(
     let (input, input_is_path) = match &edit {
         Some(edit) => (edit.header.clone(), true),
         None if open => (every_arg(args), false),
-        None => match lead_path(args, cwd) {
-            Some(path) => (one_line(&path), true),
-            None => (summarize_args(tool, args), false),
-        },
+        None => row_input(tool, args, cwd),
     };
     toolcard::render(CardView {
         tool: row_name(tool),
@@ -253,6 +252,29 @@ pub(super) fn tool_card(
         width,
         detail,
     })
+}
+
+/// What a row says a call is about, and whether that is a file path.
+fn row_input(tool: &str, args: &str, cwd: &Path) -> (String, bool) {
+    match lead_path(args, cwd) {
+        Some(path) => (one_line(&path), true),
+        None => (summarize_args(tool, args), false),
+    }
+}
+
+/// How much of a finished call its transcript row shows at `verbosity`.
+fn settled_detail(tool: &str, output: &str, is_error: bool, verbosity: &Verbosity) -> Detail {
+    match verbosity {
+        Verbosity::Normal => Detail::Row,
+        // Failing tests and greps are routine, so the exit code in the header
+        // has to do. A failure without one is explained only by its text.
+        Verbosity::Quiet
+            if is_error && !toolcard::header_says_exit_code(row_name(tool), output) =>
+        {
+            Detail::Row
+        }
+        Verbosity::Quiet => Detail::Header,
+    }
 }
 
 /// The 2-col gutter of a reply row: the reply marker where the reply opens,
@@ -280,13 +302,14 @@ fn render_block_tail(
     max_rows: usize,
     recent: &[(String, String)],
     cwd: &Path,
+    verbosity: &Verbosity,
 ) -> Vec<Line<'static>> {
     match block {
         Block::Assistant(text) => {
             // The margin covers blank source lines rendering to no row.
             let tail = markdown::tail_source(text, max_rows * 2 + 8);
             if tail.len() == text.len() {
-                render_block(block, opens_reply, width, recent, cwd)
+                render_block(block, opens_reply, width, recent, cwd, verbosity)
             } else {
                 // The trimmed tail starts mid-reply, so it opens nothing.
                 render_block(
@@ -295,10 +318,11 @@ fn render_block_tail(
                     width,
                     recent,
                     cwd,
+                    verbosity,
                 )
             }
         }
-        _ => render_block(block, opens_reply, width, recent, cwd),
+        _ => render_block(block, opens_reply, width, recent, cwd, verbosity),
     }
 }
 
@@ -313,6 +337,88 @@ fn is_ok_read_file(block: &Block) -> bool {
             ..
         } if tool == "read_file"
     )
+}
+
+/// Whether a call of `tool` that succeeds joins its neighbors' row at
+/// [`Verbosity::Quiet`]. An edit keeps a row of its own, which names its file.
+fn folds_when_quiet(tool: &str) -> bool {
+    !matches!(tool, "edit_file" | "apply_patch" | "write_file")
+}
+
+/// Whether `block` shares a transcript row with the blocks around it that do
+/// too (see [`render_run`]).
+fn joins_run(block: &Block, verbosity: &Verbosity) -> bool {
+    match (verbosity, block) {
+        (
+            Verbosity::Quiet,
+            Block::Tool {
+                tool,
+                is_error: false,
+                ..
+            },
+        ) => folds_when_quiet(tool),
+        (Verbosity::Quiet, Block::WebSearch { failed: false, .. }) => true,
+        _ => is_ok_read_file(block),
+    }
+}
+
+/// A run of consecutive blocks that share one row: reads by their files, any
+/// other calls by how many there are of each kind.
+fn render_run(blocks: &[Block], width: u16, cwd: &Path) -> Vec<Line<'static>> {
+    if blocks.iter().all(is_ok_read_file) {
+        return render_read_group(blocks, width, cwd);
+    }
+    let labels = blocks.iter().filter_map(run_label);
+    let input = (count_labels(labels), false);
+    folded_row(blocks.len(), input, CardStatus::Ok, width)
+}
+
+/// The name a call's own row would carry; `None` for any other block.
+fn run_label(block: &Block) -> Option<&str> {
+    match block {
+        Block::Tool { tool, .. } => Some(row_name(tool)),
+        Block::WebSearch { action, .. } => Some(crate::web_search::describe(action.as_ref()).0),
+        _ => None,
+    }
+}
+
+/// `labels` counted, in the order each first came: `Read 2, Ran 1`.
+fn count_labels<'a>(labels: impl Iterator<Item = &'a str>) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for label in labels {
+        match counts.iter_mut().find(|(seen, _)| *seen == label) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((label, 1)),
+        }
+    }
+    let counts = counts
+        .iter()
+        .map(|(label, count)| format!("{label} {count}"));
+    counts.collect::<Vec<_>>().join(", ")
+}
+
+/// The one row `calls` calls share: `● 3 tool calls  Read 2, Ran 1`. `input`
+/// is what follows the count, and whether that is a file path.
+fn folded_row(
+    calls: usize,
+    (input, input_is_path): (String, bool),
+    status: CardStatus,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let mut out = vec![Line::raw("")];
+    out.extend(toolcard::render(CardView {
+        tool: &format!("{calls} tool calls"),
+        input: &input,
+        input_is_path,
+        result: None,
+        diff: None,
+        status,
+        // Parallel calls overlap, so their times do not add up.
+        duration: None,
+        width: width as usize,
+        detail: Detail::Header,
+    }));
+    out
 }
 
 /// A run of consecutive successful `read_file` blocks as one activity row:
@@ -411,6 +517,8 @@ pub(super) struct Transcript {
     /// scrollback. Those are the terminal's rows now — never repainted. The
     /// alt-screen surface ignores this.
     flushed: usize,
+    /// How much of each call the rows show.
+    verbosity: Verbosity,
 }
 
 impl Transcript {
@@ -420,7 +528,19 @@ impl Transcript {
             calls_started: 0,
             started_before: vec![0],
             flushed: 0,
+            verbosity: Verbosity::default(),
         }
+    }
+
+    /// How much of each call the rows show.
+    pub(super) fn verbosity(&self) -> &Verbosity {
+        &self.verbosity
+    }
+
+    /// Render at `verbosity` from here on. Flushed rows stay as they are
+    /// until a width change replays them.
+    pub(super) fn set_verbosity(&mut self, verbosity: Verbosity) {
+        self.verbosity = verbosity;
     }
 
     /// Append a block — the ONE way blocks enter the transcript (besides
@@ -480,25 +600,26 @@ impl Transcript {
         &self.blocks
     }
 
-    /// Where the reads a running turn may still add to start: the trailing
-    /// successful `read_file` blocks not yet flushed. A flushed row is the
-    /// terminal's, so these wait in the live region and a turn's run of reads
-    /// is one row whatever frames were drawn between its calls.
-    fn open_reads_from(&self) -> usize {
-        let open = self.reads_ending_at(self.blocks.len());
+    /// Where the run a running turn may still add to starts: the trailing
+    /// blocks that share a row and are not yet flushed. A flushed row is the
+    /// terminal's, so these wait in the live region and a turn's run of calls
+    /// is one row whatever frames were drawn between them.
+    fn open_run_from(&self) -> usize {
+        let open = self.run_ending_at(self.blocks.len());
         (self.blocks.len() - open).max(self.flushed)
     }
 
-    /// How many consecutive successful reads end just before block `end`.
-    fn reads_ending_at(&self, end: usize) -> usize {
+    /// How many consecutive blocks that share a row end just before block
+    /// `end`.
+    fn run_ending_at(&self, end: usize) -> usize {
         self.blocks[..end]
             .iter()
             .rev()
-            .take_while(|block| is_ok_read_file(block))
+            .take_while(|block| joins_run(block, &self.verbosity))
             .count()
     }
 
-    /// Paint-ready lines for blocks `from..to`, a run of reads as one row.
+    /// Paint-ready lines for blocks `from..to`, a run of calls as one row.
     fn lines(
         &self,
         from: usize,
@@ -510,12 +631,12 @@ impl Transcript {
         let mut lines = Vec::new();
         let mut at = from;
         while at < to {
-            let reads = self.blocks[at..to]
+            let run = self.blocks[at..to]
                 .iter()
-                .take_while(|block| is_ok_read_file(block))
+                .take_while(|block| joins_run(block, &self.verbosity))
                 .count();
-            if reads > 1 {
-                lines.extend(render_read_group(&self.blocks[at..at + reads], width, cwd));
+            if run > 1 {
+                lines.extend(render_run(&self.blocks[at..at + run], width, cwd));
             } else {
                 let opens_reply = self.opens_reply(at);
                 lines.extend(render_block(
@@ -524,9 +645,10 @@ impl Transcript {
                     width,
                     recent,
                     cwd,
+                    &self.verbosity,
                 ));
             }
-            at += reads.max(1);
+            at += run.max(1);
         }
         lines
     }
@@ -539,8 +661,8 @@ impl Transcript {
     ///
     /// Each block renders exactly ONCE at the width in effect when it
     /// flushes — a render-once path has nothing to cache. A flushed row is
-    /// the terminal's, so while a turn runs (`in_turn`) the reads it may
-    /// still add to stay behind for the live region to paint.
+    /// the terminal's, so while a turn runs (`in_turn`) the run of calls it
+    /// may still add to stays behind for the live region to paint.
     fn unflushed_lines(
         &self,
         width: u16,
@@ -549,7 +671,7 @@ impl Transcript {
         in_turn: bool,
     ) -> FlushBatch {
         let end = if in_turn {
-            self.open_reads_from()
+            self.open_run_from()
         } else {
             self.blocks.len()
         };
@@ -588,9 +710,9 @@ impl Transcript {
         let mut count = 0;
         let mut end = self.flushed.min(self.blocks.len());
         while end > 0 {
-            let start = end - self.reads_ending_at(end).max(1);
+            let start = end - self.run_ending_at(end).max(1);
             let lines = if end - start > 1 {
-                render_read_group(&self.blocks[start..end], width, cwd)
+                render_run(&self.blocks[start..end], width, cwd)
             } else {
                 render_block_tail(
                     &self.blocks[start],
@@ -599,6 +721,7 @@ impl Transcript {
                     max,
                     recent,
                     cwd,
+                    &self.verbosity,
                 )
             };
             count += lines.len();
@@ -646,6 +769,47 @@ impl App {
             .recent_committed_lines(width, max, &self.recent_sessions, &self.cwd)
     }
 
+    /// The row a quiet turn's open run and its running calls share, naming
+    /// what runs now. `None` when they do not share one: at another level,
+    /// for a single call, or with nothing running.
+    fn running_run(&self, turn: &TurnState, width: u16) -> Option<Vec<Line<'static>>> {
+        let transcript = &self.transcript;
+        if transcript.verbosity != Verbosity::Quiet {
+            return None;
+        }
+        let held = &transcript.blocks[transcript.open_run_from()..];
+        let tools = || turn.tools.iter().filter(|t| folds_when_quiet(&t.tool));
+        let searches = || turn.searches.live().iter().filter(|s| !s.failed);
+        let live = tools().count() + searches().count();
+        if live == 0 || held.len() + live < 2 {
+            return None;
+        }
+
+        // The call the words line names (see `TurnState::activity`).
+        let searching = searches().rfind(|s| s.took.is_none());
+        let running = match (searching, tools().next_back()) {
+            (Some(s), _) => Some((crate::web_search::describe(s.action.as_ref()).1, false)),
+            (None, Some(t)) => Some(row_input(&t.tool, &t.args, &self.cwd)),
+            (None, None) => None,
+        };
+        let status = match running {
+            Some(_) => CardStatus::Running(self.anim_frame),
+            // Only searches waiting for their action: they read as settled.
+            None => CardStatus::Ok,
+        };
+        let input = running
+            .filter(|(input, _)| !input.is_empty())
+            .unwrap_or_else(|| {
+                let labels = held
+                    .iter()
+                    .filter_map(run_label)
+                    .chain(tools().map(|t| row_name(&t.tool)))
+                    .chain(searches().map(|s| crate::web_search::describe(s.action.as_ref()).0));
+                (count_labels(labels), false)
+            });
+        Some(folded_row(held.len() + live, input, status, width))
+    }
+
     /// Rows of streamed text the INLINE surface shows while a reply streams.
     ///
     /// Bounding the live window keeps the repaint cost per token O(window)
@@ -666,16 +830,29 @@ impl App {
         // The in-flight reply streams under the committed blocks, so it reads
         // as one continuous document that settles into place on TurnComplete.
         if let Operation::Turn(turn) = &self.op {
-            // The reads held back from the flush: the row a next read joins.
+            // The calls held back from the flush: the row a next one joins.
+            // Quiet counts the running ones in it too.
             let transcript = &self.transcript;
-            out.extend(transcript.lines(
-                transcript.open_reads_from(),
-                transcript.blocks.len(),
-                width,
-                &self.recent_sessions,
-                &self.cwd,
-            ));
+            let folded = self.running_run(turn, width);
+            let folds = folded.is_some();
+            out.extend(folded.unwrap_or_else(|| {
+                transcript.lines(
+                    transcript.open_run_from(),
+                    transcript.blocks.len(),
+                    width,
+                    &self.recent_sessions,
+                    &self.cwd,
+                )
+            }));
+            // A body would flash by and go once the call settles without it.
+            let detail = match transcript.verbosity {
+                Verbosity::Normal => Detail::Row,
+                Verbosity::Quiet => Detail::Header,
+            };
             for lt in &turn.tools {
+                if folds && folds_when_quiet(&lt.tool) {
+                    continue;
+                }
                 out.push(Line::raw(""));
                 out.extend(tool_card(
                     &lt.tool,
@@ -684,11 +861,14 @@ impl App {
                     CardStatus::Running(self.anim_frame),
                     None,
                     width as usize,
-                    Detail::Row,
+                    detail,
                     &self.cwd,
                 ));
             }
             for search in turn.searches.live() {
+                if folds && !search.failed {
+                    continue;
+                }
                 out.push(Line::raw(""));
                 // One that ended is only waiting for its action: it reads
                 // as settled, not as still searching.
@@ -1013,7 +1193,14 @@ mod tests {
                 failed,
                 duration: Some(Duration::from_millis(1800)),
             };
-            flat(&render_block(&block, false, width, &[], Path::new("/w")))
+            flat(&render_block(
+                &block,
+                false,
+                width,
+                &[],
+                Path::new("/w"),
+                &Verbosity::Normal,
+            ))
         };
         let search = serde_json::json!({"type": "search", "queries": ["fugu", "sakana ai"]});
         assert_eq!(
@@ -1464,5 +1651,279 @@ mod tests {
         let flushed = flat(&app.take_unflushed_lines(80));
         assert_eq!(flushed[1], "● Read  2 files (a.rs, b.rs)  4 lines");
         assert!(!flat(&app.live_lines_capped(80, usize::MAX)).contains(&flushed[1]));
+    }
+
+    // ── /verbosity ──
+
+    /// An app in a running turn at `verbosity`, its banner flushed.
+    fn mk_turn(verbosity: Verbosity) -> App {
+        let mut app = mk();
+        app.transcript.set_verbosity(verbosity);
+        let _ = app.take_unflushed_lines(80);
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        app
+    }
+
+    fn begin(app: &mut App, id: &str, tool: &str, args: Value) {
+        app.on_core_event(ev(
+            "s",
+            EventMsg::ToolCallBegin {
+                call_id: id.into(),
+                tool: tool.into(),
+                args: args.to_string(),
+            },
+        ));
+    }
+
+    fn end(app: &mut App, id: &str, output: &str, exit_code: i32) {
+        app.on_core_event(ev(
+            "s",
+            EventMsg::ToolCallEnd {
+                call_id: id.into(),
+                output: output.into(),
+                exit_code: Some(exit_code),
+                images: Vec::new(),
+            },
+        ));
+    }
+
+    /// A command that ran to its end. Its result names the time it took, so
+    /// the row does too.
+    fn run_command(app: &mut App, command: &str, exit_code: i32) {
+        begin(
+            app,
+            command,
+            "bash",
+            serde_json::json!({ "command": command }),
+        );
+        let output = format!("exit code {exit_code}\nelapsed 1.0s\nfirst\nlast");
+        end(app, command, &output, exit_code);
+    }
+
+    fn read_file(app: &mut App, path: &str) {
+        begin(app, path, "read_file", serde_json::json!({ "path": path }));
+        end(app, path, "one\ntwo", 0);
+    }
+
+    fn begin_edit(app: &mut App, id: &str) {
+        let args = serde_json::json!({
+            "file_path": "src/a.rs",
+            "old_string": "old",
+            "new_string": "new\nmore",
+        });
+        begin(app, id, "edit_file", args);
+    }
+
+    fn reply(app: &mut App, text: &str) {
+        let text = text.to_owned();
+        app.on_core_event(ev(
+            "s",
+            EventMsg::AgentMessage {
+                text,
+                response_id: None,
+            },
+        ));
+    }
+
+    /// Text rows with the call durations cut off, which differ per run.
+    fn rows(lines: &[Line]) -> Vec<String> {
+        flat(lines)
+            .into_iter()
+            .filter(|row| !row.trim().is_empty())
+            .map(|row| match row.rsplit_once("  ") {
+                Some((row, time)) if time.ends_with('s') && time.starts_with(['<', '0']) => {
+                    row.to_owned()
+                }
+                _ => row,
+            })
+            .collect()
+    }
+
+    /// The rows the live region shows for calls, above the fish.
+    fn live_rows(app: &App) -> Vec<String> {
+        let lines = app.live_lines_capped(80, usize::MAX);
+        rows(&lines[..lines.len() - 3])
+    }
+
+    /// Quiet counts the calls between two replies on one row, and prints it
+    /// once, when the run ends.
+    #[tokio::test]
+    async fn quiet_puts_calls_in_a_row_on_one_row() {
+        let mut app = mk_turn(Verbosity::Quiet);
+        read_file(&mut app, "a.rs");
+        run_command(&mut app, "cargo build", 0);
+        read_file(&mut app, "b.rs");
+        app.commit(Block::WebSearch {
+            action: None,
+            failed: false,
+            duration: None,
+        });
+        begin(&mut app, "d", "deploy", serde_json::json!({}));
+        end(&mut app, "d", "done", 0);
+        let run = ["● 5 tool calls  Read 2, Ran 1, Web search 1, deploy 1"];
+        assert!(app.take_unflushed_lines(80).is_empty(), "the run is open");
+        assert_eq!(live_rows(&app), run);
+
+        reply(&mut app, "All done.");
+        let printed = app.take_unflushed_lines(80);
+        assert_eq!(flat(&printed)[1], run[0], "no duration");
+        let printed = rows(&printed);
+        assert_eq!(printed, [run[0], "● All done."]);
+        assert!(live_rows(&app).is_empty());
+        // A width change prints the same rows again.
+        let replayed = rows(&app.recent_committed_lines(80, 1_000));
+        assert!(replayed.ends_with(&printed), "{replayed:#?}");
+    }
+
+    /// One call says what it did, and reads alone keep the row that names
+    /// their files.
+    #[tokio::test]
+    async fn quiet_names_a_single_call_and_a_run_of_reads() {
+        let mut app = mk_turn(Verbosity::Quiet);
+        run_command(&mut app, "cargo build", 0);
+        app.commit(Block::WebSearch {
+            action: None,
+            failed: true,
+            duration: None,
+        });
+        reply(&mut app, "Built.");
+        read_file(&mut app, "a.rs");
+        read_file(&mut app, "b.rs");
+        reply(&mut app, "Read.");
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            [
+                "● Ran  cargo build",
+                "● Web search  failed",
+                "● Built.",
+                "● Read  2 files (a.rs, b.rs)  4 lines",
+                "● Read.",
+            ]
+        );
+    }
+
+    /// Changed files and failures stay in sight: each has its own row, and
+    /// ends the run. An exit code says enough; any other failure keeps its
+    /// text.
+    #[tokio::test]
+    async fn quiet_keeps_edits_and_failures_on_their_own_rows() {
+        for tool in ["edit_file", "apply_patch", "write_file"] {
+            assert!(!folds_when_quiet(tool), "{tool}");
+        }
+        let mut app = mk_turn(Verbosity::Quiet);
+        run_command(&mut app, "ls", 0);
+        run_command(&mut app, "pwd", 0);
+        begin_edit(&mut app, "e");
+        assert_eq!(
+            live_rows(&app),
+            ["● 2 tool calls  Ran 2", "○ Edited  src/a.rs"]
+        );
+        end(&mut app, "e", "edited", 0);
+        run_command(&mut app, "cargo test", 101);
+        begin(
+            &mut app,
+            "t",
+            "bash",
+            serde_json::json!({ "command": "sleep 9" }),
+        );
+        end(&mut app, "t", "command timed out after 5s", 1);
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            [
+                "● 2 tool calls  Ran 2",
+                "● Edited  src/a.rs",
+                "● Ran  exit code 101  cargo test",
+                "● Ran  failed  sleep 9",
+                "│ command timed out after 5s",
+            ]
+        );
+    }
+
+    /// Calls running at once count in the open run's row, which names the
+    /// newest of them and takes the same room from the first call to the last.
+    #[tokio::test]
+    async fn quiet_folds_running_calls_into_the_open_run() {
+        let mut app = mk_turn(Verbosity::Quiet);
+        let command = |command: &str| serde_json::json!({ "command": command });
+        let height = |app: &App| app.live_lines_capped(80, usize::MAX).len();
+        begin(&mut app, "a", "bash", command("make a"));
+        assert_eq!(live_rows(&app), ["○ Ran  make a"]);
+        let open = height(&app);
+
+        begin(&mut app, "b", "bash", command("make b"));
+        assert_eq!(live_rows(&app), ["○ 2 tool calls  make b"]);
+        assert_eq!(height(&app), open);
+        end(&mut app, "b", "exit code 0\nelapsed 1.0s\n", 0);
+        assert_eq!(live_rows(&app), ["○ 2 tool calls  make a"]);
+        assert_eq!(height(&app), open);
+        app.on_core_event(ev(
+            "s",
+            EventMsg::WebSearchCall {
+                item_id: "w".into(),
+                status: "searching".into(),
+                action: Some(serde_json::json!({"type": "search", "query": "fugu"})),
+                output_index: 0,
+            },
+        ));
+        assert_eq!(live_rows(&app), ["○ 3 tool calls  fugu"]);
+        assert_eq!(height(&app), open);
+        // A failed search is a failure like any other.
+        app.on_core_event(ev(
+            "s",
+            EventMsg::WebSearchCall {
+                item_id: "w".into(),
+                status: "failed".into(),
+                action: None,
+                output_index: 0,
+            },
+        ));
+        assert_eq!(
+            live_rows(&app),
+            ["○ 2 tool calls  make a", "● Web search  failed  fugu"]
+        );
+        // One that fails leaves the run, which prints ahead of it.
+        end(&mut app, "a", "exit code 2\nelapsed 1.0s\n", 2);
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            ["● Ran  make b", "● Ran  exit code 2  make a"]
+        );
+    }
+
+    /// A new level applies to what is not printed yet, a held run included,
+    /// and neither loses nor repeats a call.
+    #[tokio::test]
+    async fn a_new_level_applies_to_the_held_run() {
+        let _env = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("SAKANA_HOME", home.path());
+        let mut app = mk_turn(Verbosity::Quiet);
+        run_command(&mut app, "one", 0);
+        run_command(&mut app, "two", 0);
+        assert!(app.take_unflushed_lines(80).is_empty());
+        app.run_slash("verbosity", "normal");
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            [
+                "● Ran  one",
+                "│ first",
+                "│ last",
+                "● Ran  two",
+                "│ first",
+                "│ last",
+                "· Verbosity → normal",
+            ]
+        );
+
+        // The printed ones are the terminal's: the next run starts after them.
+        app.run_slash("verbosity", "");
+        app.on_term_event(k(crossterm::event::KeyCode::Down));
+        app.on_term_event(k(crossterm::event::KeyCode::Enter));
+        run_command(&mut app, "three", 0);
+        assert_eq!(live_rows(&app), ["● Ran  three"]);
+        app.on_core_event(ev("s", EventMsg::TurnComplete));
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            ["· Verbosity → quiet", "● Ran  three"]
+        );
     }
 }

@@ -21,6 +21,7 @@ Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop A
    - [Installation & Authentication](#installation--authentication)
    - [Starting & Resuming Sessions](#starting--resuming-sessions)
    - [Slash Commands](#slash-commands)
+   - [Tool Call Verbosity](#tool-call-verbosity)
    - [CLI Keyboard Shortcuts](#cli-keyboard-shortcuts)
    - [Permission Modes & Sandboxing](#permission-modes--sandboxing)
 3. [Headless & Scripting (`sakana exec` / `-p`)](#3-headless--scripting-sakana-exec---p)
@@ -159,6 +160,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/usage` | Show plan usage percentages and window/weekly reset times |
 | `/model [name]` | Open the interactive model + reasoning effort picker (or switch directly) |
 | `/effort [level]` | Switch reasoning effort (`high`, `xhigh`) |
+| `/verbosity [level]` | Choose [how much of the tool calls](#tool-call-verbosity) the chat shows (`normal`, `quiet`) |
 | `/compact` | Compact conversation history to free up context window space |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the current prompt draft in `$VISUAL` or `$EDITOR` |
@@ -169,6 +171,20 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `/login` | Sign in and store an API key |
 | `/logout` | Sign out and remove the stored API key |
 | `/exit` (alias: `/quit`) | Quit Sakana Code |
+
+### Tool Call Verbosity
+
+`/verbosity` sets how much of each tool call the chat shows. It works while a response is running, and later sessions keep the choice.
+
+| Level | Successful calls | Failed calls |
+| --- | --- | --- |
+| `normal` (default) | One row, with an edit's diff or the last lines of the output | One row, with the last lines of the error |
+| `quiet` | Calls in a row share one row, such as `5 tool calls  Read 2, Ran 3`; an edit keeps its own row | One row with the exit code; a failure without one keeps its error |
+
+- At every level, a run of only file reads shares one row with the file names and a line count.
+- `Ctrl+O` shows every tool call in full at any level. It does not list the provider's web searches, so a search that shares a row in `quiet` does not show its query.
+- A call counts as failed when it reports a non-zero exit code. `cargo test | tail` exits with `0` even when a test fails, so `quiet` shows it as successful.
+- Rows already printed do not change until the terminal's width does, which prints the chat again.
 
 ### CLI Keyboard Shortcuts
 

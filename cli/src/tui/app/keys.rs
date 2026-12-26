@@ -353,23 +353,27 @@ impl App {
     }
 
     /// Keys while the modal is open: Esc/Ctrl+C closes it; a read-only
-    /// panel scrolls with the arrows and Enter closes it too, while the
-    /// `/model` picker browses with them and Enter advances (model → effort
-    /// → apply). Everything else is swallowed so no keystroke leaks into the
-    /// composer underneath.
+    /// panel scrolls with the arrows and Enter closes it too, while a picker
+    /// browses with them and Enter advances (`/model`: model → effort →
+    /// apply) or applies (`/verbosity`). Everything else is swallowed so no
+    /// keystroke leaks into the composer underneath.
     fn on_modal_key(&mut self, code: KeyCode, ctrl: bool) {
         let Some(modal) = self.modal.as_mut() else {
             return;
         };
         let mut close = false;
         let mut pick = None;
+        let mut level = None;
         match (&mut modal.panel, code) {
             (_, KeyCode::Esc) => close = true,
             (_, KeyCode::Char('c')) if ctrl => close = true,
             (Panel::Model(picker), KeyCode::Up) => picker.move_sel(-1),
             (Panel::Model(picker), KeyCode::Down) => picker.move_sel(1),
             (Panel::Model(picker), KeyCode::Enter) => pick = picker.advance(),
-            (Panel::Model(_), _) => {}
+            (Panel::Verbosity(picker), KeyCode::Up) => picker.move_sel(-1),
+            (Panel::Verbosity(picker), KeyCode::Down) => picker.move_sel(1),
+            (Panel::Verbosity(picker), KeyCode::Enter) => level = Some(picker.pick()),
+            (Panel::Model(_) | Panel::Verbosity(_), _) => {}
             (_, KeyCode::Enter) => close = true,
             (_, KeyCode::Up) => modal.scroll(-1),
             (_, KeyCode::Down) => modal.scroll(1),
@@ -377,11 +381,14 @@ impl App {
             (_, KeyCode::PageDown) => modal.scroll(10),
             _ => {}
         }
-        if close || pick.is_some() {
+        if close || pick.is_some() || level.is_some() {
             self.modal = None;
         }
         if let Some((model, effort)) = pick {
             self.apply_model_pick(model, effort);
+        }
+        if let Some(level) = level {
+            self.apply_verbosity(level);
         }
     }
 
@@ -439,6 +446,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::ui;
+    use super::super::super::verbosity::Verbosity;
     use super::super::modal::{Modal, Panel};
     use super::super::slash;
     use super::super::test_support::*;
@@ -1427,6 +1436,97 @@ mod tests {
         assert_eq!(app.effort.as_deref(), Some(last));
         assert_eq!(app.take_request(), None);
         assert!(last_note(&app).contains("doesn't take reasoning effort default"));
+    }
+
+    // ── /verbosity ───────────────────────────────────────────────────────
+
+    /// `/verbosity` opens on the current level, mid-turn too; one Enter
+    /// applies the selected one and saves it. An unchanged pick is silent.
+    #[tokio::test]
+    async fn slash_verbosity_picks_a_level_while_a_turn_runs() {
+        use sakanacode_core::protocol::EventMsg;
+
+        let _env = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("SAKANA_HOME", home.path());
+        let mut app = mk();
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        app.composer.set("/verbosity".to_string());
+        app.submit();
+        let rows: Vec<String> = app
+            .modal
+            .as_ref()
+            .expect("picker opened")
+            .lines(80, 20)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(rows[0].starts_with("─ Verbosity ─"), "{rows:#?}");
+        assert!(rows[2].contains(ui::MARKER) && rows[2].contains("normal"));
+        assert_eq!(
+            rows.last().unwrap(),
+            "  ↑↓ browse · enter apply · esc cancel"
+        );
+
+        let blocks = app.transcript.blocks().len();
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(app.transcript.blocks().len(), blocks, "nothing changed");
+        assert_eq!(crate::prefs::load().verbosity, None);
+
+        // Up from the first level wraps to the last.
+        app.run_slash("verbosity", "");
+        app.on_term_event(k(KeyCode::Up));
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(*app.transcript.verbosity(), Verbosity::Quiet);
+        assert_eq!(app.take_request(), None, "the session goes on");
+        assert!(app.op.is_active());
+        assert!(matches!(
+            app.transcript.blocks().last(),
+            Some(Block::Raw(note)) if note == "· Verbosity → quiet"
+        ));
+        assert_eq!(crate::prefs::load().verbosity.as_deref(), Some("quiet"));
+
+        // It opens on that level now, so Enter keeps it.
+        app.run_slash("verbosity", "");
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(*app.transcript.verbosity(), Verbosity::Quiet);
+    }
+
+    /// `/verbosity <level>` applies without a picker, in any letter case; an
+    /// unknown level, or the current one, changes nothing and says so.
+    #[tokio::test]
+    async fn slash_verbosity_with_a_level_applies_it_directly() {
+        let _env = env_guard();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("SAKANA_HOME", home.path());
+        let mut app = mk();
+        let last_note = |app: &App| match app.transcript.blocks().last() {
+            Some(Block::Raw(text)) => text.clone(),
+            _ => String::new(),
+        };
+
+        app.run_slash("verbosity", "Quiet");
+        assert!(app.modal.is_none());
+        assert_eq!(*app.transcript.verbosity(), Verbosity::Quiet);
+        assert_eq!(last_note(&app), "· Verbosity → quiet");
+
+        app.run_slash("verbosity", "quiet");
+        assert_eq!(last_note(&app), "· Verbosity is already quiet");
+        app.run_slash("verbosity", "loud");
+        assert_eq!(
+            last_note(&app),
+            "· No verbosity level loud — try normal, quiet"
+        );
+        assert_eq!(*app.transcript.verbosity(), Verbosity::Quiet);
+
+        // The next launch starts there; a level it does not know is normal.
+        let saved = crate::prefs::load().verbosity;
+        let mut next = mk();
+        next.restore_verbosity(saved.as_deref());
+        assert_eq!(*next.transcript.verbosity(), Verbosity::Quiet);
+        next.restore_verbosity(Some("loud"));
+        assert_eq!(*next.transcript.verbosity(), Verbosity::Normal);
     }
 
     // ── /resume ──────────────────────────────────────────────────────────

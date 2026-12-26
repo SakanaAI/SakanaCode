@@ -325,6 +325,10 @@ All configuration sections are organized under `[runtime.<section>]` tables. Sav
 | `[runtime.middleware_activation]` | `enabled` | boolean | `true` | Project | Master switch for all middleware in the workspace. Setting `enabled = false` stops all middleware from executing in this project. |
 | `[runtime.middleware_activation.modules]` | `"<module-id>"` | boolean | `true` (opt-out) | Project | Per-module middleware activation in the project. Projects are opt-out: any omitted module remains enabled. Set to `false` to disable a specific middleware for this project. |
 
+### Optional persona and persistent-memory plugin
+
+The repository includes a standalone user middleware at [`plugins/persona_memory`](../plugins/persona_memory/README.md). After building and installing it, `/persona`, `/remember`, and `/forget` manage project context in `<workspace>/PERSONA.md`; the user's shared profile is read from `~/.sakana/persona.md` and edited with the included `persona-memory-manage` helper. The module does not automatically learn from conversations, and project-file edits still use the current workspace permissions. Saved content is included in model requests, so do not store secrets or sensitive personal data. See the plugin README for build and install steps.
+
 ### Example Configurations
 
 #### Global Configuration (`~/.sakana/config.toml`)

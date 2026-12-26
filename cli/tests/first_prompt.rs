@@ -6,8 +6,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::path::Path;
-use std::process::{Child, Command};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::ptr::{from_mut, null_mut};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
@@ -16,66 +16,130 @@ const WAIT: Duration = Duration::from_secs(30);
 
 #[test]
 fn a_first_prompt_waits_for_sign_in_and_is_sent_once() {
-    let home = tempfile::tempdir().unwrap();
-    let (url, requests) = model_server();
-    let (mut sakana, mut terminal, screen) = start("fix the tests", home.path(), &url, None);
+    let mut sakana = start(&["-i", "fix the tests"], |command| {
+        command.env_remove("SAKANA_API_KEY")
+    });
 
     // A step at a time: keys that arrive all at once are taken for a paste.
-    wait_for(&screen, "Paste an API key");
-    terminal.write_all(b"2\r").unwrap();
-    wait_for(&screen, "Paste your API key");
-    assert!(requests.try_recv().is_err(), "sent before the sign-in");
-    terminal.write_all(b"test-key\r").unwrap();
-    let request = requests.recv_timeout(WAIT).expect("the first prompt");
+    sakana.wait_for("Paste an API key");
+    sakana.terminal.write_all(b"2\r").unwrap();
+    sakana.wait_for("Paste your API key");
+    assert!(sakana.requests.try_recv().is_err(), "sent before sign-in");
+    sakana.terminal.write_all(b"test-key\r").unwrap();
+    let request = sakana.requests.recv_timeout(WAIT).expect("a request");
     assert!(request.contains("fix the tests"), "{request}");
-    let second = requests.recv_timeout(Duration::from_secs(1));
+    sakana.wait_for("Done.");
+    let second = sakana.requests.recv_timeout(Duration::from_secs(1));
     assert!(second.is_err(), "sent again: {second:?}");
-    sakana.kill().unwrap();
-    sakana.wait().unwrap();
 }
 
 #[test]
 fn a_blank_first_prompt_leaves_the_composer_empty() {
-    let home = tempfile::tempdir().unwrap();
-    let (url, requests) = model_server();
-    let (mut sakana, mut terminal, screen) = start("  ", home.path(), &url, Some("test-key"));
+    let mut sakana = start(&["-i", "  "], |command| command);
 
-    wait_for(&screen, "Ask Sakana Code");
+    sakana.wait_for("Ask Sakana Code");
     // Ctrl+D quits only while the composer is empty.
-    terminal.write_all(b"\x04").unwrap();
-    let deadline = Instant::now() + WAIT;
-    while sakana.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the composer is not empty");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(requests.try_recv().is_err(), "a blank prompt was sent");
+    sakana.terminal.write_all(b"\x04").unwrap();
+    assert_eq!(sakana.exit_code(), Some(0));
+    assert!(sakana.requests.try_recv().is_err(), "sent a blank prompt");
 }
 
-/// Run `sakana -i prompt` in a new pseudo-terminal, signed in when there is a
-/// `key`. Returns it with our end of the terminal and what it prints.
-fn start(
-    prompt: &str,
-    home: &Path,
-    url: &str,
-    key: Option<&str>,
-) -> (Child, File, Receiver<String>) {
+#[test]
+fn a_redirected_stdin_or_stdout_is_refused() {
+    let redirects: [fn(&mut Command) -> &mut Command; 2] = [
+        |command| command.stdin(Stdio::null()),
+        |command| command.stdout(Stdio::null()),
+    ];
+    for redirect in redirects {
+        let mut sakana = start(&["-i", "fix the tests"], redirect);
+        sakana.wait_for("`-i` needs a terminal");
+        assert_eq!(sakana.exit_code(), Some(1));
+        assert!(sakana.requests.try_recv().is_err(), "sent the prompt");
+    }
+}
+
+#[test]
+fn a_first_prompt_with_a_subcommand_is_refused() {
+    let mut sakana = start(&["-i", "fix the tests", "resume"], |command| command);
+    sakana.wait_for("cannot be combined with a subcommand");
+    assert_eq!(sakana.exit_code(), Some(2));
+}
+
+/// The CLI in a terminal and a home of its own, killed when dropped.
+struct Sakana {
+    process: Child,
+    terminal: File,
+    /// What it prints, in pieces.
+    screen: Receiver<String>,
+    /// The body of each model request it makes.
+    requests: Receiver<String>,
+    _home: tempfile::TempDir,
+}
+
+impl Drop for Sakana {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Sakana {
+    /// Block until `text` has been printed since the last wait.
+    fn wait_for(&self, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = String::new();
+        while !seen.contains(text) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "{text:?} was not printed in time");
+            seen += &self.screen.recv_timeout(left).expect(text);
+        }
+    }
+
+    /// Wait for it to exit by itself.
+    fn exit_code(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(Instant::now() < deadline, "still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Run `sakana` with `args`, signed in unless `adjust` changes that.
+fn start(args: &[&str], adjust: impl FnOnce(&mut Command) -> &mut Command) -> Sakana {
+    let home = tempfile::tempdir().unwrap();
+    let (url, requests) = model_server();
     let (terminal, tty) = open_pty();
-    let sakana = Command::new(env!("CARGO_BIN_EXE_sakana"))
-        .args(["-i", prompt])
-        .current_dir(home)
-        .env("HOME", home)
-        .env("SAKANA_HOME", home.join("state"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sakana"));
+    command
+        .args(args)
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("SAKANA_HOME", home.path().join("state"))
+        .env("SAKANA_API_KEY", "test-key")
         .env("SAKANA_BASE_URL", url)
         .env("SAKANA_DISABLE_AUTOUPDATE", "1")
         .env("SAKANA_THEME", "dark")
         .env("NO_PROXY", "127.0.0.1")
-        .env_remove("SAKANA_API_KEY")
-        .envs(key.map(|key| ("SAKANA_API_KEY", key)))
         .stdin(tty.try_clone().unwrap())
         .stdout(tty.try_clone().unwrap())
-        .stderr(tty)
-        .spawn()
-        .unwrap();
+        .stderr(tty);
+    adjust(&mut command);
+    // Its own controlling terminal, or it takes the size of the one the tests
+    // run in. Set through stderr, which no test redirects.
+    // SAFETY: both calls are async-signal-safe and touch no memory of ours.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(2, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let process = command.spawn().unwrap();
 
     // Read to the end, whatever the test waits for: a full buffer stops the UI.
     let (screen_tx, screen) = channel();
@@ -86,14 +150,12 @@ fn start(
             let _ = screen_tx.send(String::from_utf8_lossy(&chunk[..n]).into_owned());
         }
     });
-    (sakana, terminal, screen)
-}
-
-/// Block until `text` has been printed since the last wait.
-fn wait_for(screen: &Receiver<String>, text: &str) {
-    let mut seen = String::new();
-    while !seen.contains(text) {
-        seen += &screen.recv_timeout(WAIT).expect(text);
+    Sakana {
+        process,
+        terminal,
+        screen,
+        requests,
+        _home: home,
     }
 }
 

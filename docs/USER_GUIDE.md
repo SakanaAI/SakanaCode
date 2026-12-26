@@ -147,6 +147,8 @@ sakana resume "auth refactor" # Reopen a session by its /rename title or short s
 sakana resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
 ```
 
+With `-i`, a command from a skill or other middleware may not be ready yet and is then reported as unknown; if so, enter it again in the session.
+
 Sessions created in a project directory store their transcripts under that project (`<project>/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
 
 ### Slash Commands

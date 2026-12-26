@@ -8,7 +8,7 @@
 //! means registration never instantiates the module and the specs stay
 //! host-validated declarative data.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +18,7 @@ use super::sidecar_host;
 use anyhow::{bail, Context};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Store, StoreLimits};
 use wasmtime_wasi::{WasiCtxView, WasiView};
@@ -83,7 +84,28 @@ pub struct WasmToolAuth {
     pub disconnect_tool: Option<String>,
     #[serde(default)]
     pub status_tool: Option<String>,
+    /// Values the person supplies when connecting, e.g. their own OAuth client.
+    #[serde(default)]
+    pub inputs: Vec<WasmToolAuthInput>,
 }
+
+/// One `[[auth.inputs]]` table: a form field a frontend renders before
+/// connecting. The host passes the value to `connect_tool` as the argument
+/// named `key`; only the module knows what it means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WasmToolAuthInput {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    /// Masked in the form.
+    #[serde(default)]
+    pub secret: bool,
+}
+
+/// Connect arguments the host fills itself; no input may claim them.
+const HOST_CONNECT_ARGS: [&str; 3] = ["services", "scopes", "mode"];
 
 /// The `[[sidecar]]` table: a native helper this module drives through the
 /// `sakanacode:tool/sidecar` imports. Declaring it is what enables those imports.
@@ -319,15 +341,32 @@ impl WasmToolManifest {
             .collect()
     }
 
-    /// The tool implementing `action` for the first provider that declares
-    /// one, with the provider it belongs to.
-    pub fn auth_action_tool(&self, action: AuthAction) -> Option<(&str, &str)> {
-        self.auth.iter().find_map(|auth| {
-            action
-                .tool_of(auth)
-                .as_deref()
-                .map(|tool| (auth.provider.as_str(), tool))
-        })
+    /// The first `[[auth]]` entry with a tool for `action`, and that tool.
+    pub fn auth_action_tool(&self, action: AuthAction) -> Option<(&WasmToolAuth, &str)> {
+        self.auth
+            .iter()
+            .find_map(|auth| action.tool_of(auth).as_deref().map(|tool| (auth, tool)))
+    }
+
+    /// Each input key names one connect argument the host does not fill.
+    fn validate_auth_inputs(&self) -> Result<(), ManifestError> {
+        for auth in &self.auth {
+            let mut keys = BTreeSet::new();
+            for input in &auth.inputs {
+                if input.key.is_empty()
+                    || HOST_CONNECT_ARGS.contains(&input.key.as_str())
+                    || !keys.insert(input.key.as_str())
+                {
+                    return Err(ManifestError::InvalidToolDef {
+                        reason: format!(
+                            "manifest [[auth.inputs]] key {:?} is empty, duplicated, or reserved",
+                            input.key
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// At most one helper, named by a bare file name the host resolves in its
@@ -483,6 +522,7 @@ impl WasmManifest for WasmToolManifest {
             }
         }
 
+        self.validate_auth_inputs()?;
         self.validate_sidecar()?;
 
         Ok(())
@@ -1154,6 +1194,37 @@ fn connect_request(
     }
 }
 
+/// The connect tool's arguments: the person's values for the inputs `auth`
+/// declares, then the host's own keys. Undeclared input is dropped, so a form
+/// can never widen `scopes`. Values are new credentials, possibly a client
+/// that holds none of the recorded grant, so they ask for every enabled scope.
+fn connect_args(
+    manifest: &WasmToolManifest,
+    auth: &WasmToolAuth,
+    enabled: &BTreeSet<String>,
+    granted: &BTreeSet<String>,
+    input: &BTreeMap<String, String>,
+) -> serde_json::Value {
+    let (mode, mut scopes) = connect_request(manifest, enabled, granted);
+    let mut args: serde_json::Map<String, serde_json::Value> = auth
+        .inputs
+        .iter()
+        .filter_map(|declared| {
+            Some((
+                declared.key.clone(),
+                input.get(&declared.key)?.as_str().into(),
+            ))
+        })
+        .collect();
+    if !args.is_empty() {
+        scopes = manifest.active_scopes(enabled);
+    }
+    args.insert("services".to_owned(), serde_json::json!(enabled));
+    args.insert("scopes".to_owned(), scopes.into());
+    args.insert("mode".to_owned(), mode.into());
+    args.into()
+}
+
 /// What an auth tool reported, parsed from its output.
 ///
 /// The structured form is a JSON object with any of `connected` (bool),
@@ -1272,27 +1343,26 @@ pub fn run_host_tool(
 /// what access is requested and the module owns only the protocol. The
 /// grants record prefers what the module *reports* as granted (the provider
 /// may grant less than asked) and falls back to the enabled set for modules
-/// that report nothing.
+/// that report nothing. `input` holds the person's values for the connecting
+/// entry's `[[auth.inputs]]`; only Connect reads it.
 ///
 /// # Errors
 /// When the module is unknown, declares no tool for `action`, traps, or
 /// reports failure (the failure detail becomes the error).
-pub fn run_auth_action(module_id: &str, action: AuthAction) -> anyhow::Result<AuthReport> {
+pub fn run_auth_action(
+    module_id: &str,
+    action: AuthAction,
+    input: &BTreeMap<String, String>,
+) -> anyhow::Result<AuthReport> {
     let module = load_tool_module_by_id(module_id)?;
-    let (_, tool) = module
+    let (auth, tool) = module
         .manifest
         .auth_action_tool(action)
         .with_context(|| format!("module {module_id:?} declares no tool for {action:?}"))?;
     let enabled = enabled_services(&module.manifest);
     let args = if action == AuthAction::Connect {
         let granted = granted_services(&module.manifest);
-        let (mode, scopes) = connect_request(&module.manifest, &enabled, &granted);
-        serde_json::json!({
-            "services": enabled.iter().collect::<Vec<_>>(),
-            "scopes": scopes,
-            "mode": mode,
-        })
-        .to_string()
+        connect_args(&module.manifest, auth, &enabled, &granted, input).to_string()
     } else {
         "{}".to_owned()
     };
@@ -1907,6 +1977,117 @@ default_enabled = false
                 vec!["scope/docs".to_owned(), "scope/drive".to_owned()]
             )
         );
+    }
+
+    const AUTH_INPUTS: &str = r#"
+[[auth.inputs]]
+key = "client_id"
+label = "Client ID"
+
+[[auth.inputs]]
+key = "client_secret"
+label = "Client secret"
+secret = true
+"#;
+
+    /// Declared inputs reach the connect tool; anything else is dropped.
+    #[test]
+    fn connect_passes_only_declared_inputs() {
+        let manifest =
+            WasmToolManifest::from_toml_str(&format!("{VALID}{SERVICES}{AUTH_BLOCK}{AUTH_INPUTS}"))
+                .unwrap();
+        assert!(manifest.auth[0].inputs[1].secret);
+        let input = BTreeMap::from([
+            ("client_id".to_owned(), "id".to_owned()),
+            ("scopes".to_owned(), "scope/everything".to_owned()),
+            ("undeclared".to_owned(), "x".to_owned()),
+        ]);
+        assert_eq!(
+            connect_args(
+                &manifest,
+                &manifest.auth[0],
+                &set(&["drive"]),
+                &BTreeSet::new(),
+                &input
+            ),
+            serde_json::json!({
+                "client_id": "id",
+                "services": ["drive"],
+                "scopes": ["scope/drive"],
+                "mode": "append",
+            })
+        );
+    }
+
+    /// Only the connecting entry's inputs reach its connect tool.
+    #[test]
+    fn connect_takes_inputs_of_the_connecting_entry_only() {
+        let manifest = WasmToolManifest::from_toml_str(&format!(
+            r#"{VALID}
+[[auth]]
+provider = "first"
+kind = "oauth2"
+connect_tool = "get_weather"
+{AUTH_INPUTS}
+[[auth]]
+provider = "second"
+kind = "api_key"
+connect_tool = "get_weather_condition"
+
+[[auth.inputs]]
+key = "api_key"
+label = "API key"
+"#
+        ))
+        .unwrap();
+        let (auth, tool) = manifest.auth_action_tool(AuthAction::Connect).unwrap();
+        assert_eq!((auth.provider.as_str(), tool), ("first", "get_weather"));
+        let input = BTreeMap::from([
+            ("client_id".to_owned(), "id".to_owned()),
+            ("api_key".to_owned(), "key".to_owned()),
+        ]);
+        let args = connect_args(&manifest, auth, &BTreeSet::new(), &BTreeSet::new(), &input);
+        assert_eq!(args["client_id"], "id");
+        assert!(args.get("api_key").is_none());
+    }
+
+    /// New credentials ask for every enabled scope, not only those missing
+    /// from the recorded grant; removal still replaces.
+    #[test]
+    fn connect_with_credentials_asks_for_every_enabled_scope() {
+        let manifest =
+            WasmToolManifest::from_toml_str(&format!("{VALID}{SERVICES}{AUTH_BLOCK}{AUTH_INPUTS}"))
+                .unwrap();
+        let auth = &manifest.auth[0];
+        let both = set(&["drive", "docs"]);
+        let drive = set(&["drive"]);
+        let input = BTreeMap::from([("client_id".to_owned(), "new".to_owned())]);
+        let none = BTreeMap::new();
+
+        let args = connect_args(&manifest, auth, &both, &drive, &none);
+        assert_eq!(args["scopes"], serde_json::json!(["scope/docs"]));
+        let args = connect_args(&manifest, auth, &both, &drive, &input);
+        assert_eq!(
+            args["scopes"],
+            serde_json::json!(["scope/docs", "scope/drive"])
+        );
+        assert_eq!(args["mode"], "append");
+        let args = connect_args(&manifest, auth, &drive, &both, &input);
+        assert_eq!(args["scopes"], serde_json::json!(["scope/drive"]));
+        assert_eq!(args["mode"], "replace");
+    }
+
+    #[test]
+    fn auth_inputs_with_empty_duplicate_or_reserved_keys_fail() {
+        for bad in [
+            AUTH_INPUTS.replace("client_secret", ""),
+            AUTH_INPUTS.replace("client_secret", "client_id"),
+            AUTH_INPUTS.replace("client_secret", "scopes"),
+        ] {
+            let err =
+                WasmToolManifest::from_toml_str(&format!("{VALID}{AUTH_BLOCK}{bad}")).unwrap_err();
+            assert!(err.to_string().contains("[[auth.inputs]]"), "{err:#}");
+        }
     }
 
     /// Structured JSON parses into facts; prose falls back to detail alone.

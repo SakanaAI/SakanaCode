@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use sakanacode_core::protocol::{Event, EventMsg, QueueMessageState};
 
+use super::chrome::cwd_label;
 use super::op::{Finish, Operation, TurnState};
 use super::{usage, App, Block, LiveTool};
 use crate::web_search::Search;
@@ -298,6 +299,8 @@ impl App {
                 if matches!(how, Finish::Aborted) {
                     self.commit(Block::Stopped("· Interrupted".to_string()));
                 }
+                // The turn may have switched branches.
+                self.cwd_label = cwd_label(&self.cwd);
             }
             // A settled compaction reports its outcome: the `Compacted`
             // notice already covers success, an error note is its own
@@ -1420,6 +1423,52 @@ mod tests {
             .blocks()
             .iter()
             .any(|b| matches!(b, Block::Stopped(t) if t.contains("· Interrupted"))));
+    }
+
+    // ── workspace label ──
+
+    fn tail_rows(app: &mut App) -> Vec<String> {
+        let (w, h) = (80, app.tail_height(80, u16::MAX));
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, w, h));
+        app.render_tail_into(&mut buf);
+        let row = |y| (0..w).map(|x| buf[(x, y)].symbol()).collect();
+        (0..h).map(row).collect()
+    }
+
+    #[tokio::test]
+    async fn the_label_follows_a_branch_switch_when_the_turn_ends() {
+        let endings = [
+            ev("t", EventMsg::TurnComplete),
+            ev("t", EventMsg::TurnAborted),
+            failed("t"),
+        ];
+        for ending in endings {
+            let root = tempfile::tempdir().unwrap();
+            let ws = root.path().join("proj");
+            std::fs::create_dir_all(ws.join(".git")).unwrap();
+            let switch_to = |branch: &str| {
+                let head = format!("ref: refs/heads/{branch}\n");
+                std::fs::write(ws.join(".git/HEAD"), head).unwrap();
+            };
+            let status_line = |app: &mut App| tail_rows(app).pop().unwrap();
+
+            switch_to("main");
+            let mut app = mk_in(ws.clone());
+            assert!(status_line(&mut app).contains(" proj (main) "));
+
+            app.on_core_event(ev("t", EventMsg::TurnStarted));
+            switch_to("feat/tui");
+            assert!(status_line(&mut app).contains(" proj (main) "));
+
+            app.on_core_event(ending);
+            assert!(status_line(&mut app).contains(" proj (feat/tui) "));
+
+            typ(&mut app, "/status");
+            app.on_term_event(k(KeyCode::Enter));
+            let panel = tail_rows(&mut app);
+            let workspace = panel.iter().find(|row| row.contains("Workspace"));
+            assert!(workspace.unwrap().contains(" proj (feat/tui) "));
+        }
     }
 
     // ── status report ──

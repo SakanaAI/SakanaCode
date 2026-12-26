@@ -10,6 +10,7 @@
 mod chrome;
 mod composer;
 mod events;
+mod git_branch;
 mod history_search;
 mod keys;
 mod modal;
@@ -411,6 +412,11 @@ impl App {
         &self.cwd
     }
 
+    /// The workspace's `dir (branch)` label, as the status line shows it.
+    pub fn workspace_label(&self) -> &str {
+        &self.cwd_label
+    }
+
     /// Show a resumed session: drop the current view and replay the
     /// transcript the core just reopened, so the conversation on screen is
     /// everything that was said in it.
@@ -503,8 +509,8 @@ fn resume_handle(store: &SessionStore, id: &str) -> String {
     }
 }
 
-/// `dir (branch)` for a workspace — the label the banner, the status line,
-/// and the session selector's title row all show.
+/// `dir (branch)` for a workspace with no [`App`] yet (see
+/// [`App::workspace_label`]).
 pub fn workspace_label(cwd: &std::path::Path) -> String {
     cwd_label(cwd)
 }

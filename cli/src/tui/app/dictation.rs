@@ -236,12 +236,16 @@ mod tests {
         format!("[runtime.voice]\nrecord = '''{record}'''\ntranscribe = '''{transcribe}'''\n")
     }
 
-    fn status_row(app: &mut App, width: u16) -> String {
+    fn tail_rows(app: &mut App, width: u16) -> Vec<String> {
         let height = app.tail_height(width, 40);
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         app.render_tail_into(&mut buf);
-        let cells = (0..width).map(|x| buf[(x, height - 1)].symbol());
-        cells.collect::<String>().trim_end().to_string()
+        let row = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        (0..height).map(|y| row(y).trim_end().to_string()).collect()
+    }
+
+    fn status_row(app: &mut App, width: u16) -> String {
+        tail_rows(app, width).pop().unwrap()
     }
 
     fn draft(app: &App) -> (&str, usize) {
@@ -440,6 +444,22 @@ mod tests {
         assert_eq!(s.app.take_request(), None);
         assert_eq!(s.app.mode(), mode);
         assert_eq!(next_submission_number(&s.app), sent + 1, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn the_slash_palette_is_closed_while_it_has_the_keys() {
+        let shows_palette = |rows: &[String]| rows.iter().any(|row| row.contains("/voice"));
+        let mut s = Session::hearing("hello");
+        typ(&mut s.app, "/vo");
+        assert!(shows_palette(&tail_rows(&mut s.app, 80)));
+
+        s.press(ctrl('t'));
+        let rows = tail_rows(&mut s.app, 80);
+        assert!(!shows_palette(&rows), "{rows:?}");
+        assert_eq!(s.app.overlay_height(80, 40), 0);
+
+        s.press(k(KeyCode::Esc));
+        assert!(shows_palette(&tail_rows(&mut s.app, 80)));
     }
 
     #[tokio::test]

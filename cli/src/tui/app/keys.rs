@@ -355,8 +355,8 @@ impl App {
     /// Keys while the modal is open: Esc/Ctrl+C closes it; a read-only
     /// panel scrolls with the arrows and Enter closes it too, while a picker
     /// browses with them and Enter advances (`/model`: model → effort →
-    /// apply) or applies (`/verbosity`). Everything else is swallowed so no keystroke leaks into the
-    /// composer underneath.
+    /// apply) or applies (`/verbosity`). Everything else is swallowed so no
+    /// keystroke leaks into the composer underneath.
     fn on_modal_key(&mut self, code: KeyCode, ctrl: bool) {
         let Some(modal) = self.modal.as_mut() else {
             return;
@@ -1506,25 +1506,25 @@ mod tests {
             _ => String::new(),
         };
 
-        app.run_slash("verbosity", "Brief");
+        app.run_slash("verbosity", "Quiet");
         assert!(app.modal.is_none());
-        assert_eq!(*app.transcript.verbosity(), Verbosity::Brief);
-        assert_eq!(last_note(&app), "· Verbosity → brief");
+        assert_eq!(*app.transcript.verbosity(), Verbosity::Quiet);
+        assert_eq!(last_note(&app), "· Verbosity → quiet");
 
-        app.run_slash("verbosity", "brief");
-        assert_eq!(last_note(&app), "· Verbosity is already brief");
+        app.run_slash("verbosity", "quiet");
+        assert_eq!(last_note(&app), "· Verbosity is already quiet");
         app.run_slash("verbosity", "loud");
         assert_eq!(
             last_note(&app),
-            "· No verbosity level loud — try normal, brief, quiet"
+            "· No verbosity level loud — try normal, quiet"
         );
-        assert_eq!(*app.transcript.verbosity(), Verbosity::Brief);
+        assert_eq!(*app.transcript.verbosity(), Verbosity::Quiet);
 
         // The next launch starts there; a level it does not know is normal.
         let saved = crate::prefs::load().verbosity;
         let mut next = mk();
         next.restore_verbosity(saved.as_deref());
-        assert_eq!(*next.transcript.verbosity(), Verbosity::Brief);
+        assert_eq!(*next.transcript.verbosity(), Verbosity::Quiet);
         next.restore_verbosity(Some("loud"));
         assert_eq!(*next.transcript.verbosity(), Verbosity::Normal);
     }

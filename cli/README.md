@@ -45,7 +45,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/usage` | Show plan usage percentages and when limits reset |
 | `/model [name]` | Switch the model and reasoning effort |
 | `/effort [level]` | Switch the reasoning effort (`high`, `xhigh`) |
-| `/verbosity [level]` | Choose how much of the tool calls the chat shows (`normal`, `brief`, `quiet`) |
+| `/verbosity [level]` | Choose how much of the tool calls the chat shows (`normal`, `quiet`) |
 | `/compact` | Compact the conversation to free up context |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the prompt in `$VISUAL` or `$EDITOR` |

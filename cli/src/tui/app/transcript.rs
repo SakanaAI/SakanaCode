@@ -266,7 +266,6 @@ fn row_input(tool: &str, args: &str, cwd: &Path) -> (String, bool) {
 fn settled_detail(tool: &str, output: &str, is_error: bool, verbosity: &Verbosity) -> Detail {
     match verbosity {
         Verbosity::Normal => Detail::Row,
-        Verbosity::Brief if is_error => Detail::Row,
         // Failing tests and greps are routine, so the exit code in the header
         // has to do. A failure without one is explained only by its text.
         Verbosity::Quiet
@@ -274,7 +273,7 @@ fn settled_detail(tool: &str, output: &str, is_error: bool, verbosity: &Verbosit
         {
             Detail::Row
         }
-        Verbosity::Brief | Verbosity::Quiet => Detail::Header,
+        Verbosity::Quiet => Detail::Header,
     }
 }
 
@@ -848,7 +847,7 @@ impl App {
             // A body would flash by and go once the call settles without it.
             let detail = match transcript.verbosity {
                 Verbosity::Normal => Detail::Row,
-                Verbosity::Brief | Verbosity::Quiet => Detail::Header,
+                Verbosity::Quiet => Detail::Header,
             };
             for lt in &turn.tools {
                 if folds && folds_when_quiet(&lt.tool) {
@@ -1746,28 +1745,6 @@ mod tests {
         rows(&lines[..lines.len() - 3])
     }
 
-    /// Brief leaves out what a call printed and an edit's diff, while the
-    /// call runs too, and keeps the text of a failure.
-    #[tokio::test]
-    async fn brief_shows_each_call_without_its_output() {
-        let mut app = mk_turn(Verbosity::Brief);
-        begin_edit(&mut app, "e");
-        assert_eq!(live_rows(&app), ["○ Edited  src/a.rs"]);
-        end(&mut app, "e", "edited", 0);
-        run_command(&mut app, "cargo build", 0);
-        run_command(&mut app, "cargo test", 101);
-        assert_eq!(
-            rows(&app.take_unflushed_lines(80)),
-            [
-                "● Edited  src/a.rs",
-                "● Ran  cargo build",
-                "● Ran  exit code 101  cargo test",
-                "│ first",
-                "│ last",
-            ]
-        );
-    }
-
     /// Quiet counts the calls between two replies on one row, and prints it
     /// once, when the run ends.
     #[tokio::test]
@@ -1923,10 +1900,18 @@ mod tests {
         run_command(&mut app, "one", 0);
         run_command(&mut app, "two", 0);
         assert!(app.take_unflushed_lines(80).is_empty());
-        app.run_slash("verbosity", "brief");
+        app.run_slash("verbosity", "normal");
         assert_eq!(
             rows(&app.take_unflushed_lines(80)),
-            ["● Ran  one", "● Ran  two", "· Verbosity → brief"]
+            [
+                "● Ran  one",
+                "│ first",
+                "│ last",
+                "● Ran  two",
+                "│ first",
+                "│ last",
+                "· Verbosity → normal",
+            ]
         );
 
         // The printed ones are the terminal's: the next run starts after them.

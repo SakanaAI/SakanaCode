@@ -150,9 +150,9 @@ mod tests {
         save_to(&path, "fugu", Some("high")).expect("save");
         assert_eq!(load_from(&path).verbosity.as_deref(), Some("quiet"));
 
-        save_verbosity_to(&path, "brief").expect("save");
+        save_verbosity_to(&path, "normal").expect("save");
         let prefs = load_from(&path);
-        assert_eq!(prefs.verbosity.as_deref(), Some("brief"));
+        assert_eq!(prefs.verbosity.as_deref(), Some("normal"));
         assert_eq!(prefs.model.as_deref(), Some("fugu"));
         assert_eq!(prefs.reasoning_effort.as_deref(), Some("high"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

@@ -195,20 +195,15 @@ async fn run_inner(
             stop_code = Some(stop_signals.recv().await);
             interrupter.interrupt();
             tokio::time::sleep(STOP_GRACE).await;
-        } => {
-            // Give up on the output, which may have no reader, but not on the
-            // turn. A slow middleware hook can delay the interrupt, and exiting
-            // before the turn is gone would leave its command running.
-            convo.shutdown().await;
-            130
-        }
+        } => 130,
     };
     if exit_code == 130 {
         exit_code = stop_code.unwrap_or(exit_code);
     }
 
-    // Drop the conversation explicitly (cascades core shutdown) before exit.
-    drop(convo);
+    // Exiting before the turn is gone could leave its command running. The
+    // cost is that a slow middleware hook can delay the exit.
+    convo.shutdown().await;
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

@@ -515,7 +515,11 @@ mod tests {
         typ(&mut app, "y");
         assert_eq!(composer_runs(&mut app, 40), [name("/deploy")]);
         typ(&mut app, " now");
-        assert!(app.palette_lines().is_empty(), "the argument closed it");
+        assert_eq!(
+            app.overlay_height(40, u16::MAX),
+            0,
+            "the argument closed it"
+        );
         let now = (" now".to_string(), ink, false);
         assert_eq!(composer_runs(&mut app, 40), [name("/deploy"), now]);
         // Split over rows of five columns, the whole name is marked.

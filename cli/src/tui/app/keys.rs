@@ -81,8 +81,11 @@ impl App {
             // Release/Repeat, which would double-fire every keystroke.
             CtEvent::Key(k) if k.kind == KeyEventKind::Press => self.on_key(control_key(k)),
             CtEvent::Key(_) => {}
-            // The modal and the tool view own the input while open.
-            CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
+            // The modal and the tool view own the input while open, and so
+            // does a dictation.
+            CtEvent::Paste(_)
+                if self.modal.is_some() || self.tool_view.is_some() || self.dictation.is_some() => {
+            }
             CtEvent::Paste(s) if self.history_search.is_some() => self.on_history_search_paste(&s),
             CtEvent::Paste(s) => {
                 // An edit like any other: it ends the history walk.
@@ -137,6 +140,14 @@ impl App {
             return;
         }
 
+        if self.swallow_claimed(&key) {
+            return;
+        }
+        if self.dictation.is_some() {
+            self.on_dictation_key(&key);
+            return;
+        }
+
         // Editing chords first; what is left below is the app's own keys.
         if let Some(edit) = Edit::from_key(&key) {
             self.edit(edit);
@@ -166,6 +177,9 @@ impl App {
             }
             KeyCode::Char('r') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_history_search()
+            }
+            KeyCode::Char('t') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.on_ctrl_t()
             }
             // While the slash palette is open, the arrow keys and Tab/Enter drive
             // the selection instead of the composer or a turn — unless a

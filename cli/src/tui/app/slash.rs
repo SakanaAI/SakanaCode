@@ -150,6 +150,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: edit,
     },
     SlashCmd {
+        name: "voice",
+        aliases: &[],
+        desc: "Dictate into the prompt",
+        needs_idle: false,
+        run: voice,
+    },
+    SlashCmd {
         name: "clear",
         aliases: &[],
         desc: "Clear the screen and start a new chat",
@@ -265,6 +272,10 @@ fn clear(app: &mut App, _args: &str) {
 /// TUI and opens it, seeded with `args`.
 fn edit(app: &mut App, args: &str) {
     app.request = Some(Request::Edit(args.to_string()));
+}
+
+fn voice(app: &mut App, _args: &str) {
+    app.start_dictation();
 }
 
 /// `/resume`: the session selector owns the screen, so `tui::run` runs it.

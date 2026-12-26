@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WidgetBlock, Borders, Paragraph, Widget};
 
 use super::super::{theme, ui};
+use super::dictation;
 use super::modes::mode_status;
 use super::slash;
 use super::App;
@@ -39,9 +40,10 @@ impl App {
 
     /// The slash palette's rows in a tail or terminal of `height` rows, `live`
     /// of them above it (none while it is closed, or while a history search
-    /// has the keys). A list that does not fit ends in the count of the rest.
+    /// or a dictation has the keys). A list that does not fit ends in the
+    /// count of the rest.
     fn palette_lines(&self, live: usize, height: u16) -> Vec<Line<'static>> {
-        if self.history_search.is_some() {
+        if self.history_search.is_some() || self.dictation.is_some() {
             return Vec::new();
         }
         let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
@@ -133,6 +135,11 @@ impl App {
         // An open search has the status line's row, and typing goes there.
         if let Some(search) = &self.history_search {
             return search.render_into(buf, chunks[3]);
+        }
+        // So has a dictation; the cursor stays where its text will go.
+        if let Some(current) = &self.dictation {
+            dictation::render_into(current, buf, chunks[3]);
+            return cursor;
         }
         self.render_status_into(buf, chunks[3]);
         cursor
@@ -232,8 +239,9 @@ impl App {
         };
         if composer.is_empty() {
             // The longest hint that fits beside the caret. Enter sends
-            // nothing during a history search, so none of them holds there.
-            let hint = if self.history_search.is_some() {
+            // nothing during a history search or a dictation, so none of them
+            // holds there.
+            let hint = if self.history_search.is_some() || self.dictation.is_some() {
                 ""
             } else if self.exit_armed {
                 "ctrl+c again to quit"

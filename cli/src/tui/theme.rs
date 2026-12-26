@@ -185,6 +185,8 @@ pub mod glyph {
     /// Something is weaker than asked for, and still runs.
     pub const WARN: &str = "▲";
     pub const FAIL: &str = "✗";
+    pub const MIC_ON: &str = "●";
+    pub const MIC_OFF: &str = "○";
     /// Soft separator (durations, metadata).
     pub const DOT: &str = "·";
     /// User-message gutter bar.

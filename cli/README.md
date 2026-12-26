@@ -48,6 +48,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/compact` | Compact the conversation to free up context |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the prompt in `$VISUAL` or `$EDITOR` |
+| `/voice` | Dictate into the prompt ([off until you set it up](../docs/USER_GUIDE.md#voice-input)) |
 | `/clear` | Clear the screen and start a new chat |
 | `/resume` | Reopen a past session in this workspace |
 | `/fork` | Continue in a copy of this session |
@@ -64,6 +65,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
 | `Up` / `Down` | Move across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
 | `Ctrl+R` | Search earlier prompts for the text you type (`Ctrl+R` again for an older match, `Enter` to edit it in the composer, `Esc` to go back to your draft) |
+| `Ctrl+T` | Start voice input, or finish it and insert the transcript (`Esc` cancels) |
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |

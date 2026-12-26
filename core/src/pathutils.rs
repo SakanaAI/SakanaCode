@@ -42,6 +42,22 @@ pub fn resolve_relative(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Find the top of the Git checkout that contains `cwd`.
+///
+/// This is the nearest directory, `cwd` included, that holds a `.git`
+/// directory or, in a linked worktree or submodule, a `.git` file.
+///
+/// # Returns
+///
+/// `None` outside a Git checkout, and when `cwd` is not a canonical path: its
+/// parents as spelled may then belong to another project. Always `None` on
+/// Windows, where a module cannot open the parents by their native paths.
+pub fn project_root(cwd: &Path) -> Option<&Path> {
+    let canonical = !cfg!(windows) && std::fs::canonicalize(cwd).is_ok_and(|path| path == cwd);
+    cwd.ancestors()
+        .find(|dir| canonical && dir.join(".git").exists())
+}
+
 /// Return whether `name` is one file name, not a path or traversal.
 ///
 /// A bare name has one normal component and no `/` or `\` on any platform.
@@ -449,6 +465,34 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn project_root_is_the_nearest_git_checkout() {
+        let (_dir, repo) = canonical_tempdir();
+        let app = repo.join("vendor/lib/app");
+        std::fs::create_dir_all(&app).unwrap();
+        assert_eq!(project_root(&app), None);
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        assert_eq!(project_root(&app), Some(repo.as_path()));
+        assert_eq!(project_root(&repo), Some(repo.as_path()));
+
+        // A submodule or linked worktree has a `.git` file.
+        let lib = repo.join("vendor/lib");
+        std::fs::write(lib.join(".git"), "gitdir: elsewhere").unwrap();
+        assert_eq!(project_root(&app), Some(lib.as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_does_not_belong_to_the_project_around_the_link() {
+        let (_dir, base) = canonical_tempdir();
+        std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        let link = base.join("repo/link");
+        std::os::unix::fs::symlink(base.join("other"), &link).unwrap();
+        assert_eq!(project_root(&link), None);
+    }
 
     /// Resolve a temporary directory to the path its filesystem walk starts from.
     ///

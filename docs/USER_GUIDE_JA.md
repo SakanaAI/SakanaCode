@@ -285,7 +285,7 @@ cat prompt.txt | sakana exec -
 | `~/.agents/skills/<name>/SKILL.md` | 他のエージェントとも共有できるユーザー共通スキル |
 | `<project>/.sakana/skills/<name>/SKILL.md` | プロジェクト個別スキル（同名のユーザースキルより優先） |
 | `<project>/.agents/skills/<name>/SKILL.md` | リポジトリで共有できるプロジェクト個別スキル |
-| `<project>/AGENTS.md` | エージェントのコンテキストに自動読み込みされるプロジェクト指示書 |
+| `<project>/AGENTS.md` | エージェントのコンテキストに自動読み込みされるプロジェクト指示書。macOS と Linux では、Git リポジトリの最上位までの親ディレクトリにあるものも読み込まれます |
 | `~/.sakana/custom.css` | デスクトップ GUI 用のカスタム CSS スタイルシート |
 | `~/.sakana/application-log.txt` | アプリケーションおよびランタイムの診断ログ |
 | `~/.sakana/cli-log.txt` | CLI の診断ログ（ログレコードとパニック時のバックトレース） |

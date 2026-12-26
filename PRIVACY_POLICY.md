@@ -84,7 +84,7 @@ default use inputs and outputs sent to the Sakana AI model API (including local
 file content or Google Drive content included in a model request) to train and
 improve its models, and human reviewers may review that content as described in
 those terms. You may opt out of training use in your Sakana AI account settings
-(accessible from Settings → General → **Data training** in the desktop app) as
+(accessible from Settings → General → **Model training** in the desktop app) as
 described in those terms; opting out does not reverse earlier use. If you
 configure the Sakana Code CLI to use another model provider, your requests are
 sent to that provider and are governed by its privacy practices.
@@ -126,7 +126,7 @@ under their own policies.
 ## 5. Your Choices
 
 You can delete conversations and projects in Sakana Code, manage your **Usage
-data** and **Data training** preferences in Settings → General in the desktop
+data** and **Model training** preferences in Settings → General in the desktop
 app, choose whether to include diagnostic information in support
 requests, and disconnect optional services in Sakana Code or through the
 service itself.

@@ -15,12 +15,15 @@ permissions:
 
 jobs:
   test:
+    name: install script (${{ matrix.name }})
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          - name: Linux
+            os: ubuntu-latest
             shells: sh dash bash
-          - os: macos-latest
+          - name: macOS
+            os: macos-latest
             shells: sh dash
     runs-on: ${{ matrix.os }}
     steps:

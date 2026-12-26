@@ -197,8 +197,9 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 
 Voice input turns speech into text in the composer. It is off until you set it up. Press `Ctrl+T` or run `/voice` to start, also while a response is running. The row under the composer shows `● Starting the recorder`, then `● Recording`. Speak when it says `Recording`. Before that, the recorder is still opening the microphone, and it does not record what you say. The `●` mark is on until Sakana Code has stopped `record`.
 
-- **`Ctrl+T`** finishes the recording. The transcript goes in at the cursor as text that you can edit. It is never sent for you, and `Ctrl+Z` takes it out again.
+- **`Ctrl+T`** finishes the recording. A second `Ctrl+T` within 0.75 seconds is ignored, so holding the key does not finish the recording. The transcript goes in at the cursor as text that you can edit. A space joins it to the text around the cursor, except next to Japanese or Chinese text. The transcript is never sent for you, and `Ctrl+Z` takes it out again.
 - **`Esc`** or **`Ctrl+C`** cancels the recording or the transcription. Your draft does not change, and a running response continues.
+- **Other keys** do nothing during the recording and the transcription. What you type is not kept.
 
 Sakana Code does not record or recognize speech itself. It runs two commands that you name in `~/.sakana/config.toml`. This example uses [SoX](https://sourceforge.net/projects/sox/) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp), and works offline once you have downloaded a Whisper model:
 
@@ -219,9 +220,9 @@ The commands follow these rules:
 - The row says `Recording` once `record` has written to the file. A recorder that writes the file only when it stops shows `Starting the recorder` the whole time.
 - A recording that you do not finish is discarded after 10 minutes, and nothing is transcribed. To make a recording end by itself and be transcribed, use the recorder's own option. For example, `trim 0 120` at the end of the `rec` command stops it after 2 minutes.
 - Sakana Code stops a command through its process group. A program that leaves the group keeps running and can keep the microphone open. Do not use GNU `timeout` without `--foreground`, `setsid`, or a shell with job control in `record`.
-- The stop is sent once. Prefer a `record` that is one program, like the `rec` command above. When `record` is a pipeline, a list of commands, or a script, the shell in between can miss the stop on rare occasions. The recorder is then stopped after the 3 seconds, a notice appears, and nothing is transcribed.
+- The stop is sent once. Prefer a `record` that is one program, like the `rec` command above. A shell between Sakana Code and the recorder can miss the stop on rare occasions, for example a script with its own `trap` that runs commands in a loop. The recorder is then stopped after the 3 seconds, a notice appears, and nothing is transcribed.
 - `transcribe` reads `$SAKANA_VOICE_FILE` and prints the text to stdout. Line breaks are joined.
-- If either command fails, Sakana Code shows the last line that the command wrote to stderr. If the command printed its usage after the error, Sakana Code shows the line before the usage.
+- If either command fails, Sakana Code shows the last line that the command wrote to stderr. If the command printed its usage after the error, Sakana Code shows the line before the usage. An error that `record` reports after the stop is not a failure if `record` has written the file. ffmpeg and arecord, for example, report the interrupt as an error.
 
 Only the user-level file can set these commands. A `[runtime.voice]` section in a project's `.sakana/config.toml` is ignored.
 

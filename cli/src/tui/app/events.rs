@@ -5,7 +5,7 @@ use std::time::Instant;
 use sakanacode_core::protocol::{Event, EventMsg, QueueMessageState};
 
 use super::op::{Finish, Operation, TurnState};
-use super::{usage, App, Block, LiveTool};
+use super::{slash, usage, App, Block, LiveTool};
 use crate::web_search::Search;
 
 /// The note for a failed turn, live or replayed: a usage limit says when it
@@ -185,7 +185,8 @@ impl App {
                     .position(|(id, _)| *id == client_message_id)
                 {
                     let (_, text) = self.steering.remove(i);
-                    self.commit(Block::User(text));
+                    let is_cmd = slash::command_range(&text, &self.ext_cmds).is_some();
+                    self.commit(Block::prompt(text, is_cmd));
                     // Its turn is accepted: busy from here, not from its
                     // `TurnStarted`.
                     if state == QueueMessageState::Submitted && !self.op.is_active() {
@@ -599,6 +600,33 @@ mod tests {
         assert!(matches!(app.transcript.blocks().last(), Some(Block::User(t)) if t == "second"));
         assert_eq!(app.steering.len(), 1, "third waits for its own outcome");
         assert_eq!(app.op.turn().unwrap().id, "next");
+    }
+
+    /// A command sent mid-turn waits its turn like any message, and lands as
+    /// the command it was sent as.
+    #[tokio::test]
+    async fn a_queued_command_lands_as_a_command() {
+        let mut app = mk();
+        app.set_ext_cmds(vec![ext_cmd("deploy")]);
+        for text in ["first", "/deploy now", "plain"] {
+            typ(&mut app, text);
+            app.on_term_event(k(KeyCode::Enter));
+        }
+        for _ in 0..2 {
+            let id = app.steering[0].0.clone();
+            app.on_core_event(ev(
+                "next",
+                EventMsg::QueueMessageState {
+                    client_message_id: id,
+                    state: QueueMessageState::Submitted,
+                },
+            ));
+        }
+        assert!(matches!(
+            app.transcript.blocks(),
+            [.., Block::Command(command), Block::User(plain)]
+                if command == "/deploy now" && plain == "plain"
+        ));
     }
 
     /// A relaunch resuming the session must not resend an id the core already

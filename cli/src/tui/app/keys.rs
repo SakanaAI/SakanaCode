@@ -327,7 +327,7 @@ impl App {
         }
         // The core does not echo user input back, so commit it immediately,
         // then submit and remember the id its events will carry.
-        self.commit(Block::User(text.clone()));
+        self.commit(Block::prompt(text.clone(), is_cmd));
         let sub_id = self.submitter.user_input_with_options(
             text,
             UserInputOptions {
@@ -1081,7 +1081,7 @@ mod tests {
         assert!(matches!(app.op, Operation::Turn(_)));
         assert!(matches!(
             app.transcript.blocks().last(),
-            Some(Block::User(text)) if text == "/deploy now"
+            Some(Block::Command(text)) if text == "/deploy now"
         ));
     }
 

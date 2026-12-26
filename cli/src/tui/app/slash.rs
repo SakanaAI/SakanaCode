@@ -12,10 +12,13 @@ mod logout;
 mod model;
 mod rename;
 
+use std::ops::Range;
+
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use sakanacode_core::middleware::ExtCmd;
 
-use super::super::ui;
+use super::super::{theme, ui};
 use super::modal::{Modal, Panel, StatusInfo};
 use super::{transcript, App, Block, Request};
 
@@ -76,6 +79,16 @@ impl PaletteCommand<'_> {
         match self {
             Self::Builtin(command) => command.summary(),
             Self::Middleware(command) => command.descriptions.get("").cloned().unwrap_or_default(),
+        }
+    }
+
+    /// The style of the name's palette row. A middleware command keeps its
+    /// color on the selected row too.
+    fn name_style(&self, selected: bool) -> Style {
+        let style = ui::name_style(selected);
+        match self {
+            Self::Builtin(_) => style,
+            Self::Middleware(_) => style.fg(theme::skill()),
         }
     }
 
@@ -315,6 +328,23 @@ pub(super) fn parse(line: &str) -> Option<(String, String)> {
     })
 }
 
+/// The `/name` that `text` begins with, as a byte range.
+///
+/// Leading whitespace is skipped, as it is when a prompt is submitted.
+pub(super) fn name_range(text: &str) -> Option<Range<usize>> {
+    let start = text.len() - text.trim_start().len();
+    let (name, _) = parse(&text[start..])?;
+    Some(start..start + 1 + name.len())
+}
+
+/// The `/name` that `text` begins with, when it is a registered middleware
+/// command.
+pub(super) fn command_range(text: &str, commands: &[ExtCmd]) -> Option<Range<usize>> {
+    let (name, _) = parse(text.trim_start())?;
+    extension_command(&name, commands)?;
+    name_range(text)
+}
+
 /// The command token being typed: the text after `/`, before any whitespace.
 ///
 /// Returns `None` when `buffer` is not a slash line. An empty token (a
@@ -362,7 +392,8 @@ pub(super) fn is_open(buffer: &str, ext_cmds: &[ExtCmd]) -> bool {
 /// Render the palette rows for `buffer`, highlighting the `selected` match.
 ///
 /// Returns one line per matching command, the selected row marked with the
-/// fish and the only bright, bold one. Empty when the buffer is
+/// fish and the only bold one. Middleware commands are named in the skill
+/// color, built-ins in ink or muted. Empty when the buffer is
 /// not an open palette. Frameless — the rows sit directly above the composer.
 pub(super) fn render(buffer: &str, selected: usize, ext_cmds: &[ExtCmd]) -> Vec<Line<'static>> {
     if !is_open(buffer, ext_cmds) {
@@ -382,14 +413,14 @@ pub(super) fn render(buffer: &str, selected: usize, ext_cmds: &[ExtCmd]) -> Vec<
         .enumerate()
         .map(|(i, c)| {
             // A name is one color, slash included — the brand's red is for
-            // the fish, not for words. The selected row is the marked, bold,
-            // bright one — it reads without color — and the rest sink a step.
+            // the fish, not for words. The selected row is the marked, bold
+            // one — it reads without color — and the rest sink a step.
             let selected = i == sel;
             Line::from(vec![
                 ui::marker(selected),
                 Span::styled(
                     format!("/{:<width$}", c.name(), width = name_w + 1),
-                    ui::name_style(selected),
+                    c.name_style(selected),
                 ),
                 Span::styled(format!("  {}", c.summary()), ui::desc_style(selected)),
             ])
@@ -566,6 +597,55 @@ mod tests {
     }
 
     #[test]
+    fn command_range_covers_a_registered_name_only() {
+        let commands = [middleware_command("deploy"), middleware_command("help")];
+        let found = |text: &str| command_range(text, &commands).map(|at| text[at].to_string());
+        assert_eq!(found("/deploy").as_deref(), Some("/deploy"));
+        assert_eq!(found("/deploy now\nplease").as_deref(), Some("/deploy"));
+        // What Enter would run is what counts: it ignores case and the
+        // whitespace around the prompt.
+        assert_eq!(found("/Deploy now").as_deref(), Some("/Deploy"));
+        assert_eq!(found(" \n/deploy now").as_deref(), Some("/deploy"));
+        for text in [
+            "/help me", // a built-in owns the name
+            "/dep",
+            "/deployed",
+            "/nope now",
+            "/deploy/now",
+            "run /deploy",
+            "/",
+            "",
+        ] {
+            assert_eq!(found(text), None, "{text:?}");
+        }
+    }
+
+    /// Every middleware command is named in the skill color, selected or
+    /// not. The selected one still carries the marker and the weight, and the
+    /// built-ins beside it keep their own colors.
+    #[test]
+    fn palette_names_middleware_commands_in_the_skill_color() {
+        use ratatui::style::Modifier;
+        let commands = [middleware_command("deploy"), middleware_command("lint")];
+        let name = |row: &Line| {
+            let name = &row.spans[1];
+            let bold = name.style.add_modifier.contains(Modifier::BOLD);
+            (name.content.trim_end().to_string(), name.style.fg, bold)
+        };
+        let deploy = COMMANDS.len();
+        let rows = render("/", deploy, &commands);
+        assert_eq!(rows.len(), COMMANDS.len() + 2);
+        assert!(rows[deploy].spans[0].content.contains(ui::MARKER));
+        let skill = Some(theme::skill());
+        assert_eq!(name(&rows[deploy]), ("/deploy".to_string(), skill, true));
+        assert_eq!(name(&rows[deploy + 1]), ("/lint".to_string(), skill, false));
+        for row in &rows[..deploy] {
+            let (text, fg, bold) = name(row);
+            assert_eq!((fg, bold), (Some(theme::muted()), false), "{text}");
+        }
+    }
+
+    #[test]
     fn render_marks_the_selected_row_and_selected_name_tracks_it() {
         // `/` lists all; row 1 is the second command.
         let rows = render("/", 1, &[]);
@@ -578,7 +658,6 @@ mod tests {
         );
         // Without color the selected row still stands out: its whole name,
         // slash included, is bold, and no other row's is.
-        use super::super::super::theme;
         use ratatui::style::Modifier;
         let bold_name = |row: &Line| row.spans[1].style.add_modifier.contains(Modifier::BOLD);
         assert!(rows

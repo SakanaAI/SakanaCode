@@ -5,7 +5,11 @@
 //! ([`App::on_core_event`]), so a resumed conversation reads like the one you
 //! left, by the same rules.
 
+use std::collections::HashSet;
+use std::path::Path;
+
 use sakanacode_core::protocol::{Event, EventMsg};
+use sakanacode_core::transcript::{self, Record};
 
 use super::op::Operation;
 use super::{App, Block};
@@ -33,11 +37,12 @@ impl App {
     ///   status. A live one is tracked by id until its details arrive.
     /// - There are no timings, so replayed cards show none.
     pub(super) fn replay_session(&mut self) -> usize {
-        let path = sakanacode_core::transcript::session_file_path(&self.cwd, &self.session_id);
+        let path = transcript::session_file_path(&self.cwd, &self.session_id);
         self.context_tokens = None;
-        let Ok(events) = sakanacode_core::transcript::history_events(&path) else {
+        let Ok(events) = transcript::history_events(&path) else {
             return 0;
         };
+        let commands = logged_commands(&path);
         let first = self.transcript.blocks().len();
         let event = |msg| Event {
             id: REPLAY.to_owned(),
@@ -47,8 +52,9 @@ impl App {
         for (_, msg) in events {
             match msg {
                 EventMsg::UserMessage(input) => {
-                    if !input.text().trim().is_empty() {
-                        self.commit(Block::User(input.text().to_owned()));
+                    let text = input.text();
+                    if !text.trim().is_empty() {
+                        self.commit(Block::prompt(text.to_owned(), commands.contains(text)));
                     }
                 }
                 EventMsg::WebSearchCall { status, action, .. } => {
@@ -76,6 +82,21 @@ impl App {
     }
 }
 
+/// The prompts in the log at `path` that were sent as registered commands.
+fn logged_commands(path: &Path) -> HashSet<String> {
+    // The replayed events do not say which prompts were commands. Nor can the
+    // session's own list: it is empty until its middleware has run, and the
+    // replay is in the terminal's scrollback by then.
+    let records = transcript::read_records(path).unwrap_or_default();
+    records
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Message { message, .. } if message.is_cmd => message.content,
+            _ => None,
+        })
+        .collect()
+}
+
 // ── tests ─────────────────────────────────────────────────────────────────
 // Drives the real reader over real on-disk transcripts and asserts on what
 // the view would SHOW.
@@ -87,10 +108,9 @@ impl App {
 // test rather than as a silent behaviour change.
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::mk_in;
+    use super::super::test_support::{in_skill_color, mk_in};
     use super::*;
     use crate::sessions::fixture::{calls, compaction, message, result, seed, token_usage};
-    use std::path::Path;
 
     /// An app that replayed session `id` of the workspace `cwd`.
     fn replayed(cwd: &Path, id: &str) -> App {
@@ -146,6 +166,32 @@ mod tests {
             }
             other => panic!("unexpected replay: {} blocks", other.len()),
         }
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// A command replays as the command it was sent as. The log says so: the
+    /// resumed session has no commands of its own yet, and a prompt that only
+    /// looks like one stays plain.
+    #[tokio::test]
+    async fn replay_marks_the_prompts_sent_as_commands() {
+        let command =
+            r#"{"type":"message","ts":1,"role":"user","content":"/deploy now","is_cmd":true}"#;
+        let (cwd, id) = seed(
+            "replay_command",
+            &[
+                message("user", "/nope now"),
+                command.to_string(),
+                message("assistant", "deployed"),
+            ],
+        );
+        let mut app = replayed(&cwd, &id);
+        assert!(app.ext_cmds.is_empty());
+        assert!(matches!(
+            shown(&app),
+            [Block::User(plain), Block::Command(command), Block::Assistant(_)]
+                if plain == "/nope now" && command == "/deploy now"
+        ));
+        assert_eq!(in_skill_color(&app.take_unflushed_lines(80)), ["/deploy"]);
         let _ = std::fs::remove_dir_all(&cwd);
     }
 

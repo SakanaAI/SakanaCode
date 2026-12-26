@@ -200,6 +200,26 @@ impl App {
         }
     }
 
+    /// The parts of the draft that read apart from the typed text, in text
+    /// order, each with its style: the registered command it begins with,
+    /// then its paste labels.
+    fn draft_marks(&self) -> Vec<(Range<usize>, Style)> {
+        let labels = self.composer.label_ranges();
+        let command = slash::command_range(&self.composer.text, &self.ext_cmds)
+            .filter(|name| labels.iter().all(|label| name.end <= label.start));
+        // The palette closes once an argument is typed, so from there the
+        // name alone says it is registered: by weight where there is no color.
+        let name = Style::default()
+            .fg(theme::skill())
+            .add_modifier(Modifier::BOLD);
+        let chip = Style::default().fg(theme::muted());
+        command
+            .into_iter()
+            .map(|part| (part, name))
+            .chain(labels.into_iter().map(|part| (part, chip)))
+            .collect()
+    }
+
     /// Paint the composer between its two rules; returns where the hardware
     /// cursor belongs (both surfaces place the REAL terminal cursor there).
     /// A history match paints in the draft's place, its hit underlined.
@@ -216,19 +236,15 @@ impl App {
         let caret = Span::styled("› ", Style::default().fg(theme::brand()));
         let ink = Style::default().fg(theme::ink());
         let found = self.history_match();
-        // The parts that read apart from the typed text: a match's hit, or
-        // the draft's paste labels, which show as chips.
-        let (composer, marks, mark) = match &found {
+        // The parts that read apart from the typed text, in text order: a
+        // match's hit, or the draft's registered command and its paste
+        // labels, which show as chips.
+        let (composer, marks) = match &found {
             Some((entry, hit)) => (
                 entry,
-                vec![hit.clone()],
-                ink.add_modifier(Modifier::UNDERLINED),
+                vec![(hit.clone(), ink.add_modifier(Modifier::UNDERLINED))],
             ),
-            None => (
-                &self.composer,
-                self.composer.label_ranges(),
-                Style::default().fg(theme::muted()),
-            ),
+            None => (&self.composer, self.draft_marks()),
         };
         if composer.is_empty() {
             // The longest hint that fits beside the caret. Enter sends
@@ -283,13 +299,13 @@ impl App {
                 let row = &rows[i];
                 let mut spans = vec![lead];
                 let mut at = row.start;
-                for part in marks
+                for (part, mark) in marks
                     .iter()
-                    .filter(|m| m.start < row.end && row.start < m.end)
+                    .filter(|(m, _)| m.start < row.end && row.start < m.end)
                 {
                     let (start, end) = (part.start.max(at), part.end.min(row.end));
                     spans.push(Span::styled(&composer.text[at..start], ink));
-                    spans.push(Span::styled(&composer.text[start..end], mark));
+                    spans.push(Span::styled(&composer.text[start..end], *mark));
                     at = end;
                 }
                 spans.push(Span::styled(&composer.text[at..row.end], ink));
@@ -382,6 +398,8 @@ fn git_branch(cwd: &Path) -> Option<String> {
 mod tests {
     use super::super::op::{CompactState, Operation, TurnState};
     use super::super::test_support::*;
+    use super::*;
+    use ratatui::style::Color;
 
     /// `tail_height` and `render_tail_into` agree: painting into a buffer of
     /// exactly that height lands the status line on the BOTTOM row. Drift
@@ -451,6 +469,99 @@ mod tests {
         assert_eq!(rows.len(), 8);
         assert_eq!(rows.iter().filter(|r| r.contains("word")).count(), 2);
         assert!(rows[cursor.y as usize].starts_with("› word00"));
+    }
+
+    /// The composer's text at `width` as `(text, color, bold)` runs, without
+    /// the caret. The rows of a wrapped prompt join into one text.
+    fn composer_runs(app: &mut super::App, width: u16) -> Vec<(String, Color, bool)> {
+        let h = app.tail_height(width, u16::MAX);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, h));
+        app.render_tail_into(&mut buf);
+        let text_rows = app.composer_rows(width).len() as u16;
+        let mut runs: Vec<(String, Color, bool)> = Vec::new();
+        // The bottom rule and the status line are under the text.
+        for y in h - 2 - text_rows..h - 2 {
+            for x in 2..width {
+                let cell = buf.cell((x, y)).unwrap();
+                // Past the text, a cell keeps the terminal's own color.
+                if cell.fg == Color::Reset {
+                    continue;
+                }
+                let bold = cell.modifier.contains(Modifier::BOLD);
+                match runs.last_mut() {
+                    Some((text, fg, b)) if (*fg, *b) == (cell.fg, bold) => {
+                        text.push_str(cell.symbol());
+                    }
+                    _ => runs.push((cell.symbol().to_string(), cell.fg, bold)),
+                }
+            }
+        }
+        runs
+    }
+
+    /// A registered command's name reads apart from the moment it is whole,
+    /// and still does when an argument has closed the palette. Its weight
+    /// says so where there is no color.
+    #[tokio::test]
+    async fn the_composer_marks_a_registered_command() {
+        let mut app = mk();
+        app.set_ext_cmds(vec![ext_cmd("deploy")]);
+        let (ink, skill) = (theme::ink(), theme::skill());
+        let plain = |text: &str| vec![(text.to_string(), ink, false)];
+        let name = |text: &str| (text.to_string(), skill, true);
+
+        typ(&mut app, "/deplo");
+        assert_eq!(composer_runs(&mut app, 40), plain("/deplo"));
+        typ(&mut app, "y");
+        assert_eq!(composer_runs(&mut app, 40), [name("/deploy")]);
+        typ(&mut app, " now");
+        assert_eq!(
+            app.overlay_height(40, u16::MAX),
+            0,
+            "the argument closed it"
+        );
+        let now = (" now".to_string(), ink, false);
+        assert_eq!(composer_runs(&mut app, 40), [name("/deploy"), now]);
+        // Split over rows of five columns, the whole name is marked.
+        app.composer.set("/deploy".to_string());
+        assert_eq!(app.composer_rows(8).len(), 2);
+        assert_eq!(composer_runs(&mut app, 8), [name("/deploy")]);
+
+        // A built-in, a name nobody registered, and a mention mid-prompt.
+        for text in ["/model fugu", "/nope now", "run /deploy now"] {
+            app.composer.set(text.to_string());
+            assert_eq!(composer_runs(&mut app, 40), plain(text));
+        }
+    }
+
+    /// Paste labels stay chips beside a command, and a name that runs into
+    /// one is not marked, even when something is registered under it.
+    #[tokio::test]
+    async fn the_composer_keeps_paste_labels_apart_from_the_command() {
+        let mut app = mk();
+        app.set_ext_cmds(vec![ext_cmd("deploy"), ext_cmd("deploy[pasted")]);
+        let (ink, skill, muted) = (theme::ink(), theme::skill(), theme::muted());
+        let run = |text: &str, fg, bold| (text.to_string(), fg, bold);
+        let label = "[Pasted text #1 +11 lines]";
+
+        typ(&mut app, "/deploy ");
+        app.composer.paste(&"line\n".repeat(11));
+        assert_eq!(
+            composer_runs(&mut app, 60),
+            [
+                run("/deploy", skill, true),
+                run(" ", ink, false),
+                run(label, muted, false),
+            ]
+        );
+
+        app.composer.clear_submitted();
+        typ(&mut app, "/deploy");
+        app.composer.paste(&"line\n".repeat(11));
+        assert_eq!(
+            composer_runs(&mut app, 60),
+            [run("/deploy", ink, false), run(label, muted, false)]
+        );
     }
 
     /// A narrow terminal shortens the composer hint and the status line a

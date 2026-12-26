@@ -87,6 +87,8 @@ const _: () = assert!(RESULT_CAP_DIFF > RESULT_CAP_PLAIN);
 /// Tools whose result is the content the model asked for, not a report of
 /// what happened: the header counts its lines and the body stays folded.
 const CONTENT_TOOLS: [&str; 4] = ["read_file", "read_image", "Read", "Read image"];
+/// The tool whose input is the name of a skill, painted as one.
+const SKILL_TOOLS: [&str; 2] = ["read_skill", "Read skill"];
 /// The tool whose result carries `exit code N` and `elapsed N.Ns` lines.
 const SHELL_TOOLS: [&str; 4] = ["bash", "powershell", "Ran", "Command"];
 
@@ -235,10 +237,16 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     let used: usize = head.iter().chain(&facts).map(|s| s.width()).sum();
     // Two columns of gap, then at least a few characters of the input.
     let room = width.saturating_sub(used + 2);
+    // A failed read may name no skill, so its input is only what was asked for.
+    let input_color = if !failed && SKILL_TOOLS.contains(&view.tool) {
+        theme::skill()
+    } else {
+        text_color
+    };
     if !open && !input.is_empty() && room >= 4 {
         head.push(Span::styled(
             format!("  {}", clip_input(input, view.input_is_path, room)),
-            Style::default().fg(text_color),
+            Style::default().fg(input_color),
         ));
     }
     head.extend(facts);

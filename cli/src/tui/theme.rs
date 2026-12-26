@@ -21,6 +21,7 @@ struct Palette {
     dim: Color,
     tool: Color,
     link: Color,
+    skill: Color,
     success: Color,
     error: Color,
     warn: Color,
@@ -35,6 +36,7 @@ const DARK: Palette = Palette {
     dim: Color::Rgb(0x6B, 0x72, 0x80),
     tool: Color::Rgb(0x7F, 0xA6, 0xDC),
     link: Color::Rgb(0x6E, 0x9B, 0xF2),
+    skill: Color::Rgb(0x3B, 0x82, 0xF6),
     success: Color::Rgb(0x4F, 0xB4, 0x77),
     error: Color::Rgb(0xFF, 0x51, 0x47),
     warn: Color::Rgb(0xE0, 0xA3, 0x3C),
@@ -50,6 +52,7 @@ const LIGHT: Palette = Palette {
     dim: DARK.dim,
     tool: Color::Rgb(0x2D, 0x5F, 0xA6),
     link: Color::Rgb(0x1D, 0x55, 0xD0),
+    skill: Color::Rgb(0x0A, 0x66, 0xFF),
     success: Color::Rgb(0x1F, 0x7A, 0x45),
     error: Color::Rgb(0xB3, 0x16, 0x0D),
     warn: Color::Rgb(0x94, 0x62, 0x00),
@@ -67,6 +70,7 @@ const PLAIN: Palette = Palette {
     dim: Color::Reset,
     tool: Color::Reset,
     link: Color::Reset,
+    skill: Color::Reset,
     success: Color::Reset,
     error: Color::Reset,
     warn: Color::Reset,
@@ -148,6 +152,10 @@ pub fn tool() -> Color {
 /// Inline link; rendered underlined at the call site.
 pub fn link() -> Color {
     palette().link
+}
+/// Name of a skill or another registered middleware command.
+pub fn skill() -> Color {
+    palette().skill
 }
 /// Success mark.
 pub fn success() -> Color {
@@ -256,6 +264,11 @@ mod tests {
             assert_ne!(p.water, p.brand);
             assert_ne!(p.water, p.brand_soft);
             assert_ne!(p.water, p.tool);
+            // A registered command is no other blue, nor the quiet text of
+            // the names around it.
+            for other in [p.tool, p.link, p.water, p.ink, p.muted] {
+                assert_ne!(p.skill, other);
+            }
         }
     }
 
@@ -272,6 +285,7 @@ mod tests {
                 p.dim,
                 p.tool,
                 p.link,
+                p.skill,
                 p.success,
                 p.error,
                 p.warn,

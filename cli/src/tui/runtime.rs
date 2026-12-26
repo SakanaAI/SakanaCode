@@ -3,6 +3,7 @@
 //! session, and the flows that take the whole screen (sign-in, the session
 //! selector, the external editor).
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -134,10 +135,10 @@ impl Runtime {
         }
     }
 
-    /// Back to the main screen; the next chat frame repaints the tail.
+    /// Back to the main screen; the next chat frame repaints the tail that
+    /// opening the view erased.
     fn close_alt(&mut self) {
         self.alt = None;
-        self.screen.reset();
     }
 
     /// One chat frame, unless a resize debounce is holding repaints.
@@ -166,7 +167,8 @@ impl Runtime {
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
-                    if matches!(ev, CtEvent::Resize(..)) {
+                    if let CtEvent::Resize(_, rows) = ev {
+                        self.screen.resized(rows);
                         self.resize_hold =
                             Some(std::time::Instant::now() + Self::RESIZE_HOLD);
                     }
@@ -204,7 +206,10 @@ impl Runtime {
             continued = async { self.continued_rx.as_mut().expect("guarded").recv().await },
                 if self.continued_rx.is_some() => match continued {
                 // Whatever the terminal holds now, it may not be ours.
-                Some(()) => self.advertised = None,
+                Some(()) => {
+                    self.advertised = None;
+                    self.screen.forget_above();
+                }
                 None => self.continued_rx = None,
             },
             _ = self.tick.tick() => self.app.on_tick(),
@@ -669,6 +674,21 @@ pub(super) async fn run(
 
     // Raw mode WITHOUT the alternate screen; restored on drop and panic.
     let guard = RawGuard::new()?;
+    // With the input thread parked, or it would take the terminal's reply.
+    if let Some(input) = &input {
+        input.pause();
+    }
+    let mut screen = Screen::new();
+    // On macOS crossterm cannot read keys unless stdin is the terminal, and
+    // would wait for the reply forever.
+    if std::io::stdin().is_terminal() {
+        if let Ok((_, row)) = crossterm::cursor::position() {
+            screen.start_at(row);
+        }
+    }
+    if let Some(input) = &input {
+        input.resume();
+    }
     let input = input.unwrap_or_else(|| super::input::spawn_thread(term_tx.clone()));
 
     let mut app = App::new(
@@ -707,7 +727,7 @@ pub(super) async fn run(
     let mut rt = Runtime {
         app,
         convo,
-        screen: Screen::new(),
+        screen,
         alt: None,
         guard,
         input,

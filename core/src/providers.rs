@@ -299,7 +299,7 @@ impl Provider {
                             .ok()
                             .map(|url| url.trim().to_owned())
                             .filter(|url| !url.is_empty())
-                            .map_or_else(|| Cow::Borrowed(console_url.as_str()), Cow::Owned),
+                            .map_or(Cow::Borrowed(console_url.as_str()), Cow::Owned),
                     )
                 },
             )

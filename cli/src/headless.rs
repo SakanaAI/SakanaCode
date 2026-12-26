@@ -67,16 +67,23 @@ pub async fn run(
     engine: Option<String>,
     opts: Options,
 ) -> Result<()> {
-    match run_inner(cwd, prompt, mode, allow_network, client, engine, &opts).await {
-        Ok(()) => Ok(()),
-        Err(e) if opts.json => {
-            // The exit below skips `main`, which logs every other fatal error.
-            log::error!("{e:#}");
-            println!("{}", turn_failed(&format!("{e:#}")));
-            std::process::exit(1);
-        }
-        Err(e) => Err(e),
+    run_inner(cwd, prompt, mode, allow_network, client, engine, &opts)
+        .await
+        .map_err(|e| fail(e, opts.json))
+}
+
+/// End a headless run on an error it cannot recover from.
+///
+/// With `json`, prints a `turn.failed` line on stdout and exits the process
+/// with code 1. Otherwise returns `error` for the caller to propagate.
+pub fn fail(error: anyhow::Error, json: bool) -> anyhow::Error {
+    if json {
+        // The exit below skips `main`, which logs every other fatal error.
+        log::error!("{error:#}");
+        println!("{}", turn_failed(&format!("{error:#}")));
+        std::process::exit(1);
     }
+    error
 }
 
 async fn run_inner(

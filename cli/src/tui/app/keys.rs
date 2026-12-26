@@ -140,11 +140,11 @@ impl App {
             return;
         }
 
-        if self.dictation.is_some() {
-            self.on_dictation_key(&key);
+        if self.swallow_claimed(&key) {
             return;
         }
-        if self.is_late_cancel(&key) {
+        if self.dictation.is_some() {
+            self.on_dictation_key(&key);
             return;
         }
 

@@ -518,8 +518,9 @@ mod tests {
 
     fn script(dir: &Path, on_interrupt: &str) -> PathBuf {
         let script = dir.join("program.sh");
-        // Nothing runs in the foreground once the trap is set: bash drops an
-        // interrupt that arrives while such a command exits by itself.
+        // Nothing runs in the foreground once the trap is set. bash 3.2, the
+        // `sh` of macOS, now and then misses an interrupt that arrives while a
+        // script loops over foreground commands. With `wait` it did not.
         //
         // It ends with `dir` too, so a failed test leaves nothing running.
         let body = format!(

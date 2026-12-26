@@ -163,8 +163,9 @@ mod tests {
         fn hearing(speech: &str) -> Self {
             let session = Self::new("");
             let heard = session.workspace.path().join("heard");
-            // Nothing runs in the foreground once the trap is set: bash drops
-            // an interrupt that arrives while such a command exits by itself.
+            // Nothing runs in the foreground once the trap is set. bash 3.2,
+            // the `sh` of macOS, now and then misses an interrupt that arrives
+            // while a script loops over foreground commands.
             let record = format!(
                 "trap 'exit 0' INT; printf %s \"{speech}\" >\"$SAKANA_VOICE_FILE\"; \
                  echo \"$SAKANA_VOICE_FILE\" >'{}'; \

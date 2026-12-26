@@ -203,6 +203,14 @@ impl Composer {
         self.text.replace_range(range, with);
     }
 
+    /// Replace `range` of the text as an undo step of its own, with the
+    /// cursor after the new text.
+    pub fn replace(&mut self, range: Range<usize>, with: &str) {
+        self.snapshot();
+        self.cursor = range.start + with.len();
+        self.splice(range, with);
+    }
+
     pub fn insert(&mut self, s: &str) {
         if !self.coalescing {
             self.snapshot();
@@ -919,5 +927,24 @@ mod tests {
         assert_eq!(shown(&c), "héllo |ünïcode");
         c.kill_to_line_end();
         assert_eq!(shown(&c), "héllo |");
+    }
+
+    /// A replaced range is one undo step, apart from the typing around it,
+    /// and moves the paste labels after it.
+    #[test]
+    fn replace_is_one_undo_step_and_shifts_later_labels() {
+        let mut c = Composer::new();
+        c.insert("see @ma ");
+        c.paste(&["line"; 12].join("\n"));
+        c.cursor = 7;
+        c.replace(4..7, "@src/main.rs");
+        assert!(shown(&c).starts_with("see @src/main.rs| [Pasted text"));
+        assert!(c.expanded().starts_with("see @src/main.rs line\nline"));
+        c.insert("!");
+        c.undo();
+        assert!(shown(&c).starts_with("see @src/main.rs| ["));
+        c.undo();
+        assert!(shown(&c).starts_with("see @ma| [Pasted text"));
+        assert!(c.expanded().ends_with("line\nline"));
     }
 }

@@ -217,6 +217,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
         "Previous / next prompt (by line in a multi-line draft)",
     ),
     ("ctrl+r", "Search earlier prompts"),
+    ("@", "Complete a file path (tab takes it, esc closes)"),
     ("shift+enter / ctrl+j", "New line without sending"),
     ("shift+tab", "Change the permission mode"),
     ("ctrl+w", "Delete the word before the cursor"),

@@ -37,16 +37,21 @@ impl App {
         shown.rows((width as usize).saturating_sub(3).max(1))
     }
 
-    /// The slash palette's rows in a tail or terminal of `height` rows, `live`
-    /// of them above it (none while it is closed, or while a history search
-    /// has the keys). A list that does not fit ends in the count of the rest.
-    fn palette_lines(&self, live: usize, height: u16) -> Vec<Line<'static>> {
+    /// The rows of the slash palette or the `@` path list, whichever is open,
+    /// in a tail or terminal `width` columns wide and `height` rows tall,
+    /// `live` of them above it (none while a history search has the keys). A
+    /// slash palette that does not fit ends in the count of the rest.
+    fn palette_lines(&self, width: u16, live: usize, height: u16) -> Vec<Line<'static>> {
         if self.history_search.is_some() {
             return Vec::new();
         }
-        let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
         // Two composer rules, one row of text and the status line stay.
         let room = (height as usize).saturating_sub(live + 4);
+        let paths = self.mentions.render(width, room);
+        if !paths.is_empty() {
+            return paths;
+        }
+        let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
         let room = room.clamp(1, PALETTE_MAX_ROWS);
         if rows.len() <= room {
             return rows;
@@ -80,7 +85,7 @@ impl App {
             return live + modal.lines(width, height.saturating_sub(live)).len() as u16;
         }
         // Two composer rules and the status line.
-        let palette = self.palette_lines(live as usize, height).len() as u16;
+        let palette = self.palette_lines(width, live as usize, height).len() as u16;
         let fixed = live + palette + 3;
         let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS) as u16;
         fixed + text_rows.min(height.saturating_sub(fixed)).max(1)
@@ -89,7 +94,7 @@ impl App {
     /// Rows of [`Self::tail_height`] that the open palette or modal adds.
     pub(in crate::tui) fn overlay_height(&self, width: u16, height: u16) -> u16 {
         let live = self.live_lines_capped(width, Self::LIVE_TEXT_ROWS).len();
-        if self.modal.is_none() && self.palette_lines(live, height).is_empty() {
+        if self.modal.is_none() && self.palette_lines(width, live, height).is_empty() {
             return 0;
         }
         let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS);
@@ -117,7 +122,7 @@ impl App {
             Paragraph::new(lines).render(chunks[1], buf);
             return None;
         }
-        let palette = self.palette_lines(live.len(), area.height);
+        let palette = self.palette_lines(area.width, live.len(), area.height);
 
         let chunks = Layout::vertical([
             Constraint::Length(live.len() as u16),

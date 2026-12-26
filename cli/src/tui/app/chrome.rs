@@ -22,6 +22,10 @@ use crate::update::Status;
 /// Composer text rows on screen at once; a longer prompt scrolls.
 const COMPOSER_MAX_ROWS: usize = 10;
 
+/// Slash palette rows on screen at once, the count of the rest included; a
+/// longer list follows the selection.
+const PALETTE_MAX_ROWS: usize = 8;
+
 impl App {
     /// The composer area's text as wrapped rows at terminal `width`: the
     /// draft, or the history match shown in its place. The caret and the
@@ -33,13 +37,34 @@ impl App {
         shown.rows((width as usize).saturating_sub(3).max(1))
     }
 
-    /// The slash palette's rows (none while it is closed, or while a history
-    /// search has the keys).
-    fn palette_lines(&self) -> Vec<Line<'static>> {
+    /// The slash palette's rows in a tail or terminal of `height` rows, `live`
+    /// of them above it (none while it is closed, or while a history search
+    /// has the keys). A list that does not fit ends in the count of the rest.
+    fn palette_lines(&self, live: usize, height: u16) -> Vec<Line<'static>> {
         if self.history_search.is_some() {
             return Vec::new();
         }
-        slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds)
+        let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
+        // Two composer rules, one row of text and the status line stay.
+        let room = (height as usize).saturating_sub(live + 4);
+        let room = room.clamp(1, PALETTE_MAX_ROWS);
+        if rows.len() <= room {
+            return rows;
+        }
+        let shown = (room - 1).max(1);
+        let selected = self.palette_selected.min(rows.len() - 1);
+        let top = (selected + 1).saturating_sub(shown);
+        let more = Line::from(Span::styled(
+            format!(
+                "{}{} {} more",
+                " ".repeat(ui::MARKER_W),
+                theme::glyph::LEAD,
+                rows.len() - shown
+            ),
+            Style::default().fg(theme::dim()),
+        ));
+        let window = rows.into_iter().skip(top).take(shown);
+        window.chain((room > 1).then_some(more)).collect()
     }
 
     /// Rows the inline tail occupies at `width`: live region + palette +
@@ -55,9 +80,21 @@ impl App {
             return live + modal.lines(width, height.saturating_sub(live)).len() as u16;
         }
         // Two composer rules and the status line.
-        let fixed = live + self.palette_lines().len() as u16 + 3;
+        let palette = self.palette_lines(live as usize, height).len() as u16;
+        let fixed = live + palette + 3;
         let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS) as u16;
         fixed + text_rows.min(height.saturating_sub(fixed)).max(1)
+    }
+
+    /// Rows of [`Self::tail_height`] that the open palette or modal adds.
+    pub(in crate::tui) fn overlay_height(&self, width: u16, height: u16) -> u16 {
+        let live = self.live_lines_capped(width, Self::LIVE_TEXT_ROWS).len();
+        if self.modal.is_none() && self.palette_lines(live, height).is_empty() {
+            return 0;
+        }
+        let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS);
+        self.tail_height(width, height)
+            .saturating_sub((live + 3 + text_rows) as u16)
     }
 
     /// Paint the inline tail (live region, palette, composer, status)
@@ -80,7 +117,7 @@ impl App {
             Paragraph::new(lines).render(chunks[1], buf);
             return None;
         }
-        let palette = self.palette_lines();
+        let palette = self.palette_lines(live.len(), area.height);
 
         let chunks = Layout::vertical([
             Constraint::Length(live.len() as u16),

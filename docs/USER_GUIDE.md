@@ -197,9 +197,15 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 
 Voice input turns speech into text in the composer. It is off until you set it up. Press `Ctrl+T` or run `/voice` to start, also while a response is running. The row under the composer shows `● Starting the recorder`, then `● Recording`. Speak when it says `Recording`. Before that, the recorder is still opening the microphone, and it does not record what you say. The `●` mark is on until Sakana Code has stopped `record`.
 
-- **`Ctrl+T`** finishes the recording. A second `Ctrl+T` within 0.75 seconds is ignored, so holding the key does not finish the recording. The transcript goes in at the cursor as text that you can edit. A space joins it to the text around the cursor, except next to Japanese or Chinese text. The transcript is never sent for you, and `Ctrl+Z` takes it out again.
-- **`Esc`** or **`Ctrl+C`** cancels the recording or the transcription. Your draft does not change, and a running response continues.
+- **`Ctrl+T`** finishes the recording. The transcript goes in at the cursor as text that you can edit. A space is added between the transcript and a word next to it, also after one of the six characters `. , ; : ! ?`. No space is added next to Japanese or Chinese text, or next to quotes, brackets, and symbols such as `/`. In code, the added space can be wrong. For example, if you say a word after `std::`, you get a space between the two. The transcript is never sent for you, and `Ctrl+Z` takes it out again.
+- **`Esc`** or **`Ctrl+C`** cancels the recording or the transcription at once, also a recording that you started by mistake. Your draft does not change, and a running response continues.
 - **Other keys** do nothing during the recording and the transcription. What you type is not kept.
+
+Some keys do nothing for a moment, so that a held or late key does not do something you did not mean:
+
+- If you hold down `Ctrl+T`, `Esc`, or `Ctrl+C` to start, finish, or cancel, it counts once. Sakana Code cannot tell a second press of the same key within 0.75 seconds from a held key, so it ignores that press too. If you tap the key faster than 4 times a second, the taps also count as one held key. To press it again, pause for a moment first.
+- For half a second after a transcript or a failure notice appears, `Ctrl+T`, `Esc`, `Ctrl+C`, and `Enter` do nothing. If you mean one of them, press it again a moment later. If you type something first, they work at once. If you press one of them in that half second and keep holding it, it usually acts when it starts to repeat. A held `Enter` then sends your draft.
+- If your keyboard waits longer than 0.75 seconds before it repeats a held key, or repeats it fewer than 4 times a second, a repeat counts as a new press. Holding `Ctrl+T` then finishes the recording, and may start another one.
 
 Sakana Code does not record or recognize speech itself. It runs two commands that you name in `~/.sakana/config.toml`. This example uses [SoX](https://sourceforge.net/projects/sox/) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp), and works offline once you have downloaded a Whisper model:
 
@@ -224,7 +230,7 @@ The commands follow these rules:
 - `transcribe` reads `$SAKANA_VOICE_FILE` and prints the text to stdout. Line breaks are joined.
 - If either command fails, Sakana Code shows the last line that the command wrote to stderr. If the command printed its usage after the error, Sakana Code shows the line before the usage. An error that `record` reports after the stop is not a failure if `record` has written the file. ffmpeg and arecord, for example, report the interrupt as an error.
 
-Only the user-level file can set these commands. A `[runtime.voice]` section in a project's `.sakana/config.toml` is ignored.
+Only the user-level file can set these commands. A `[runtime.voice]` section in a project's `.sakana/config.toml` is ignored. If you set `SAKANA_HOME`, voice input needs it to be an absolute path.
 
 On macOS, allow your terminal app under **System Settings → Privacy & Security → Microphone**. Without that permission, macOS may record silence instead of reporting an error. Voice input is not available on Windows yet.
 

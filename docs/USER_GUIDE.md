@@ -219,6 +219,7 @@ The commands follow these rules:
 - The row says `Recording` once `record` has written to the file. A recorder that writes the file only when it stops shows `Starting the recorder` the whole time.
 - A recording that you do not finish is discarded after 10 minutes, and nothing is transcribed. To make a recording end by itself and be transcribed, use the recorder's own option. For example, `trim 0 120` at the end of the `rec` command stops it after 2 minutes.
 - Sakana Code stops a command through its process group. A program that leaves the group keeps running and can keep the microphone open. Do not use GNU `timeout` without `--foreground`, `setsid`, or a shell with job control in `record`.
+- The stop is sent once. Prefer a `record` that is one program, like the `rec` command above. When `record` is a pipeline, a list of commands, or a script, the shell in between can miss the stop on rare occasions. The recorder is then stopped after the 3 seconds, a notice appears, and nothing is transcribed.
 - `transcribe` reads `$SAKANA_VOICE_FILE` and prints the text to stdout. Line breaks are joined.
 - If either command fails, Sakana Code shows the last line that the command wrote to stderr. If the command printed its usage after the error, Sakana Code shows the line before the usage.
 

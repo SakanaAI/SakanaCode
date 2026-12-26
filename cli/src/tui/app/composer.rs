@@ -11,6 +11,7 @@
 
 use std::ops::Range;
 
+use sakanacode_core::protocol::Attachment;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -22,6 +23,13 @@ const UNDO_DEPTH: usize = 64;
 /// ten lines already fill the composer.
 const PASTE_BLOCK_CHARS: usize = 1000;
 const PASTE_BLOCK_LINES: usize = 10;
+
+/// What a label in the draft stands for.
+#[derive(Clone, Debug)]
+enum Pasted {
+    Text(String),
+    Image(Attachment),
+}
 
 /// Paste labels in a text as `(start, index into pastes)`, in text order.
 type Labels = Vec<(usize, usize)>;
@@ -71,10 +79,10 @@ pub struct Composer {
     /// returns to the original column instead of drifting left. Any other key
     /// clears it.
     goal_col: Option<usize>,
-    /// Large pastes as `(label, content)`. The label stands in the text and
-    /// edits as one unit; submitting sends the content. Kept until then even
-    /// when the label is deleted, so undo can bring it back.
-    pastes: Vec<(String, String)>,
+    /// Large pastes and images as `(label, content)`. The label stands in the
+    /// text and edits as one unit; submitting sends the content. Kept until
+    /// then even when the label is deleted, so undo can bring it back.
+    pastes: Vec<(String, Pasted)>,
     /// The labels in the text. Position, not wording, is what makes text a
     /// label: the same words typed or pasted by hand are plain text.
     labels: Labels,
@@ -227,23 +235,76 @@ impl Composer {
             } else {
                 format!("{chars} chars")
             };
-            let label = format!("[Pasted text #{} {size}]", self.pastes.len() + 1);
-            let at = self.cursor;
-            self.insert(&label);
-            self.labels.push((at, self.pastes.len()));
-            self.labels.sort_unstable();
-            self.pastes.push((label, text.to_string()));
+            let n = self.count_pastes(|p| matches!(p, Pasted::Text(_))) + 1;
+            self.insert_label(
+                format!("[Pasted text #{n} {size}]"),
+                Pasted::Text(text.to_string()),
+            );
         }
         self.coalescing = false;
     }
 
-    /// The text with every paste label replaced by what was pasted.
+    /// Insert a marker for each image, with a space between them, as one undo
+    /// step.
+    pub fn paste_images(&mut self, images: Vec<Attachment>) {
+        self.coalescing = false;
+        for (i, image) in images.into_iter().enumerate() {
+            if i > 0 {
+                self.insert(" ");
+            }
+            let n = self.count_pastes(|p| matches!(p, Pasted::Image(_))) + 1;
+            self.insert_label(image_marker(n), Pasted::Image(image));
+        }
+        self.coalescing = false;
+    }
+
+    /// Insert `label` at the cursor, standing for `pasted`.
+    fn insert_label(&mut self, label: String, pasted: Pasted) {
+        let at = self.cursor;
+        self.insert(&label);
+        self.labels.push((at, self.pastes.len()));
+        self.labels.sort_unstable();
+        self.pastes.push((label, pasted));
+    }
+
+    /// How many pastes of one `kind` the draft has taken.
+    fn count_pastes(&self, kind: impl Fn(&Pasted) -> bool) -> usize {
+        self.pastes
+            .iter()
+            .filter(|(_, pasted)| kind(pasted))
+            .count()
+    }
+
+    /// The draft as text alone: every paste label replaced by what was
+    /// pasted, an image's by its path.
     pub fn expanded(&self) -> String {
+        self.fill_labels(|image| image.path.as_ref().unwrap_or(&image.name).clone())
+    }
+
+    /// The draft as a message: its text, and the images its markers name.
+    ///
+    /// The markers are numbered from 1 in text order, so the k-th one names
+    /// the k-th image.
+    pub fn message(&self) -> (String, Vec<Attachment>) {
+        let mut images = Vec::new();
+        let text = self.fill_labels(|image| {
+            images.push(image.clone());
+            image_marker(images.len())
+        });
+        (text, images)
+    }
+
+    /// The text with every text paste in place of its label, and what `image`
+    /// returns in place of each image's.
+    fn fill_labels(&self, mut image: impl FnMut(&Attachment) -> String) -> String {
         let mut out = String::new();
         let mut at = 0;
         for (range, &(_, paste)) in self.label_ranges().into_iter().zip(&self.labels) {
             out.push_str(&self.text[at..range.start]);
-            out.push_str(&self.pastes[paste].1);
+            match &self.pastes[paste].1 {
+                Pasted::Text(text) => out.push_str(text),
+                Pasted::Image(attachment) => out.push_str(&image(attachment)),
+            }
             at = range.end;
         }
         out.push_str(&self.text[at..]);
@@ -539,6 +600,11 @@ impl Composer {
     }
 }
 
+/// The marker for the `n`-th image of a text.
+fn image_marker(n: usize) -> String {
+    format!("[Image #{n}]")
+}
+
 /// Display columns `text` takes when painted: ratatui measures each grapheme
 /// and drops the ones holding a control character.
 fn cols(text: &str) -> usize {
@@ -788,6 +854,84 @@ mod tests {
         }
         // The label's end is already on the last row.
         assert_eq!(c.cursor, 2 + label.len());
+    }
+
+    fn image(path: &str) -> Attachment {
+        Attachment {
+            name: path.to_string(),
+            mime: "image/png".into(),
+            size: 1,
+            sha256: String::new(),
+            path: Some(path.to_string()),
+            data_url: String::new(),
+        }
+    }
+
+    /// Images and text pastes count apart, and one paste is one undo step.
+    #[test]
+    fn images_go_in_as_markers_numbered_apart_from_text_pastes() {
+        let mut c = pasted(12);
+        c.insert(" ");
+        c.paste_images(vec![image("/a.png"), image("/b.png")]);
+        let images = "see [Pasted text #1 +12 lines] [Image #1] [Image #2]";
+        assert_eq!(shown(&c), format!("{images}|"));
+        c.paste(&"x".repeat(PASTE_BLOCK_CHARS + 1));
+        c.paste_images(vec![image("/c.png")]);
+        assert_eq!(
+            shown(&c),
+            format!("{images}[Pasted text #2 1001 chars][Image #3]|")
+        );
+
+        assert!(c.undo() && c.undo());
+        assert_eq!(shown(&c), format!("{images}|"));
+        assert!(c.undo());
+        assert_eq!(shown(&c), "see [Pasted text #1 +12 lines] |");
+        assert_eq!(c.message().1, []);
+    }
+
+    /// The message numbers the markers left in the draft by their place in
+    /// it.
+    #[test]
+    fn a_message_holds_the_images_still_marked_in_text_order() {
+        let mut c = at("|");
+        c.paste_images(vec![image("/a.png"), image("/b.png")]);
+        c.home();
+        c.paste_images(vec![image("/c.png")]);
+        c.insert(" vs [Image #9] ");
+        assert_eq!(c.text, "[Image #3] vs [Image #9] [Image #1] [Image #2]");
+        assert_eq!(
+            c.message(),
+            (
+                "[Image #1] vs [Image #9] [Image #2] [Image #3]".to_string(),
+                vec![image("/c.png"), image("/a.png"), image("/b.png")]
+            )
+        );
+        assert_eq!(c.expanded(), "/c.png vs [Image #9] /a.png /b.png");
+
+        c.delete_forward();
+        assert_eq!(shown(&c), "[Image #3] vs [Image #9] | [Image #2]");
+        assert_eq!(c.message().1, [image("/c.png"), image("/b.png")]);
+        assert!(c.undo());
+        assert_eq!(c.message().1.len(), 3);
+    }
+
+    /// A marker is a label: the cursor steps over it, and it wraps whole.
+    #[test]
+    fn an_image_marker_moves_and_wraps_as_one_unit() {
+        let mut c = at("ab|");
+        c.paste_images(vec![image("/a.png")]);
+        c.insert("cd");
+        let rows = c.rows("[Image #1]".len() + 1);
+        let wrapped: Vec<&str> = rows.iter().map(|r| &c.text[r.clone()]).collect();
+        assert_eq!(wrapped, ["ab", "[Image #1]", "cd"]);
+
+        c.move_left();
+        c.move_left();
+        assert_eq!(shown(&c), "ab[Image #1]|cd");
+        c.move_left();
+        assert_eq!(shown(&c), "ab|[Image #1]cd");
+        c.move_right();
+        assert_eq!(shown(&c), "ab[Image #1]|cd");
     }
 
     #[test]

@@ -5,10 +5,13 @@
 //! `slash` module.
 
 use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use sakanacode_core::attachments;
+use sakanacode_core::protocol::Attachment;
 use sakanacode_core::session::client::UserInputOptions;
 use sakanacode_core::transcript::new_session_id;
 
 use super::composer::Edit;
+use super::image_paste;
 use super::modal::Panel;
 use super::op::{Operation, TurnState};
 use super::slash;
@@ -91,8 +94,13 @@ impl App {
                 self.transient_note = None;
                 // Terminals send a pasted line break as `\r` (or `\r\n`);
                 // the composer's line break is `\n`.
-                self.composer
-                    .paste(&s.replace("\r\n", "\n").replace('\r', "\n"));
+                let text = s.replace("\r\n", "\n").replace('\r', "\n");
+                let images = image_paste::named_images(&text);
+                if images.is_empty() {
+                    self.composer.paste(&text);
+                } else {
+                    self.composer.paste_images(images);
+                }
                 self.palette_selected = 0;
             }
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
@@ -274,38 +282,51 @@ impl App {
     }
 
     pub(super) fn submit(&mut self) {
-        let text = self.composer.expanded().trim().to_string();
+        let (text, images) = self.composer.message();
+        let text = text.trim().to_string();
         if text.is_empty() {
             return;
         }
+        // History and the built-ins hold text alone, so they get an image as
+        // its path.
+        let recall = self.composer.expanded().trim().to_string();
         // Built-ins run locally; middleware commands go to the session marked
         // as commands so middleware can handle them instead of treating them
         // as ordinary prompts.
-        if let Some((name, args)) = slash::parse(&text) {
-            if slash::extension_command(&name, &self.ext_cmds).is_some() {
+        let mut is_cmd = false;
+        if let Some((name, _)) = slash::parse(&text) {
+            is_cmd = slash::extension_command(&name, &self.ext_cmds).is_some();
+            if !is_cmd {
+                // Recorded like any other line: a shell's history keeps its
+                // commands too, and `/model` is as worth recalling as a prompt.
+                self.remember(&recall);
                 self.composer.clear_submitted();
-                self.submit_prompt_with_options(text, true);
+                // Only the argument is read from the path form: there, a draft
+                // that begins with an image in the root folder would itself
+                // read as a command.
+                let (_, args) = slash::parse(&recall).unwrap_or_default();
+                self.run_slash(&name, &args);
                 return;
             }
-            // Recorded like any other line: a shell's history keeps its
-            // commands too, and `/model` is as worth recalling as a prompt.
-            self.remember(&text);
-            self.composer.clear_submitted();
-            self.run_slash(&name, &args);
-            return;
         }
+        // Before anything is recorded or cleared: a failure leaves the draft.
+        let attachments = match attachments::keep(&self.cwd, &self.session_id, images) {
+            Ok(kept) => kept,
+            Err(e) => {
+                self.note(format!(
+                    "· Message not sent, an image could not be attached: {e:#}"
+                ));
+                return;
+            }
+        };
         self.composer.clear_submitted();
-        self.submit_prompt(text);
+        self.remember(&recall);
+        self.send(text, attachments, is_cmd);
     }
 
-    /// Record `text` in prompt history and submit it to the session.
-    pub fn submit_prompt(&mut self, text: String) {
-        self.submit_prompt_with_options(text, false);
-    }
-
-    /// Record and submit a prompt, optionally marking it as a middleware command.
-    fn submit_prompt_with_options(&mut self, text: String, is_cmd: bool) {
-        self.remember(&text);
+    /// Send a message with its kept files, optionally marked as a middleware
+    /// command.
+    fn send(&mut self, text: String, attachments: Vec<Attachment>, is_cmd: bool) {
         if self.is_busy() {
             // A running turn reads it before its next model call; otherwise
             // the core queues it behind the work already in line. Held until
@@ -316,7 +337,7 @@ impl App {
             self.submitter.user_input_with_options(
                 text.clone(),
                 UserInputOptions {
-                    attachments: Vec::new(),
+                    attachments,
                     client_message_id: client_message_id.clone(),
                     try_steering: true,
                     is_cmd,
@@ -331,6 +352,7 @@ impl App {
         let sub_id = self.submitter.user_input_with_options(
             text,
             UserInputOptions {
+                attachments,
                 is_cmd,
                 ..UserInputOptions::default()
             },
@@ -443,6 +465,8 @@ mod tests {
     use super::super::slash;
     use super::super::test_support::*;
     use super::*;
+    use sakanacode_core::session::client::Conversation;
+    use sakanacode_core::transcript::{self, Record};
 
     #[tokio::test]
     async fn typing_builds_buffer_and_moves_cursor() {
@@ -857,6 +881,191 @@ mod tests {
         app.on_term_event(k(KeyCode::Left));
         app.on_term_event(CtEvent::Paste("XY".into()));
         assert_eq!(app.composer.text, "aXYb");
+    }
+
+    // ── pasted images ──
+
+    /// [`mk_ws`] over a session that stays alive, so what reaches it is on
+    /// record in its transcript.
+    fn mk_live_ws() -> (App, Conversation, tempfile::TempDir) {
+        let ws = tempfile::tempdir().unwrap();
+        let (app, convo) = mk_live(ws.path().to_path_buf());
+        (app, convo, ws)
+    }
+
+    /// The names of the images the session received with the message `text`,
+    /// each checked against its kept copy.
+    async fn received(convo: &Conversation, ws: &tempfile::TempDir, text: &str) -> Vec<String> {
+        for _ in 0..1000 {
+            let records = transcript::read_records(convo.transcript_path()).unwrap_or_default();
+            let message = records.into_iter().find_map(|record| match record {
+                Record::Message { message, .. } if message.role == "user" => Some(message),
+                _ => None,
+            });
+            if let Some(message) = message {
+                assert_eq!(message.content.as_deref(), Some(text));
+                return message
+                    .attachments
+                    .into_iter()
+                    .map(|image| {
+                        let kept = attachments::resolve(ws.path(), "test-session-id", &image);
+                        assert!(std::fs::read(kept.unwrap())
+                            .unwrap()
+                            .ends_with(image.name.as_bytes()));
+                        image.name
+                    })
+                    .collect();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the session never received {text:?}");
+    }
+
+    /// Paste an image of the workspace by its path, which is returned.
+    fn paste_png(app: &mut App, ws: &tempfile::TempDir, name: &str) -> String {
+        let path = ws.path().join(name);
+        std::fs::write(&path, [b"\x89PNG\r\n\x1a\n", name.as_bytes()].concat()).unwrap();
+        let path = path.display().to_string();
+        app.on_term_event(CtEvent::Paste(path.clone()));
+        path
+    }
+
+    fn kept_files(ws: &tempfile::TempDir) -> usize {
+        std::fs::read_dir(ws.path().join(".sakana/sessions/test-session-id.files"))
+            .map_or(0, |files| files.count())
+    }
+
+    /// The draft shows markers; the session gets the images they name, in the
+    /// order of the text, and the transcript shows the text it got.
+    #[tokio::test]
+    async fn a_pasted_image_path_sends_the_image() {
+        let (mut app, convo, ws) = mk_live_ws();
+        paste_png(&mut app, &ws, "after.png");
+        app.on_term_event(k(KeyCode::Home));
+        paste_png(&mut app, &ws, "be fore.png");
+        typ(&mut app, " then ");
+        assert_eq!(app.composer.text, "[Image #2] then [Image #1]");
+
+        app.on_term_event(k(KeyCode::Enter));
+        let sent = "[Image #1] then [Image #2]";
+        assert!(app.composer.is_empty());
+        assert!(matches!(app.transcript.blocks(), [.., Block::User(t)] if t == sent));
+        assert_eq!(
+            received(&convo, &ws, sent).await,
+            ["be fore.png", "after.png"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_alone_is_sent_while_a_turn_runs() {
+        let (mut app, convo, ws) = mk_live_ws();
+        app.op = Operation::Turn(TurnState::new("t".into()));
+        paste_png(&mut app, &ws, "a.png");
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(app.composer.is_empty());
+        assert_eq!(app.steering[0].1, "[Image #1]");
+        assert_eq!(received(&convo, &ws, "[Image #1]").await, ["a.png"]);
+    }
+
+    #[tokio::test]
+    async fn a_middleware_command_takes_images() {
+        let (mut app, convo, ws) = mk_live_ws();
+        app.set_ext_cmds(vec![sakanacode_core::middleware::ExtCmd {
+            module_id: "@test/commands".to_string(),
+            name: "deploy".to_string(),
+            descriptions: std::collections::HashMap::new(),
+        }]);
+        typ(&mut app, "/deploy ");
+        paste_png(&mut app, &ws, "a.png");
+        app.on_term_event(k(KeyCode::Enter));
+        let sent = "/deploy [Image #1]";
+        assert!(matches!(app.transcript.blocks(), [.., Block::User(t)] if t == sent));
+        assert_eq!(received(&convo, &ws, sent).await, ["a.png"]);
+    }
+
+    /// Only a marker still in the draft sends its image; the same words typed
+    /// by hand send none.
+    #[tokio::test]
+    async fn a_deleted_marker_sends_no_image() {
+        let (mut app, convo, ws) = mk_live_ws();
+        paste_png(&mut app, &ws, "a.png");
+        app.on_term_event(k(KeyCode::Backspace));
+        assert!(app.composer.is_empty());
+        typ(&mut app, "[Image #1]");
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(received(&convo, &ws, "[Image #1]").await, [""; 0]);
+        assert_eq!(kept_files(&ws), 0);
+    }
+
+    /// An image that is gone by the time of Enter stops the message: the
+    /// draft is still there to fix, and a note names the file.
+    #[tokio::test]
+    async fn an_image_that_cannot_be_kept_sends_nothing() {
+        let (mut app, ws) = mk_ws();
+        paste_png(&mut app, &ws, "a.png");
+        typ(&mut app, " and ");
+        let gone = paste_png(&mut app, &ws, "b.png");
+        std::fs::remove_file(&gone).unwrap();
+        app.on_term_event(k(KeyCode::Enter));
+
+        assert!(!app.is_busy());
+        assert_eq!(app.composer.text, "[Image #1] and [Image #2]");
+        assert!(matches!(
+            app.transcript.blocks(),
+            [Block::Banner, Block::Raw(t)] if t.starts_with("· Message not sent") && t.contains(&gone)
+        ));
+        assert!(app.history.entries().is_empty());
+        assert_eq!(kept_files(&ws), 0);
+
+        app.on_term_event(k(KeyCode::Backspace));
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(matches!(
+            app.transcript.blocks(),
+            [.., Block::User(t)] if t == "[Image #1] and"
+        ));
+        assert_eq!(kept_files(&ws), 1);
+    }
+
+    /// History, the editor and the built-in commands take text alone, so they
+    /// get the image's path.
+    #[tokio::test]
+    async fn an_image_is_its_path_where_only_text_goes() {
+        let (mut app, ws) = mk_ws();
+        typ(&mut app, "see ");
+        let path = paste_png(&mut app, &ws, "a.png");
+        app.on_term_event(ctrl('g'));
+        assert_eq!(
+            app.take_request(),
+            Some(Request::Edit(format!("see {path}")))
+        );
+        app.on_term_event(k(KeyCode::Enter));
+        app.op = Operation::Idle(None);
+        app.on_term_event(k(KeyCode::Up));
+        assert_eq!(app.composer.text, format!("see {path}"));
+
+        app.composer.reset();
+        typ(&mut app, "/edit ");
+        paste_png(&mut app, &ws, "a.png");
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(app.take_request(), Some(Request::Edit(path)));
+    }
+
+    /// A path that names no image, or an image's path inside other text, goes
+    /// in as the text it is.
+    #[tokio::test]
+    async fn other_paths_paste_as_text() {
+        let (mut app, ws) = mk_ws();
+        let image = paste_png(&mut app, &ws, "a.png");
+        std::fs::write(ws.path().join("notes.png"), "text").unwrap();
+        for text in [
+            ws.path().join("notes.png").display().to_string(),
+            ws.path().join("missing.png").display().to_string(),
+            format!("look at {image}"),
+        ] {
+            app.composer.reset();
+            app.on_term_event(CtEvent::Paste(text.clone()));
+            assert_eq!(app.composer.text, text);
+        }
     }
 
     /// The first Esc only arms and says so above the composer; the second

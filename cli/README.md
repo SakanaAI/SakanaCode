@@ -33,6 +33,12 @@ sakana module build guard/manifest.toml
 Running `sakana` (or `sakana resume`) opens the interactive terminal UI in the
 current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 
+### Images
+
+Drop a PNG, JPEG or WebP file of up to 20 MiB on the terminal, or paste its
+absolute path, to attach the image. The composer shows it as `[Image #1]`;
+delete the marker to leave the image out. A relative path stays text.
+
 ### Slash commands
 
 Type `/` in the composer to open the command palette (`Up`/`Down` to select,

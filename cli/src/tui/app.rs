@@ -2,15 +2,17 @@
 //!
 //! Holds ALL the state (child modules are `impl App` extensions that see the
 //! private fields) and the small public surface `tui::run` drives. Each
-//! concern lives in its own file: input in `keys`/`composer`, protocol
-//! folding in `events`, painting in `transcript`/`chrome`, permission modes
-//! in `modes`, slash commands in `slash`, the Ctrl+O view in `tool_view`, the
-//! Ctrl+R search in `history_search`.
+//! concern lives in its own file: input in `keys`/`composer`, pasted image
+//! paths in `image_paste`, protocol folding in `events`, painting in
+//! `transcript`/`chrome`, permission modes in `modes`, slash commands in
+//! `slash`, the Ctrl+O view in `tool_view`, the Ctrl+R search in
+//! `history_search`.
 
 mod chrome;
 mod composer;
 mod events;
 mod history_search;
+mod image_paste;
 mod keys;
 mod modal;
 mod modes;
@@ -577,6 +579,11 @@ pub(crate) mod test_support {
     /// [`mk`] over a chosen workspace — what the `/resume` tests need, since
     /// the picker lists the transcripts under the app's own cwd.
     pub(crate) fn mk_in(cwd: PathBuf) -> App {
+        mk_live(cwd).0
+    }
+
+    /// [`mk_in`] with its conversation, which keeps the session alive.
+    pub(crate) fn mk_live(cwd: PathBuf) -> (App, Conversation) {
         let client =
             sakanacode_core::client::LlmClient::new_http("http://127.0.0.1:1", "test-key", "fugu");
         let agent_state = AgentState::default_with_client(client)
@@ -584,7 +591,7 @@ pub(crate) mod test_support {
             .with_cwd(&cwd)
             .with_policy(Policy::full_access());
         let convo = Conversation::spawn_unchecked(agent_state);
-        App::new(
+        let app = App::new(
             convo.submitter(),
             cwd,
             PermissionMode::WorkspaceWrite,
@@ -597,7 +604,8 @@ pub(crate) mod test_support {
                 web_search: true,
             },
             Arc::new(SessionStore::in_memory()),
-        )
+        );
+        (app, convo)
     }
 
     pub(crate) fn ev(id: &str, msg: EventMsg) -> Event {

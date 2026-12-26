@@ -16,3 +16,8 @@ sakanacode-sdk = { path = "../../sdk/rust" }
 For example, a middleware plugin can use
 `sakanacode_sdk::middleware::MiddlewareEventEnvelope` instead of
 expanding the schema with `typify` locally.
+
+On macOS, `sakanacode_sdk::sidecar` is the channel between Sakana Code and a
+plugin's native helper that holds OS permissions of its own: each end requires
+the other to be signed by its own team with the Hardened Runtime.
+`examples/sidecar_echo.rs` is the smallest helper.

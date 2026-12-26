@@ -10,10 +10,10 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::auth_host;
-use super::sidecar_host;
+use super::sidecar_host::{self, SidecarSpec};
 
 use anyhow::{bail, Context};
 use semver::Version;
@@ -38,6 +38,7 @@ use crate::project_config::{
     global_config_dir, global_config_path, ToolServiceActivation, ToolServiceGrants,
     UserWasmToolsConfig,
 };
+use crate::subprocess::ProcGroup;
 use crate::wasm_runtime::{
     build_default_linker, default_wasi_view_impls, load_embedded_wasm_component,
     load_wasm_component, run_wasm_with_deadline, shared_engine, store_limits, wasm_module_log,
@@ -228,8 +229,8 @@ const fn default_true_module() -> bool {
 
 impl WasmToolManifest {
     /// The declared sidecar helper, as the host runtime consumes it.
-    pub(crate) fn sidecar_spec(&self) -> Option<sidecar_host::SidecarSpec> {
-        self.sidecar.first().map(|s| sidecar_host::SidecarSpec {
+    pub(crate) fn sidecar_spec(&self) -> Option<SidecarSpec> {
+        self.sidecar.first().map(|s| SidecarSpec {
             binary: s.binary.clone(),
             args: s.args.clone(),
             default_timeout_ms: s.default_timeout_ms,
@@ -497,7 +498,9 @@ struct HostState {
     auth_declared: bool,
     /// The manifest's `[[sidecar]]` helper: the gate on every
     /// `sakanacode:tool/sidecar` import, and what those imports drive.
-    sidecar: Option<sidecar_host::SidecarSpec>,
+    sidecar: Option<SidecarSpec>,
+    /// Processes owned by the agent tree this invocation belongs to.
+    proc_group: Arc<Mutex<ProcGroup>>,
     /// Qualified lock names this invocation holds, force-released on drop
     /// so a trapped or timed-out module can never wedge a lock.
     held_locks: BTreeSet<String>,
@@ -536,7 +539,7 @@ impl HostState {
         }
     }
 
-    fn sidecar_gate(&self) -> Result<&sidecar_host::SidecarSpec, String> {
+    fn sidecar_gate(&self) -> Result<&SidecarSpec, String> {
         self.sidecar.as_ref().ok_or_else(|| {
             "module manifest declares no [[sidecar]]; sidecar imports are disabled".to_owned()
         })
@@ -598,22 +601,28 @@ impl sakanacode::tool::host::Host for HostState {
 impl sakanacode::tool::sidecar::Host for HostState {
     fn start(&mut self) -> Result<(), String> {
         let spec = self.sidecar_gate()?.clone();
-        sidecar_host::start(&self.module_id, &spec)
+        sidecar_host::start(&self.proc_group, &self.module_id, &spec)
     }
 
     fn call(&mut self, request: String, timeout_ms: u32) -> Result<String, String> {
         let spec = self.sidecar_gate()?.clone();
-        sidecar_host::call(&self.module_id, &spec, &request, timeout_ms)
+        sidecar_host::call(
+            &self.proc_group,
+            &self.module_id,
+            &spec,
+            &request,
+            timeout_ms,
+        )
     }
 
     fn notify(&mut self, message: String) -> Result<(), String> {
         let spec = self.sidecar_gate()?.clone();
-        sidecar_host::notify(&self.module_id, &spec, &message)
+        sidecar_host::notify(&self.proc_group, &self.module_id, &spec, &message)
     }
 
     fn stop(&mut self) {
-        if self.sidecar.is_some() {
-            sidecar_host::stop(&self.module_id);
+        if let Some(spec) = self.sidecar.clone() {
+            sidecar_host::stop(&self.proc_group, &self.module_id, &spec);
         }
     }
 }
@@ -776,7 +785,19 @@ impl WasmTool {
         preopens: &[Preopen],
         policy: Option<Policy>,
     ) -> anyhow::Result<ToolOutput> {
-        let raw = self.call(preopens, policy, |rt, store| {
+        let proc_group = Arc::new(Mutex::new(ProcGroup::default()));
+        self.invoke_with_preopens_in_group(tool_name, args_json, preopens, policy, proc_group)
+    }
+
+    pub(crate) fn invoke_with_preopens_in_group(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+        preopens: &[Preopen],
+        policy: Option<Policy>,
+        proc_group: Arc<Mutex<ProcGroup>>,
+    ) -> anyhow::Result<ToolOutput> {
+        let raw = self.call(preopens, policy, proc_group, |rt, store| {
             rt.call_invoke(store, tool_name, args_json)
         })?;
         let max_output_bytes = self
@@ -798,6 +819,7 @@ impl WasmTool {
         &self,
         preopens: &[Preopen],
         policy: Option<Policy>,
+        proc_group: Arc<Mutex<ProcGroup>>,
         f: impl FnOnce(&ToolModule, &mut Store<HostState>) -> wasmtime::Result<R>,
     ) -> anyhow::Result<R> {
         let limits = store_limits(
@@ -814,6 +836,7 @@ impl WasmTool {
                     .expect("non serializable value found in `parameters`."),
                 auth_declared: !self.manifest.auth.is_empty(),
                 sidecar: self.manifest.sidecar_spec(),
+                proc_group,
                 held_locks: BTreeSet::new(),
                 wasi_resources: WasiResources::with_preopens(self.manifest.links(), preopens),
                 limits,
@@ -887,6 +910,7 @@ pub async fn invoke_wasm_tool(
     let args_json = serde_json::to_string(&args).context("serialize tool arguments")?;
     let cancel = tool_args.cancel().clone();
     let policy = tool_args.policy().clone();
+    let proc_group = tool_args.agent_state().proc_group();
     let stopped = cancel.clone();
     let mut task = tokio::task::spawn_blocking(move || {
         // A queued job outlives an aborted caller: one cancelled before a
@@ -894,7 +918,13 @@ pub async fn invoke_wasm_tool(
         if stopped.is_cancelled() {
             anyhow::bail!("cancelled");
         }
-        module.invoke_with_preopens(&tool_name, &args_json, &preopens, Some(policy))
+        module.invoke_with_preopens_in_group(
+            &tool_name,
+            &args_json,
+            &preopens,
+            Some(policy),
+            proc_group,
+        )
     });
     tokio::select! {
         _ = cancel.cancelled() => {
@@ -1380,6 +1410,7 @@ mod tests {
             module_id: "test".into(),
             auth_declared: false,
             sidecar: None,
+            proc_group: Arc::new(Mutex::new(ProcGroup::default())),
             held_locks: BTreeSet::new(),
             wasi_resources: WasiResources::with_preopens(&WasmLinkConfig::default(), &[]),
             limits: store_limits(16),
@@ -1444,6 +1475,7 @@ mod tests {
             module_id: "test".to_owned(),
             auth_declared: false,
             sidecar: None,
+            proc_group: Arc::new(Mutex::new(ProcGroup::default())),
             held_locks: BTreeSet::new(),
             wasi_resources: WasiResources::with_preopens(&WasmLinkConfig::default(), &[]),
             limits: store_limits(16),
@@ -1541,6 +1573,7 @@ mod tests {
             module_id: "test".to_owned(),
             auth_declared: false,
             sidecar: None,
+            proc_group: Arc::new(Mutex::new(ProcGroup::default())),
             held_locks: BTreeSet::new(),
             wasi_resources: WasiResources::with_preopens(&WasmLinkConfig::default(), &[]),
             limits: store_limits(16),
@@ -1591,6 +1624,7 @@ mod tests {
             module_id: "test".to_owned(),
             auth_declared: false,
             sidecar: None,
+            proc_group: Arc::new(Mutex::new(ProcGroup::default())),
             held_locks: BTreeSet::new(),
             wasi_resources: WasiResources::with_preopens(&WasmLinkConfig::default(), &[]),
             limits: store_limits(16),

@@ -63,6 +63,7 @@ pub(crate) mod retry;
 pub mod sandbox;
 pub mod session;
 pub(crate) mod sliceutils;
+pub(crate) mod subprocess;
 pub mod tools;
 pub mod transcript;
 pub(crate) mod wasm_runtime;

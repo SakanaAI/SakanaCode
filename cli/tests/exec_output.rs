@@ -45,6 +45,27 @@ fn only_a_completed_run_replaces_the_output_file() {
     assert_eq!(fs::read_to_string(&notes).unwrap(), "Final notes.");
 }
 
+#[test]
+fn a_json_run_reports_an_invalid_providers_file_on_stdout() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("providers.json"), "{ not json").unwrap();
+    for args in [["exec", "hi", "--json"], ["-p", "hi", "--json"]] {
+        let run = Command::new(env!("CARGO_BIN_EXE_sakana"))
+            .current_dir(home.path())
+            .env("SAKANA_HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let event: Value = serde_json::from_slice(&run.stdout)
+            .unwrap_or_else(|e| panic!("expected one event ({e}): {run:?}"));
+        assert_eq!(event["type"], "turn.failed");
+        let message = event["error"]["message"].as_str().unwrap();
+        assert!(message.contains("providers.json"), "{message}");
+        assert_eq!(String::from_utf8_lossy(&run.stderr), "");
+        assert_eq!(run.status.code(), Some(1));
+    }
+}
+
 /// Run `sakana exec -o notes.md`, answering its model requests in order.
 fn exec(cwd: &Path, replies: [String; 2]) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

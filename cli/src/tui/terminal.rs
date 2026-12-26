@@ -14,8 +14,8 @@ use std::io::{self, IsTerminal, Stdout, Write};
 
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -83,10 +83,11 @@ fn draw_synced<F: FnOnce(&mut Frame)>(terminal: &mut Tui, render: F) -> Result<(
 }
 
 /// The alternate screen, borrowed by a view the session keeps running under
-/// (Ctrl+O). Raw mode and bracketed paste stay as [`RawGuard`] set them. The
-/// keyboard flags do not carry over: a terminal keeps them per screen, so the
-/// view reads legacy key codes, which cover every key it handles. Dropping it
-/// returns to the chat on the main screen.
+/// (Ctrl+O, Ctrl+T). Raw mode and bracketed paste stay as [`RawGuard`] set
+/// them. The keyboard flags do not carry over: a terminal keeps them per
+/// screen, so the view reads legacy key codes, which cover every key it
+/// handles. Dropping it gives the mouse back to the terminal and returns to
+/// the chat on the main screen.
 pub struct AltScreen {
     terminal: Tui,
 }
@@ -103,6 +104,22 @@ impl AltScreen {
         }
     }
 
+    /// Read the mouse on this screen, or leave it to the terminal.
+    ///
+    /// Nothing is sent when that is how it is already.
+    ///
+    /// # Errors
+    ///
+    /// When the request to read the mouse cannot be written.
+    pub fn capture_mouse(&mut self, on: bool) -> Result<()> {
+        if on {
+            take_mouse(&mut io::stdout())?;
+        } else {
+            release_mouse(&mut io::stdout());
+        }
+        Ok(())
+    }
+
     /// Draw one frame (see [`draw_synced`]).
     pub fn draw<F: FnOnce(&mut Frame)>(&mut self, render: F) -> Result<()> {
         draw_synced(&mut self.terminal, render)
@@ -111,6 +128,7 @@ impl AltScreen {
 
 impl Drop for AltScreen {
     fn drop(&mut self) {
+        release_mouse(&mut io::stdout());
         leave_alt_screen(&mut io::stdout());
     }
 }
@@ -211,6 +229,31 @@ fn leave_alt_screen(stdout: &mut impl Write) {
     }
 }
 
+/// Whether the terminal reports the mouse to us. While it does, it neither
+/// selects nor scrolls on its own, so no way out may leave it on.
+static MOUSE_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask the terminal to report the mouse, unless it already does.
+fn take_mouse(stdout: &mut impl Write) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    if !MOUSE_TAKEN.load(Ordering::SeqCst) {
+        // Set first: a write that failed halfway may have turned it on.
+        MOUSE_TAKEN.store(true, Ordering::SeqCst);
+        execute!(stdout, EnableMouseCapture)?;
+    }
+    Ok(())
+}
+
+/// Give the mouse back to the terminal, if it was taken.
+///
+/// A release that failed to write is sent again by the next call.
+fn release_mouse(stdout: &mut impl Write) {
+    use std::sync::atomic::Ordering;
+    if MOUSE_TAKEN.swap(false, Ordering::SeqCst) && execute!(stdout, DisableMouseCapture).is_err() {
+        MOUSE_TAKEN.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Reverse the terminal setup. Best-effort: ignore errors during teardown.
 /// Stderr comes back FIRST so whatever prompted the restore (a panic message)
 /// reaches the user's terminal, not the log file.
@@ -220,6 +263,7 @@ pub fn restore() {
     super::progress::set(false);
     super::status::rest();
     let mut stdout = io::stdout();
+    release_mouse(&mut stdout);
     leave_alt_screen(&mut stdout);
     let _ = execute!(stdout, DisableBracketedPaste);
     // After leaving the alt screen: the flag stack is per screen, and the
@@ -369,5 +413,26 @@ mod tests {
         let mut after = Vec::new();
         leave_alt_screen(&mut after);
         assert!(after.is_empty());
+    }
+
+    /// The mouse is released once, only when taken, and again if that failed.
+    ///
+    /// One test, because `MOUSE_TAKEN` is shared by every test thread.
+    #[test]
+    fn the_mouse_is_released_once_after_it_was_taken() {
+        let sent = |act: &dyn Fn(&mut Vec<u8>)| {
+            let mut out = Vec::new();
+            act(&mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let take = |out: &mut Vec<u8>| take_mouse(out).unwrap();
+        let release = |out: &mut Vec<u8>| release_mouse(out);
+
+        assert_eq!(sent(&release), "", "never taken");
+        assert!(sent(&take).contains("\x1b[?1002h"));
+        assert_eq!(sent(&take), "", "every frame asks for it");
+        release_mouse(&mut Refusing);
+        assert!(sent(&release).contains("\x1b[?1002l"));
+        assert_eq!(sent(&release), "", "already released");
     }
 }

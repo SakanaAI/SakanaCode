@@ -10,6 +10,7 @@ use super::block::{dim, opens_block};
 use super::inline::{parse_inline, InlineSpan};
 use super::line_width;
 use super::wrap::{cw, wrap_inline, Indent};
+use crate::tui::rows::Rows;
 use crate::tui::theme::glyph;
 
 /// Narrowest a column may get before the grid gives way to labelled rows.
@@ -36,8 +37,8 @@ pub(super) fn starts(lines: &[&str]) -> bool {
 }
 
 /// Render the table [`starts`] found at the front of `lines`; returns its
-/// lines and how many source lines it consumed.
-pub(super) fn render(lines: &[&str], width: usize) -> (Vec<Line<'static>>, usize) {
+/// rows and how many source lines it consumed.
+pub(super) fn render(lines: &[&str], width: usize) -> (Rows, usize) {
     let header: Vec<Vec<InlineSpan>> = cells(lines[0])
         .iter()
         .map(|cell| {
@@ -73,7 +74,8 @@ pub(super) fn render(lines: &[&str], width: usize) -> (Vec<Line<'static>>, usize
     let out = if natural.iter().sum::<usize>() > room && room < ncols * MIN_COL {
         labelled(&header, &body, width)
     } else {
-        grid(&header, &body, &aligns, &fit(&natural, room))
+        // As displayed: a wrapped cell sits beside its neighbours.
+        Rows::from_lines(grid(&header, &body, &aligns, &fit(&natural, room)), 0)
     };
     (out, used)
 }
@@ -165,7 +167,7 @@ fn grid(
     aligns: &[Align],
     widths: &[usize],
 ) -> Vec<Line<'static>> {
-    let wrap_row = |row: &[Vec<InlineSpan>]| -> Vec<Vec<Line<'static>>> {
+    let wrap_row = |row: &[Vec<InlineSpan>]| -> Vec<Rows> {
         row.iter()
             .zip(widths)
             .map(|(cell, &w)| wrap_inline(cell, w, &Indent::default(), &Indent::default()))
@@ -191,8 +193,8 @@ fn grid(
 
 /// One table row as terminal lines: each column padded to its width (no
 /// trailing pad on a left-aligned last column), joined by ` │ `.
-fn grid_rows(row: &[Vec<Line<'static>>], aligns: &[Align], widths: &[usize]) -> Vec<Line<'static>> {
-    let height = row.iter().map(Vec::len).max().unwrap_or(1);
+fn grid_rows(row: &[Rows], aligns: &[Align], widths: &[usize]) -> Vec<Line<'static>> {
+    let height = row.iter().map(|cell| cell.len()).max().unwrap_or(1);
     (0..height)
         .map(|k| {
             let mut spans = Vec::new();
@@ -228,22 +230,17 @@ fn grid_rows(row: &[Vec<Line<'static>>], aligns: &[Align], widths: &[usize]) -> 
 
 /// Each body row as `Header: value` lines, rows parted by a blank line; a
 /// table with no body rows lists its column names.
-fn labelled(
-    header: &[Vec<InlineSpan>],
-    body: &[Vec<Vec<InlineSpan>>],
-    width: usize,
-) -> Vec<Line<'static>> {
+fn labelled(header: &[Vec<InlineSpan>], body: &[Vec<Vec<InlineSpan>>], width: usize) -> Rows {
     let cont = Indent {
         spans: vec![Span::raw("  ")],
         width: 2,
     };
+    let mut out = Rows::default();
     if body.is_empty() {
-        return header
-            .iter()
-            .flat_map(|label| wrap_inline(label, width, &Indent::default(), &cont))
-            .collect();
+        for label in header {
+            out.append(wrap_inline(label, width, &Indent::default(), &cont));
+        }
     }
-    let mut out = Vec::new();
     for (i, row) in body.iter().enumerate() {
         if i > 0 {
             out.push(Line::raw(""));
@@ -253,7 +250,7 @@ fn labelled(
             spans.push(InlineSpan::plain(":".to_owned(), true, false, false));
             spans.push(InlineSpan::plain(" ".to_owned(), false, false, false));
             spans.extend(cell.iter().cloned());
-            out.extend(wrap_inline(&spans, width, &Indent::default(), &cont));
+            out.append(wrap_inline(&spans, width, &Indent::default(), &cont));
         }
     }
     out

@@ -22,6 +22,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
+use super::rows::{Rows, Seam};
 use super::theme::{self, glyph};
 use super::{markdown, ui};
 
@@ -90,6 +91,9 @@ const CONTENT_TOOLS: [&str; 4] = ["read_file", "read_image", "Read", "Read image
 /// The tool whose result carries `exit code N` and `elapsed N.Ns` lines.
 const SHELL_TOOLS: [&str; 4] = ["bash", "powershell", "Ran", "Command"];
 
+/// Columns of the card's own gutter: the status mark, or the rail under it.
+const MARK_W: usize = 2;
+
 /// UI ticks the running circle spends bright, then dim (the 90ms cadence).
 const PULSE_TICKS: u64 = 6;
 
@@ -128,10 +132,10 @@ fn parse_elapsed(line: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(secs.parse().ok()?).ok()
 }
 
-/// Render the activity row(s). Returns one `Line` per visual row.
-pub fn render(view: CardView) -> Vec<Line<'static>> {
+/// Render the activity row(s), one per visual row.
+pub(super) fn render(view: CardView) -> Rows {
     let width = view.width;
-    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut out = Rows::default();
 
     // ── header: status mark + tool + input + dim facts ──
     // A running call pulses its circle; a settled one fills it, green when
@@ -242,7 +246,7 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
         ));
     }
     head.extend(facts);
-    out.push(clip_row(head, width));
+    out.push_row(clip_row(head, width), MARK_W, Seam::Line);
     if matches!(view.detail, Detail::Header) {
         return out;
     }
@@ -251,11 +255,13 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     let whole = view.input.trim_end();
     if open && !whole.is_empty() {
         for l in whole.split('\n') {
-            for row in markdown::wrap_words(&ui::printable(l), width.saturating_sub(2)) {
-                out.push(Line::from(vec![
+            let room = width.saturating_sub(MARK_W);
+            for (seam, row) in markdown::wrap_words_seamed(&ui::printable(l), room) {
+                let row = Line::from(vec![
                     Span::raw("  "),
                     Span::styled(row, Style::default().fg(theme::ink())),
-                ]));
+                ]);
+                out.push_row(row, MARK_W, seam);
             }
         }
     }
@@ -265,10 +271,11 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     // is the result as the model read it, so nothing is taken from it.
     let lines = if open { &lines[..] } else { &output[..] };
     if lines.is_empty() && open && view.result.is_none() {
-        out.push(Line::from(Span::styled(
+        let row = Line::from(Span::styled(
             format!("{} output arrives when the call ends", glyph::V),
             dim,
-        )));
+        ));
+        out.push_row(row, MARK_W, Seam::Line);
     }
     if folded || lines.is_empty() {
         return out;
@@ -298,16 +305,15 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
         lines.len() - kept..lines.len()
     };
 
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    // Each with its seam and the columns of its line-number gutter.
+    let mut rows: Vec<(Seam, usize, Vec<Span<'static>>)> = Vec::new();
+    let note = |text: String| (Seam::Line, 0, vec![Span::styled(text, dim)]);
     if skipped > 0 && window.start > 0 {
-        rows.push(vec![Span::styled(
-            format!(
-                "{} +{skipped} earlier {} · ctrl+o to view all",
-                glyph::LEAD,
-                plural(skipped)
-            ),
-            dim,
-        )]);
+        rows.push(note(format!(
+            "{} +{skipped} earlier {} · ctrl+o to view all",
+            glyph::LEAD,
+            plural(skipped)
+        )));
     }
     // A failure's output is the one body printed at full brightness.
     let body_style = Style::default().fg(if failed { theme::ink() } else { theme::muted() });
@@ -321,11 +327,11 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
         let text = ui::printable(lines[i]);
         // The open call wraps what the transcript row clips.
         let pieces = if open {
-            markdown::wrap_words(&text, width.saturating_sub(2 + gutter_w))
+            markdown::wrap_words_seamed(&text, width.saturating_sub(MARK_W + gutter_w))
         } else {
-            vec![text]
+            vec![(Seam::Line, text)]
         };
-        for (n, piece) in pieces.into_iter().enumerate() {
+        for (n, (seam, piece)) in pieces.into_iter().enumerate() {
             let mut row: Vec<Span<'static>> = Vec::new();
             if let Some(g) = gutter {
                 let lead = if n == 0 {
@@ -336,18 +342,15 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
                 row.push(Span::styled(lead, dim));
             }
             row.push(Span::styled(piece, style));
-            rows.push(row);
+            rows.push((seam, gutter_w, row));
         }
     }
     if skipped > 0 && window.start == 0 {
-        rows.push(vec![Span::styled(
-            format!(
-                "{} +{skipped} more {} · ctrl+o to view all",
-                glyph::LEAD,
-                plural(skipped)
-            ),
-            dim,
-        )]);
+        rows.push(note(format!(
+            "{} +{skipped} more {} · ctrl+o to view all",
+            glyph::LEAD,
+            plural(skipped)
+        )));
     }
     // The open call keeps the tool's own answer under the diff: the diff is
     // the change, the answer is what the tool and any middleware said of it.
@@ -357,18 +360,19 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
         .map(str::trim_end)
         .filter(|r| !r.is_empty());
     if let Some(answer) = answer {
-        rows.push(Vec::new());
+        rows.push((Seam::Line, 0, Vec::new()));
         for l in answer.split('\n') {
-            for piece in markdown::wrap_words(&ui::printable(l), width.saturating_sub(2)) {
-                rows.push(vec![Span::styled(piece, body_style)]);
+            let room = width.saturating_sub(MARK_W);
+            for (seam, piece) in markdown::wrap_words_seamed(&ui::printable(l), room) {
+                rows.push((seam, 0, vec![Span::styled(piece, body_style)]));
             }
         }
     }
 
-    for row in rows {
+    for (seam, gutter_w, row) in rows {
         let mut full = vec![Span::styled(format!("{} ", glyph::V), dim)];
         full.extend(row);
-        out.push(clip_row(full, width));
+        out.push_row(clip_row(full, width), MARK_W + gutter_w, seam);
     }
     out
 }

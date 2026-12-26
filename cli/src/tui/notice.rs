@@ -10,6 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use sakanacode_core::sandbox::Warning;
 
+use super::rows::{Rows, Seam};
 use super::theme::{self, glyph};
 use super::{banner, markdown, ui};
 
@@ -62,7 +63,7 @@ impl Notice {
 
     /// A filled badge, then the text over the detail. The badge is reversed,
     /// so it reads under `NO_COLOR` too.
-    pub fn render(&self, width: usize) -> Vec<Line<'static>> {
+    pub(super) fn render(&self, width: usize) -> Rows {
         let (mark, color) = self.level.mark();
         let badge = Span::styled(
             format!(" {mark} {} ", self.label),
@@ -78,26 +79,30 @@ impl Notice {
         } else {
             ui::MARGIN.len()
         };
-        let mut lines = vec![vec![Span::raw(ui::MARGIN), badge]];
+        let mut head = vec![Span::raw(ui::MARGIN), badge];
         let room = width.saturating_sub(indent);
-        let rows = [
+        let mut rows = [
             (self.text.as_str(), theme::ink()),
             (self.detail, theme::muted()),
         ]
         .into_iter()
         .flat_map(|(text, color)| {
             let style = Style::default().fg(color);
-            let rows = markdown::wrap_words(text, room).into_iter();
-            rows.map(move |row| Span::styled(row, style))
+            let rows = markdown::wrap_words_seamed(text, room).into_iter();
+            rows.map(move |(seam, row)| (seam, Span::styled(row, style)))
         });
-        for (i, row) in rows.enumerate() {
-            if i == 0 && beside {
-                lines[0].extend([Span::raw(ui::MARGIN), row]);
-            } else {
-                lines.push(vec![Span::raw(" ".repeat(indent)), row]);
+        if beside {
+            if let Some((_, row)) = rows.next() {
+                head.extend([Span::raw(ui::MARGIN), row]);
             }
         }
-        lines.into_iter().map(Line::from).collect()
+        let mut out = Rows::default();
+        out.push_row(Line::from(head), ui::MARGIN.len(), Seam::Line);
+        for (seam, row) in rows {
+            let row = Line::from(vec![Span::raw(" ".repeat(indent)), row]);
+            out.push_row(row, indent, seam);
+        }
+        out
     }
 }
 

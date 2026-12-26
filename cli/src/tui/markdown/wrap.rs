@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::inline::{span_style, InlineSpan};
+use crate::tui::rows::{Rows, Seam};
 
 pub(super) fn cw(s: &str) -> usize {
     s.width()
@@ -32,15 +33,16 @@ pub(super) struct Indent {
     pub(super) width: usize,
 }
 
-/// Wrap inline spans to `width` visible columns, returning styled `Line`s.
-/// `first` is prepended to the first line and `cont` to continuation lines.
-#[allow(unused_assignments)] // the final `push_line!` sets `started`/`cur_w` for symmetry
+/// Wrap inline spans to `width` visible columns, returning styled rows.
+/// `first` is prepended to the first line and `cont` to continuation lines,
+/// where it is a gutter.
+#[allow(unused_assignments)] // the final `push_line!` sets the state for symmetry
 pub(super) fn wrap_inline(
     spans: &[InlineSpan],
     width: usize,
     first: &Indent,
     cont: &Indent,
-) -> Vec<Line<'static>> {
+) -> Rows {
     // Tokenize into words carrying their span; collapse whitespace runs to one.
     struct Tok<'a> {
         text: String,
@@ -95,10 +97,11 @@ pub(super) fn wrap_inline(
         }
     }
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut lines = Rows::default();
     let mut cur: Vec<Span<'static>> = Vec::new();
     let mut cur_w = 0usize;
     let mut started = false;
+    let mut seam = Seam::Line;
     let mut pending_space = None;
 
     let avail = |started: bool| -> usize {
@@ -106,12 +109,18 @@ pub(super) fn wrap_inline(
         width.saturating_sub(lead).max(1)
     };
 
+    // `$next` is the seam between this line and the one after it.
     macro_rules! push_line {
-        () => {{
-            let indent = if started { &cont.spans } else { &first.spans };
+        ($next:expr) => {{
+            let (indent, gutter) = if started {
+                (&cont.spans, cont.width)
+            } else {
+                (&first.spans, 0)
+            };
             let mut row: Vec<Span<'static>> = indent.clone();
             row.append(&mut cur);
-            lines.push(Line::from(row));
+            let above = std::mem::replace(&mut seam, $next);
+            lines.push_row(Line::from(row), gutter, above);
             cur_w = 0;
             started = true;
         }};
@@ -119,7 +128,7 @@ pub(super) fn wrap_inline(
 
     for tok in &tokens {
         if tok.text == "\n" {
-            push_line!();
+            push_line!(Seam::Line);
             pending_space = None;
             continue;
         }
@@ -164,16 +173,16 @@ pub(super) fn wrap_inline(
                 };
                 cur.push(tok.span(chunk.to_string()));
                 word = rest;
-                push_line!();
+                push_line!(Seam::Wrap(0));
                 pending_space = None;
             } else {
-                push_line!();
+                push_line!(Seam::Wrap(space));
                 pending_space = None;
             }
         }
     }
     if cur_w > 0 || !cur.is_empty() {
-        push_line!();
+        push_line!(Seam::Line);
     }
     if lines.is_empty() {
         lines.push(Line::from(first.spans.clone()));
@@ -205,12 +214,14 @@ pub(in crate::tui) fn wrap_plain(s: &str, max: usize) -> Vec<String> {
 }
 
 /// [`wrap_plain`] that breaks at spaces, so words and URLs stay whole; only
-/// a word wider than a row is hard-broken. Drops just the space at a break.
-pub(in crate::tui) fn wrap_words(s: &str, max: usize) -> Vec<String> {
+/// a word wider than a row is hard-broken. Drops just the space at a break,
+/// which the row's [`Seam`] counts.
+pub(in crate::tui) fn wrap_words_seamed(s: &str, max: usize) -> Vec<(Seam, String)> {
     let max = max.max(1);
     let mut rows = Vec::new();
     let mut row = String::new();
     let mut row_w = 0;
+    let mut dropped = 0;
     for (i, word) in s.split(' ').enumerate() {
         let gap = usize::from(i > 0);
         let w = cw(word);
@@ -223,13 +234,25 @@ pub(in crate::tui) fn wrap_words(s: &str, max: usize) -> Vec<String> {
             continue;
         }
         if !row.is_empty() {
-            rows.push(std::mem::take(&mut row));
+            let seam = Seam::nth(rows.len(), std::mem::take(&mut dropped));
+            rows.push((seam, std::mem::take(&mut row)));
         }
+        dropped += gap;
         let mut pieces = wrap_plain(word, max);
         row = pieces.pop().unwrap_or_default();
         row_w = cw(&row);
-        rows.extend(pieces);
+        for piece in pieces {
+            let seam = Seam::nth(rows.len(), std::mem::take(&mut dropped));
+            rows.push((seam, piece));
+        }
     }
-    rows.push(row);
+    rows.push((Seam::nth(rows.len(), dropped), row));
     rows
+}
+
+/// [`wrap_words_seamed`] for tests that only assert on the text.
+#[cfg(test)]
+pub(in crate::tui) fn wrap_words(s: &str, max: usize) -> Vec<String> {
+    let rows = wrap_words_seamed(s, max).into_iter();
+    rows.map(|(_, text)| text).collect()
 }

@@ -12,18 +12,18 @@
 
 use std::path::Path;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyCode;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
 use super::super::toolcard::{clip_text, Detail};
-use super::super::{theme, ui, working};
-use super::op::Operation;
+use super::super::{theme, ui};
 use super::tool::{tool_items, Item};
-use super::{App, Block};
+use super::view::{first_line, View};
+use super::App;
 
 /// Where the reader is: the call that is open and the rows on screen.
 pub(super) struct ToolView {
@@ -226,49 +226,37 @@ fn prompt_row(text: &str, width: usize) -> Line<'static> {
     ])
 }
 
-/// The first line of `text` with anything on it, trimmed.
-fn first_line(text: &str) -> Option<&str> {
-    text.lines().map(str::trim).find(|line| !line.is_empty())
-}
-
 impl App {
     /// Ctrl+O: open the view on the newest call.
     pub(super) fn open_tool_view(&mut self) {
-        self.tool_view = Some(ToolView {
+        self.view = Some(View::Tools(ToolView {
             selected: None,
             folded: None,
             top: 0,
             paged: false,
             page: 0,
             wrapped: None,
-        });
+        }));
     }
 
     /// Whether the Ctrl+O view holds the screen.
-    pub(in crate::tui) fn tool_view_open(&self) -> bool {
-        self.tool_view.is_some()
+    #[cfg(test)]
+    pub(super) fn tool_view_open(&self) -> bool {
+        matches!(self.view, Some(View::Tools(_)))
     }
 
-    /// The view owns the keyboard while it is open. Esc, q, Ctrl+O and
-    /// Ctrl+C go back to the chat; none of them touches the turn.
-    pub(super) fn on_tool_view_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
-            || (ctrl && matches!(key.code, KeyCode::Char('o' | 'c')))
-        {
-            self.tool_view = None;
-            return;
-        }
+    /// Browse and page the calls, or fold the open one.
+    pub(super) fn on_tool_view_key(&mut self, key: KeyCode) {
         let calls = tool_items(&self.transcript, &self.op)
             .iter()
             .filter(|item| item.is_call())
             .count();
         let last = calls.saturating_sub(1);
-        let Some(view) = &mut self.tool_view else {
+        let Some(View::Tools(view)) = &mut self.view else {
             return;
         };
         let sel = view.current(last);
-        match key.code {
+        match key {
             KeyCode::Up => view.select(sel.saturating_sub(1), last),
             KeyCode::Down => view.select((sel + 1).min(last), last),
             KeyCode::Home => view.select(0, last),
@@ -283,31 +271,8 @@ impl App {
         }
     }
 
-    /// Paint the view over the whole screen: heading, the list, what the
-    /// session is doing, the keys.
-    pub(in crate::tui) fn render_tool_view(&mut self, area: Rect, buf: &mut Buffer) {
-        let width = area.width as usize;
-        let hints = ui::hints(
-            &[
-                ("↑↓", "select"),
-                ("enter", "fold"),
-                ("pgup/pgdn", "scroll"),
-                ("end", "latest"),
-                ("esc", "back to chat"),
-            ],
-            width,
-        );
-        let chunks = Layout::vertical([
-            Constraint::Length(1), // blank
-            Constraint::Length(1), // heading
-            Constraint::Length(1), // blank
-            Constraint::Min(1),    // the list
-            Constraint::Length(1), // blank
-            Constraint::Length(1), // what the session is doing
-            Constraint::Length(hints.len() as u16),
-        ])
-        .split(area);
-
+    /// Paint the view over the whole screen, the list in its body.
+    pub(super) fn render_tool_view(&mut self, area: Rect, buf: &mut Buffer) {
         let items = tool_items(&self.transcript, &self.op);
         let calls = items.iter().filter(|item| item.is_call()).count();
         let running = items.iter().filter(|item| item.is_running()).count();
@@ -321,14 +286,21 @@ impl App {
             }
             heading.spans.push(Span::styled(caption, dim));
         }
-        Paragraph::new(heading).render(chunks[1], buf);
+        let keys = [
+            ("↑↓", "select"),
+            ("enter", "fold"),
+            ("pgup/pgdn", "scroll"),
+            ("end", "latest"),
+            ("esc", "back to chat"),
+        ];
+        let body = self.render_view_frame(heading, &keys, area, buf).body;
 
-        let shown = match &mut self.tool_view {
-            Some(view) if calls > 0 => view.window(
+        let shown = match &mut self.view {
+            Some(View::Tools(view)) if calls > 0 => view.window(
                 &items,
                 self.anim_frame,
-                width,
-                chunks[3].height as usize,
+                body.width as usize,
+                body.height as usize,
                 &self.cwd,
             ),
             _ => vec![Line::from(Span::styled(
@@ -336,82 +308,14 @@ impl App {
                 dim,
             ))],
         };
-        Paragraph::new(shown).render(chunks[3], buf);
-
-        // The chat's working line is under this screen, so the view says it.
-        let elapsed = self
-            .op
-            .started()
-            .map(|t| t.elapsed().as_secs())
-            .unwrap_or(0);
-        let status = match &self.op {
-            Operation::Turn(t) => working::working_line(
-                elapsed,
-                t.activity().as_deref(),
-                &[],
-                self.anim_frame,
-                width,
-            ),
-            Operation::Compact(_) => working::compacting_line(elapsed, &[], self.anim_frame, width),
-            // A continuation or a sent message is about to start a turn.
-            Operation::Idle(_) if self.is_busy() => {
-                working::working_line(0, None, &[], self.anim_frame, width)
-            }
-            Operation::Idle(_) => self.finished_line(width),
-        };
-        Paragraph::new(status).render(chunks[5], buf);
-        Paragraph::new(hints).render(chunks[6], buf);
-    }
-
-    /// The status once the turn is over. The reply is not a call, so the
-    /// view would otherwise look stalled: it says how the turn ended, with
-    /// the reply's first line or the note the turn stopped on.
-    fn finished_line(&self, width: usize) -> Line<'static> {
-        let blocks = self.transcript.blocks();
-        if !blocks.iter().any(|b| matches!(b, Block::User(_))) {
-            return Line::raw("");
-        }
-        let ink = Style::default().fg(theme::ink());
-        let room = width.saturating_sub(ui::cols(ui::MARGIN));
-        // Notices after the turn say nothing of how it ended.
-        let mut ending = blocks
-            .iter()
-            .rev()
-            .skip_while(|b| matches!(b, Block::Raw(_)))
-            .peekable();
-        if let Some(Block::Stopped(note)) = ending.peek() {
-            let note = first_line(note).unwrap_or_default();
-            return Line::from(Span::styled(
-                format!("{}{}", ui::MARGIN, clip_text(&ui::printable(note), room)),
-                ink,
-            ));
-        }
-        // The reply is the assistant text after the last call or prompt.
-        let reply = ending
-            .take_while(|b| matches!(b, Block::Assistant(_)))
-            .last()
-            .and_then(|b| match b {
-                Block::Assistant(text) => first_line(text),
-                _ => None,
-            });
-        let mut spans = vec![Span::styled(format!("{}Finished", ui::MARGIN), ink)];
-        if let Some(line) = reply {
-            spans.push(Span::styled(
-                format!(
-                    " {} {}",
-                    theme::glyph::DOT,
-                    clip_text(&ui::printable(line), room.saturating_sub(11))
-                ),
-                Style::default().fg(theme::muted()),
-            ));
-        }
-        Line::from(spans)
+        Paragraph::new(shown).render(body, buf);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
+    use super::super::Block;
     use super::*;
     use crossterm::event::{KeyCode, KeyModifiers};
     use sakanacode_core::protocol::EventMsg;

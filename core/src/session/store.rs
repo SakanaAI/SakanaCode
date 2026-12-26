@@ -9,17 +9,23 @@
 //! changes append an `M::up` to [`migrations`]; shipped entries are never edited.
 
 use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use rusqlite_migration::{Migrations, M};
+use serde::{Deserialize, Serialize};
 
 use crate::agent::UiKind;
-use crate::constants::path::SESSION_STORE_DB_FILE as DB_FILE;
+use crate::constants::path::{
+    RELOCATIONS_SUBDIR, RELOCATION_LOCKS_SUBDIR, SESSION_STORE_DB_FILE as DB_FILE,
+};
 use crate::constants::session_store::{BUSY_TIMEOUT, NAME_SIDECAR};
-use crate::transcript::{self, Record};
+use crate::ioutils::write_atomic;
+use crate::pathutils::{copy_tree, flush_dir, prune_tree_if_empty, remove_tree, same_tree};
+use crate::transcript::{self, list_session_files, Record};
 
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2)])
@@ -88,6 +94,23 @@ pub struct SessionStore {
     conn: Mutex<Connection>,
 }
 
+/// Root directory for in-progress relocation journals and locks under app data.
+pub fn relocation_root(app_data: &Path) -> PathBuf {
+    app_data.join(RELOCATIONS_SUBDIR)
+}
+
+/// Path of the in-progress relocation journal for one session.
+pub fn relocation_journal_path(app_data: &Path, session_id: &str) -> PathBuf {
+    relocation_root(app_data).join(format!("{session_id}.json"))
+}
+
+/// Path of the lock guarding relocation operations for one session.
+pub fn relocation_lock_path(app_data: &Path, session_id: &str) -> PathBuf {
+    relocation_root(app_data)
+        .join(RELOCATION_LOCKS_SUBDIR)
+        .join(format!("{session_id}.lock"))
+}
+
 impl SessionStore {
     /// The default location, `$SAKANA_HOME/sessions.db`; `None` without a home.
     pub fn default_path() -> Option<PathBuf> {
@@ -97,7 +120,7 @@ impl SessionStore {
     /// Open (creating) the store at `path` and bring its schema up to date.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+            fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         let conn = Connection::open(path)
             .with_context(|| format!("open session store {}", path.display()))?;
@@ -264,7 +287,7 @@ impl SessionStore {
     /// project, so a moved folder lists again once it is opened at its new
     /// path. Unreadable files are skipped.
     pub fn backfill(&self, project: &Path) -> Result<()> {
-        let Ok(entries) = std::fs::read_dir(transcript::sessions_dir(project)) else {
+        let Ok(entries) = fs::read_dir(transcript::sessions_dir(project)) else {
             return Ok(());
         };
         let key = project_key(project);
@@ -293,7 +316,7 @@ impl SessionStore {
             let Some(summary) = transcript::summarize(&path) else {
                 continue;
             };
-            let name = std::fs::read_to_string(path.with_extension(NAME_SIDECAR))
+            let name = fs::read_to_string(path.with_extension(NAME_SIDECAR))
                 .ok()
                 .map(|name| name.trim().to_owned())
                 .filter(|name| !name.is_empty());
@@ -317,6 +340,230 @@ impl SessionStore {
             })?;
         }
         Ok(())
+    }
+
+    /// Move an idle session and its companion files to another workspace.
+    ///
+    /// `destination` may already exist, but it must not already contain the
+    /// session's files. Relocation state lives under `app_data`, and the
+    /// completed origin record is written to the destination workspace.
+    /// The caller must close its conversation before calling this function.
+    #[allow(
+        clippy::create_dir,
+        reason = "the relocation stage must fail if it already exists"
+    )]
+    pub fn relocate_session(&self, app_data: &Path, id: &str, destination: &Path) -> Result<()> {
+        ensure!(transcript::is_valid_session_id(id), "invalid session id");
+        let row = self.get(id)?.context("session not found")?;
+        ensure!(
+            transcript::session_file_path(&row.project, id).is_file(),
+            "source transcript missing"
+        );
+        let destination = normalize_relocation_destination(&row.project, destination)?;
+        let parent = destination.parent().context("destination has no parent")?;
+        let (_, maybe_source_lock) = lock_source_transcript(&row.project, id)?;
+        let journal_path = relocation_journal_path(app_data, id);
+        let relocation_lock = acquire_relocation_lock(app_data, id)?;
+        ensure!(
+            !journal_path.try_exists()?,
+            "an unfinished relocation must be recovered first"
+        );
+
+        let created_destination = prepare_relocation_destination(&destination)?;
+        if let Err(error) = check_relocation_collision(&destination, id) {
+            if created_destination {
+                prune_created_destination(&destination);
+            }
+            return Err(error);
+        }
+        let mut journal = Relocation {
+            id: id.to_owned(),
+            source: row.project,
+            destination: destination.clone(),
+            created_destination,
+            ready: false,
+            moved_at_ms: transcript::now_millis(),
+        };
+        let mut ready = false;
+        let result = (|| -> Result<bool> {
+            let target = transcript::sessions_dir(&destination);
+            let stage = relocation_stage_path(&destination, id);
+            ensure!(!stage.try_exists()?, "relocation stage already exists");
+            write_atomic(&journal_path, &serde_json::to_vec(&journal)?)?;
+            fs::create_dir(&stage)?;
+            for entry in list_session_files(&journal.source, id)? {
+                let entry_path = entry.path();
+                copy_tree(&entry_path, &stage.join(entry_path.file_name().unwrap()))?;
+            }
+            flush_dir(&stage)?;
+            flush_dir(&target)?;
+            flush_dir(target.parent().unwrap())?;
+            flush_dir(parent)?;
+            journal.ready = true;
+            ready = true;
+            write_atomic(&journal_path, &serde_json::to_vec(&journal)?)?;
+            self.finish_relocation(&journal)
+        })();
+
+        match &result {
+            Ok(false) => {
+                remove_file_if_exists(&journal_path)?;
+                drop(relocation_lock);
+                drop(maybe_source_lock);
+                Ok(())
+            }
+            Ok(true) => {
+                let cleanup = discard_destination_session(&journal);
+                let _ = remove_file_if_exists(&journal_path);
+                drop(relocation_lock);
+                drop(maybe_source_lock);
+                cleanup?;
+                anyhow::bail!("relocation abandoned because the source changed")
+            }
+            Err(_) => {
+                if !ready {
+                    let _ = remove_relocation_stage(&journal.destination, id);
+                    if journal.created_destination {
+                        prune_created_destination(&journal.destination);
+                    }
+                    let _ = remove_file_if_exists(&journal_path);
+                }
+                drop(relocation_lock);
+                drop(maybe_source_lock);
+                result.map(|_| ())
+            }
+        }
+    }
+
+    /// Finish an interrupted relocation, or discard its incomplete copy.
+    ///
+    /// Returns whether a relocation journal existed for `id`. A changed source
+    /// abandons the relocation but remains intact; an in-use source is reported
+    /// as an error.
+    pub fn recover_relocation(&self, app_data: &Path, id: &str) -> Result<bool> {
+        ensure!(transcript::is_valid_session_id(id), "invalid session id");
+        let path = relocation_journal_path(app_data, id);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let lock_path = relocation_lock_path(app_data, id);
+        if let Some(dir) = lock_path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let relocation_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        relocation_lock
+            .try_lock()
+            .context("relocation is in progress")?;
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let journal: Relocation = serde_json::from_slice(&fs::read(&path)?)?;
+        ensure!(journal.id == id, "relocation journal session mismatch");
+        ensure!(
+            project_key(&journal.destination) != project_key(&journal.source),
+            "relocation source and destination must differ"
+        );
+        let (source_exists, maybe_source_lock) =
+            lock_source_transcript(&journal.source, &journal.id)?;
+        if journal.ready {
+            if self.finish_relocation(&journal)? {
+                discard_destination_session(&journal)?;
+            }
+        } else {
+            ensure!(
+                source_exists,
+                "incomplete relocation has no source transcript"
+            );
+            remove_relocation_stage(&journal.destination, &journal.id)?;
+            if journal.created_destination {
+                prune_created_destination(&journal.destination);
+            }
+        }
+        remove_file_if_exists(&path)?;
+        drop(maybe_source_lock);
+        drop(relocation_lock);
+        Ok(true)
+    }
+
+    /// Complete a relocation whose staged copy is ready.
+    ///
+    /// Returns `true` when the source changed since the copy was made. In that
+    /// case the source and index are left intact, and the caller must abandon
+    /// the relocation by removing the destination copy. Returns `false` once
+    /// the relocation completes.
+    fn finish_relocation(&self, journal: &Relocation) -> Result<bool> {
+        let destination = &journal.destination;
+        let target = transcript::sessions_dir(destination);
+        ensure!(
+            fs::symlink_metadata(&target)?.file_type().is_dir(),
+            "invalid relocation sessions directory"
+        );
+        let stage = relocation_stage_path(destination, &journal.id);
+        if stage.try_exists()? {
+            for entry in fs::read_dir(&stage)? {
+                let entry = entry?;
+                publish_tree_if_absent(&entry.path(), &target.join(entry.file_name()))?;
+            }
+            flush_dir(&target)?;
+            remove_tree(&stage)?;
+        }
+        ensure!(
+            transcript::session_file_path(destination, &journal.id).is_file(),
+            "relocated transcript missing"
+        );
+        let entries: Vec<PathBuf> = list_session_files(&journal.source, &journal.id)?
+            .into_iter()
+            .map(|e| e.path())
+            .collect();
+        // A process may have resumed the source since a crash. Never discard
+        // new records or attachments in favor of the older staged copy; let the
+        // caller abandon this relocation instead.
+        let mut source_changed = false;
+        for entry in &entries {
+            if !same_tree(entry, &target.join(entry.file_name().unwrap()))? {
+                source_changed = true;
+                break;
+            }
+        }
+        if source_changed {
+            return Ok(true);
+        }
+        // Keep the transcript until last, so its lock protects companion cleanup.
+        let transcript = transcript::session_file_path(&journal.source, &journal.id);
+        for entry in entries.iter().filter(|p| **p != transcript) {
+            remove_tree(entry)?;
+        }
+        if transcript.try_exists()? {
+            fs::remove_file(&transcript)?;
+        }
+        if transcript::sessions_dir(&journal.source).is_dir() {
+            flush_dir(&transcript::sessions_dir(&journal.source))?;
+        }
+        remove_file_if_exists(&transcript::relocation_metadata_path(
+            &journal.source,
+            &journal.id,
+        ))?;
+        let _ = prune_tree_if_empty(&transcript::relocation_dir(&journal.source));
+        // Preserve all index metadata, including generated titles and timestamps.
+        // If the index was lost, rebuild it from the destination transcript.
+        self.backfill(destination)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET project = ?2 WHERE id = ?1",
+                params![journal.id, project_key(destination)],
+            )?;
+            Ok(())
+        })?;
+        write_atomic(
+            &transcript::relocation_metadata_path(destination, &journal.id),
+            &serde_json::to_vec(journal)?,
+        )?;
+        Ok(false)
     }
 }
 
@@ -345,6 +592,209 @@ fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         created_ms: r.get(8)?,
         updated_ms: r.get(9)?,
     })
+}
+
+/// The on-disk marker of a relocation, written before and after the copy.
+#[derive(Serialize, Deserialize)]
+struct Relocation {
+    id: String,
+    source: PathBuf,
+    destination: PathBuf,
+    #[serde(default)]
+    created_destination: bool,
+    ready: bool,
+    #[serde(default)]
+    moved_at_ms: u64,
+}
+
+fn normalize_relocation_destination(source: &Path, destination: &Path) -> Result<PathBuf> {
+    let destination = std::path::absolute(destination).context("resolve destination")?;
+    let parent = destination
+        .parent()
+        .context("destination needs a parent directory")?
+        .canonicalize()?;
+    let destination = parent.join(
+        destination
+            .file_name()
+            .context("destination needs a name")?,
+    );
+    ensure!(
+        !destination.starts_with(transcript::sessions_dir(source)),
+        "destination cannot be inside session files"
+    );
+    ensure!(
+        project_key(&destination) != project_key(source),
+        "relocation source and destination must differ"
+    );
+    Ok(destination)
+}
+
+fn lock_source_transcript(workspace: &Path, id: &str) -> Result<(bool, Option<File>)> {
+    let path = transcript::session_file_path(workspace, id);
+    // On windows the file being locked cannot be copied. Here, we give up
+    // consistency on windows, but still report whether the transcript exists.
+    if cfg!(windows) {
+        return match fs::metadata(path) {
+            Ok(metadata) => Ok((metadata.is_file(), None)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((false, None)),
+            Err(error) => Err(error.into()),
+        };
+    }
+    let lock = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
+        Err(error) => return Err(error.into()),
+    };
+    lock.try_lock().context("session is in use")?;
+    Ok((true, Some(lock)))
+}
+
+fn acquire_relocation_lock(app_data: &Path, id: &str) -> Result<File> {
+    let lock_path = relocation_lock_path(app_data, id);
+    if let Some(dir) = lock_path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock.try_lock().context("relocation is in progress")?;
+    Ok(lock)
+}
+
+#[allow(
+    clippy::create_dir,
+    reason = "each level is checked apart so a symlinked session directory is refused"
+)]
+fn prepare_relocation_destination(destination: &Path) -> Result<bool> {
+    let created = !destination.try_exists()?;
+    let result = (|| -> Result<()> {
+        if created {
+            fs::create_dir(destination).context("create relocation destination")?;
+        } else {
+            ensure!(
+                fs::symlink_metadata(destination)?.file_type().is_dir(),
+                "relocation destination is not a directory"
+            );
+        }
+        let target = transcript::sessions_dir(destination);
+        let relocation = transcript::relocation_dir(destination);
+        for dir in [target.parent().unwrap(), &target, &relocation] {
+            if !dir.try_exists()? {
+                fs::create_dir(dir)?;
+            }
+            ensure!(
+                fs::symlink_metadata(dir)?.file_type().is_dir(),
+                "invalid session directory"
+            );
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if created {
+            prune_created_destination(destination);
+        }
+        return Err(error);
+    }
+    Ok(created)
+}
+
+fn check_relocation_collision(destination: &Path, id: &str) -> Result<()> {
+    ensure!(
+        list_session_files(destination, id)?.is_empty(),
+        "session already exists in destination"
+    );
+    ensure!(
+        !transcript::relocation_metadata_path(destination, id).try_exists()?,
+        "session already exists in destination"
+    );
+    Ok(())
+}
+
+fn relocation_stage_path(destination: &Path, id: &str) -> PathBuf {
+    transcript::sessions_dir(destination).join(format!(".relocate-{id}"))
+}
+
+fn remove_relocation_stage(destination: &Path, id: &str) -> Result<()> {
+    let stage = relocation_stage_path(destination, id);
+    match fs::symlink_metadata(&stage) {
+        Ok(_) => remove_tree(&stage)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn prune_created_destination(destination: &Path) {
+    let sessions = transcript::sessions_dir(destination);
+    let _ = prune_tree_if_empty(&sessions);
+    let _ = prune_tree_if_empty(&transcript::relocation_dir(destination));
+    if let Some(sakana) = sessions.parent() {
+        let _ = prune_tree_if_empty(sakana);
+    }
+    let _ = prune_tree_if_empty(destination);
+}
+
+fn discard_destination_session(journal: &Relocation) -> Result<()> {
+    transcript::remove_session_files(&journal.destination, &journal.id)?;
+    remove_relocation_stage(&journal.destination, &journal.id)?;
+    remove_file_if_exists(&transcript::relocation_metadata_path(
+        &journal.destination,
+        &journal.id,
+    ))?;
+    if journal.created_destination {
+        prune_created_destination(&journal.destination);
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::create_dir,
+    reason = "the target path was checked to be absent so merging is refused"
+)]
+fn publish_tree_if_absent(source: &Path, target: &Path) -> Result<()> {
+    let kind = fs::symlink_metadata(source)?.file_type();
+    if kind.is_dir() {
+        match fs::symlink_metadata(target) {
+            Ok(meta) => ensure!(
+                meta.file_type().is_dir(),
+                "destination session path already exists"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(target)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            publish_tree_if_absent(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        flush_dir(target)?;
+    } else if kind.is_file() {
+        match fs::symlink_metadata(target) {
+            Ok(meta) => ensure!(
+                meta.file_type().is_file() && same_tree(source, target)?,
+                "destination session file differs"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::hard_link(source, target)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        anyhow::bail!("unsupported file type in relocation");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -628,6 +1078,281 @@ mod tests {
             store.list(Some(&project)).unwrap().len(),
             1,
             "only the transcript row, not the events sidecar"
+        );
+    }
+
+    const RELOCATION_ID: &str = "0000000001000-abcdef01";
+
+    fn relocation_fixture(root: &Path) -> (SessionStore, PathBuf) {
+        let source = root.join("source");
+        fs::create_dir_all(transcript::sessions_dir(&source)).unwrap();
+        fs::write(
+            transcript::session_file_path(&source, RELOCATION_ID),
+            "{\"type\":\"message\",\"ts\":1000,\"role\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+        let files = transcript::sessions_dir(&source).join(format!("{RELOCATION_ID}.files"));
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("attached.txt"), "attachment").unwrap();
+        fs::write(source.join("generated.txt"), "work product").unwrap();
+        fs::write(source.join("existing.txt"), "project file").unwrap();
+        let store = SessionStore::in_memory();
+        store.backfill(&source).unwrap();
+        store
+            .opened(
+                RELOCATION_ID,
+                &source,
+                &UiKind::Cli,
+                Some("test-model"),
+                Some("high"),
+            )
+            .unwrap();
+        store.rename(RELOCATION_ID, "My session").unwrap();
+        (store, source)
+    }
+
+    #[test]
+    fn relocation_keeps_attachments_and_metadata_but_leaves_workspace_files() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, source) = relocation_fixture(root.path());
+        let before = store.get(RELOCATION_ID).unwrap().unwrap();
+        let destination = root.path().join("destination");
+        store
+            .relocate_session(root.path(), RELOCATION_ID, &destination)
+            .unwrap();
+        let after = store.get(RELOCATION_ID).unwrap().unwrap();
+        assert_eq!(
+            after,
+            SessionRow {
+                project: destination.canonicalize().unwrap(),
+                ..before
+            }
+        );
+        assert!(!transcript::session_file_path(&source, RELOCATION_ID).exists());
+        assert!(transcript::session_file_path(&destination, RELOCATION_ID).exists());
+        assert_eq!(
+            fs::read_to_string(
+                transcript::sessions_dir(&destination)
+                    .join(format!("{RELOCATION_ID}.files/attached.txt"))
+            )
+            .unwrap(),
+            "attachment"
+        );
+        assert!(source.join("generated.txt").exists());
+        assert!(source.join("existing.txt").exists());
+        assert!(!destination.join("generated.txt").exists());
+        assert!(transcript::relocation_metadata_path(&destination, RELOCATION_ID).exists());
+        store.backfill(&source).unwrap();
+        assert!(store.list(Some(&source)).unwrap().is_empty());
+        assert!(!store
+            .recover_relocation(root.path(), RELOCATION_ID)
+            .unwrap());
+    }
+
+    #[test]
+    fn relocation_refuses_live_transcript_and_colliding_session() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, source) = relocation_fixture(root.path());
+        let destination = root.path().join("destination");
+        let transcript = transcript::Transcript::open(&source, RELOCATION_ID);
+        assert!(store
+            .relocate_session(root.path(), RELOCATION_ID, &destination)
+            .is_err());
+        assert!(!destination.exists());
+        drop(transcript);
+        fs::create_dir_all(transcript::sessions_dir(&destination)).unwrap();
+        let existing = transcript::session_file_path(&destination, RELOCATION_ID);
+        fs::write(&existing, "existing").unwrap();
+        assert!(store
+            .relocate_session(root.path(), RELOCATION_ID, &destination)
+            .is_err());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "existing");
+        assert!(transcript::session_file_path(&source, RELOCATION_ID).exists());
+    }
+
+    #[test]
+    fn relocation_accepts_an_existing_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, source) = relocation_fixture(root.path());
+        let destination = root.path().join("destination");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("unrelated.txt"), "keep").unwrap();
+        store
+            .relocate_session(root.path(), RELOCATION_ID, &destination)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(destination.join("unrelated.txt")).unwrap(),
+            "keep"
+        );
+        assert!(transcript::session_file_path(&destination, RELOCATION_ID).exists());
+        assert!(!transcript::session_file_path(&source, RELOCATION_ID).exists());
+    }
+
+    fn stage_relocation(app_data: &Path, source: &Path, destination: &Path) {
+        fs::create_dir_all(destination).unwrap();
+        let target = transcript::sessions_dir(destination);
+        fs::create_dir_all(&target).unwrap();
+        let stage = relocation_stage_path(destination, RELOCATION_ID);
+        fs::create_dir_all(&stage).unwrap();
+        let entries: Vec<PathBuf> = list_session_files(source, RELOCATION_ID)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path())
+            .collect();
+        for entry in entries {
+            copy_tree(&entry, &stage.join(entry.file_name().unwrap())).unwrap();
+        }
+        let journal_path = relocation_journal_path(app_data, RELOCATION_ID);
+        let journal = Relocation {
+            id: RELOCATION_ID.into(),
+            source: source.into(),
+            destination: destination.into(),
+            created_destination: true,
+            ready: true,
+            moved_at_ms: 0,
+        };
+        write_atomic(&journal_path, &serde_json::to_vec(&journal).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn recovery_finishes_after_files_moved_before_index_update() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, source) = relocation_fixture(root.path());
+        let destination = root.path().join("destination");
+        stage_relocation(root.path(), &source, &destination);
+        transcript::remove_session_files(&source, RELOCATION_ID).unwrap();
+        assert!(store
+            .recover_relocation(root.path(), RELOCATION_ID)
+            .unwrap());
+        assert_eq!(
+            store.get(RELOCATION_ID).unwrap().unwrap().project,
+            destination.canonicalize().unwrap()
+        );
+        assert!(transcript::relocation_metadata_path(&destination, RELOCATION_ID).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_finishes_ready_relocation_without_locking_source() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, source) = relocation_fixture(root.path());
+        let destination = root.path().join("destination");
+        stage_relocation(root.path(), &source, &destination);
+
+        assert!(store
+            .recover_relocation(root.path(), RELOCATION_ID)
+            .unwrap());
+
+        assert!(!transcript::session_file_path(&source, RELOCATION_ID).exists());
+        assert!(transcript::session_file_path(&destination, RELOCATION_ID).exists());
+        assert_eq!(
+            store.get(RELOCATION_ID).unwrap().unwrap().project,
+            destination.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn recovery_abandons_relocation_when_source_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, source) = relocation_fixture(root.path());
+        let destination = root.path().join("destination");
+        stage_relocation(root.path(), &source, &destination);
+        fs::write(
+            transcript::session_file_path(&source, RELOCATION_ID),
+            "new records",
+        )
+        .unwrap();
+        assert!(store
+            .recover_relocation(root.path(), RELOCATION_ID)
+            .unwrap());
+        assert_eq!(
+            fs::read_to_string(transcript::session_file_path(&source, RELOCATION_ID)).unwrap(),
+            "new records"
+        );
+        assert!(!destination.exists());
+        assert_eq!(
+            store.get(RELOCATION_ID).unwrap().unwrap().project,
+            source.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn recovery_discards_only_incomplete_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, source) = relocation_fixture(root.path());
+        let destination = root.path().join("destination");
+        fs::create_dir_all(&destination).unwrap();
+        let stage = relocation_stage_path(&destination, RELOCATION_ID);
+        fs::create_dir_all(stage.join(format!("{RELOCATION_ID}.files"))).unwrap();
+        fs::write(
+            stage.join(format!("{RELOCATION_ID}.files/partial")),
+            "partial",
+        )
+        .unwrap();
+        let journal_path = relocation_journal_path(root.path(), RELOCATION_ID);
+        let journal = Relocation {
+            id: RELOCATION_ID.into(),
+            source: source.clone(),
+            destination: destination.clone(),
+            created_destination: true,
+            ready: false,
+            moved_at_ms: 0,
+        };
+        write_atomic(&journal_path, &serde_json::to_vec(&journal).unwrap()).unwrap();
+        assert!(store
+            .recover_relocation(root.path(), RELOCATION_ID)
+            .unwrap());
+        assert!(!destination.exists());
+        assert!(transcript::session_file_path(&source, RELOCATION_ID).exists());
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn recovery_without_a_journal_creates_no_lock_and_ignores_missing_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::in_memory();
+        assert!(!store
+            .recover_relocation(root.path(), "missing-session")
+            .unwrap());
+        assert!(!relocation_lock_path(root.path(), "missing-session").exists());
+    }
+
+    #[test]
+    fn relocation_refuses_destination_inside_attachments() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, source) = relocation_fixture(root.path());
+        let destination =
+            transcript::sessions_dir(&source).join(format!("{RELOCATION_ID}.files/archive"));
+        assert!(store
+            .relocate_session(root.path(), RELOCATION_ID, &destination)
+            .is_err());
+        assert!(!destination.exists());
+        assert!(transcript::session_file_path(&source, RELOCATION_ID).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocation_failure_keeps_source_and_does_not_follow_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, source) = relocation_fixture(root.path());
+        std::os::unix::fs::symlink(
+            source.join("existing.txt"),
+            transcript::sessions_dir(&source).join(format!("{RELOCATION_ID}.files/link")),
+        )
+        .unwrap();
+        let destination = root.path().join("destination");
+        assert!(store
+            .relocate_session(root.path(), RELOCATION_ID, &destination)
+            .is_err());
+        assert!(transcript::session_file_path(&source, RELOCATION_ID).exists());
+        assert_eq!(
+            store.get(RELOCATION_ID).unwrap().unwrap().project,
+            source.canonicalize().unwrap()
+        );
+        assert!(!destination.exists());
+        assert_eq!(
+            fs::read_to_string(source.join("existing.txt")).unwrap(),
+            "project file"
         );
     }
 }

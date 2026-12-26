@@ -16,9 +16,10 @@ pub(super) const SYNC_END: &str = "\x1b[?2026l";
 pub(super) const CURSOR_HIDE: &str = "\x1b[?25l";
 pub(super) const CURSOR_SHOW: &str = "\x1b[?25h";
 
-/// Erase from the cursor to the end of the screen (ED 0) — including the
-/// remainder of the cursor's own row.
-pub(super) const ERASE_BELOW: &str = "\x1b[0J";
+/// Erase the cursor's row and every row below it, leaving the cursor at the
+/// row's start. The row goes first and ED 0 starts one column in: tmux
+/// archives the whole screen when ED 0 arrives at the first cell.
+pub(super) const ERASE_BELOW: &str = "\x1b[2K\x1b[1C\x1b[0J\r";
 
 /// Erase the cursor's whole row (EL 2).
 pub(super) const ERASE_ROW: &str = "\x1b[2K";

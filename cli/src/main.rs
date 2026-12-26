@@ -67,18 +67,23 @@ fn main() -> Result<()> {
 async fn run(args: Cli) -> Result<()> {
     providers::check()?;
 
-    // Web search is on unless the flag or `[runtime.client] web_search =
-    // false` in the user config turns it off.
+    // Bare runs never include the provider's web-search tool.
     #[derive(Default, serde::Deserialize)]
     struct ClientConfig {
         web_search: Option<bool>,
     }
-    let web_search = !args.no_web_search
+    let web_search = !args.bare
+        && !args.no_web_search
         && global_config_path()
             .and_then(|path| load_runtime_section::<ClientConfig>(&path, "client").ok()?)
             .and_then(|config| config.web_search)
             .unwrap_or(true);
-    let saved = prefs::load();
+    let (saved, listed) = if args.bare {
+        // Use the catalog for context limits only.
+        (prefs::ModelPrefs::default(), Vec::new())
+    } else {
+        (prefs::load(), model_catalog::model_ids())
+    };
     let (model, effort, model_named) = resolve_model(
         [
             args.model.clone(),
@@ -90,7 +95,7 @@ async fn run(args: Cli) -> Result<()> {
             std::env::var("SAKANA_REASONING_EFFORT").ok(),
             saved.reasoning_effort.filter(|e| !e.trim().is_empty()),
         ],
-        &model_catalog::model_ids(),
+        &listed,
     );
     let client = spawn::ClientSettings {
         model,
@@ -125,6 +130,7 @@ async fn run(args: Cli) -> Result<()> {
                 client,
                 engine,
                 headless::Options {
+                    bare: args.bare,
                     json: args.json,
                     output_last_message: args.output_last_message,
                     store: open_store(args.json),

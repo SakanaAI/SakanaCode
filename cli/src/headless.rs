@@ -43,6 +43,8 @@ use schema::{outcome_word, turn_failed};
 
 /// Headless run options.
 pub struct Options {
+    /// Use a minimal prompt and only shell and file tools, without middleware.
+    pub bare: bool,
     /// Emit codex-aligned JSON Lines instead of human text.
     pub json: bool,
     /// Write the final assistant message to this path if the run completes.
@@ -95,19 +97,28 @@ async fn run_inner(
     engine: Option<String>,
     opts: &Options,
 ) -> Result<()> {
+    if opts.bare
+        && engine
+            .as_deref()
+            .is_some_and(|e| !matches!(e.trim(), "" | "builtin"))
+    {
+        anyhow::bail!("--bare requires the builtin engine");
+    }
     let prompt = match prompt {
         Some(p) if p != "-" => p,
         _ => read_stdin_prompt().await?,
     };
     // Headless runs fail on malformed project activation because there is no
     // interactive surface on which to report a degraded configuration.
-    match crate::module::middleware_health(&cwd) {
-        crate::module::MiddlewareHealth::Ok => {}
-        crate::module::MiddlewareHealth::ConfigError(e) => {
-            anyhow::bail!("cannot read middleware config: {e}");
-        }
-        crate::module::MiddlewareHealth::Broken(modules) => {
-            anyhow::bail!("user middleware failed to load: {}", modules.join("; "));
+    if !opts.bare {
+        match crate::module::middleware_health(&cwd) {
+            crate::module::MiddlewareHealth::Ok => {}
+            crate::module::MiddlewareHealth::ConfigError(e) => {
+                anyhow::bail!("cannot read middleware config: {e}");
+            }
+            crate::module::MiddlewareHealth::Broken(modules) => {
+                anyhow::bail!("user middleware failed to load: {}", modules.join("; "));
+            }
         }
     }
     // Mirrors the middleware gate above; `--json` turns this into a
@@ -125,18 +136,13 @@ async fn run_inner(
             crate::update::VERSION
         ))
         .with_retry();
-    // Only for the model catalog; no picker reads the answer.
-    drop(crate::tui::spawn_model_discovery());
-    // The permission mode binds as the session policy at spawn — the same
-    // seam the TUI and the GUI use.
-    let mut convo = spawn::spawn(
-        client,
-        &cwd,
-        mode,
-        allow_network,
-        engine,
-        Arc::clone(&opts.store),
-    );
+    let store = Arc::clone(&opts.store);
+    let mut convo = if opts.bare {
+        spawn::spawn_bare(client, &cwd, mode, allow_network, store)?
+    } else {
+        drop(crate::tui::spawn_model_discovery());
+        spawn::spawn(client, &cwd, mode, allow_network, engine, store)
+    };
     let mut log = EventLog::beside(convo.transcript_path());
     let mut out = tokio::io::stdout();
 

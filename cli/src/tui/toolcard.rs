@@ -91,7 +91,7 @@ const CONTENT_TOOLS: [&str; 4] = ["read_file", "read_image", "Read", "Read image
 const SHELL_TOOLS: [&str; 4] = ["bash", "powershell", "Ran", "Command"];
 
 /// UI ticks the running circle spends bright, then dim (the 90ms cadence).
-const PULSE_TICKS: u64 = 6;
+pub(super) const PULSE_TICKS: u64 = 6;
 
 /// `line` or `lines` — a skipped-lines note nobody has to read twice.
 const fn plural(n: usize) -> &'static str {

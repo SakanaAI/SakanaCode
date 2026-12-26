@@ -106,14 +106,14 @@ enum Flow {
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
-    /// One frame: the Ctrl+O view on the alternate screen while it is open,
-    /// else the chat.
+    /// One frame: the Ctrl+O or `/agents` view on the alternate screen while
+    /// it is open, else the chat.
     ///
     /// The chat's committed rows are only printed by its own frames, so the
     /// rows a turn commits under the view wait in the transcript and print,
     /// in order, on the first frame after it closes.
     fn draw(&mut self) -> Result<()> {
-        match (self.app.tool_view_open(), self.alt.is_some()) {
+        match (self.app.full_screen_open(), self.alt.is_some()) {
             (true, false) => {
                 // The `/resume` move: the tail leaves with the screen and is
                 // repainted from the same row when the chat comes back.
@@ -128,7 +128,7 @@ impl Runtime {
                 let app = &mut self.app;
                 alt.draw(|frame| {
                     let area = frame.area();
-                    app.render_tool_view(area, frame.buffer_mut());
+                    app.render_full_screen(area, frame.buffer_mut());
                 })
             }
             None => self.draw_if_ready(),

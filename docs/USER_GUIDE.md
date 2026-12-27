@@ -146,7 +146,7 @@ sakana resume "auth refactor" # Reopen a session by its /rename title or short s
 sakana resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
 ```
 
-Sessions created in a project directory store their transcripts under that project (`<project>/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
+Sessions created in a project directory store their transcripts under that project (`<project>/.sakana/sessions/`) and can be resumed across CLI and Desktop runs. If the project has no `.sakana/.gitignore`, opening a session creates one that makes Git ignore the session records, the prompt history, and the file itself, so you need `git add -f` to share the file.
 
 ### Slash Commands
 

@@ -4,6 +4,7 @@
 //!   resume [ID]        → reopen a past session; no id opens the picker.
 //!                        `--fork` opens a copy of it instead.
 //!   exec [PROMPT] / -p → one headless turn; prompt from stdin when piped.
+//!   acp                → serve the Agent Client Protocol on stdio.
 //!   login [--manual]   → store an API key on this machine.
 //!   logout             → remove the stored API key.
 //!   module list|check  → inspect middleware / validate Wasm (middleware + engine).
@@ -120,6 +121,7 @@ async fn run(args: Cli) -> Result<()> {
     let cwd = working_dir(args.cwd.as_deref()).map_err(fail)?;
 
     match command {
+        Some(Command::Acp) => acp::run().await,
         Some(Command::Exec { prompt }) => {
             headless::run(
                 cwd,

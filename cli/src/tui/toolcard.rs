@@ -24,6 +24,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::theme::{self, glyph};
 use super::{markdown, ui};
+use crate::textutils::clip_text;
 
 /// Lifecycle status — drives the header mark.
 pub enum CardStatus {
@@ -483,31 +484,6 @@ fn clip_path(path: &str, max: usize) -> String {
         .or_else(|| path.char_indices().map(|(at, _)| &path[at..]).find(fits))
         .unwrap_or_default();
     format!("…{tail}")
-}
-
-/// `text` in at most `max` display columns, cut with an ellipsis when longer.
-/// A wide glyph that would straddle the edge is dropped whole.
-pub(in crate::tui) fn clip_text(text: &str, max: usize) -> String {
-    let full: usize = text
-        .chars()
-        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-        .sum();
-    if full <= max {
-        return text.to_string();
-    }
-    let room = max.saturating_sub(1);
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > room {
-            break;
-        }
-        used += w;
-        out.push(ch);
-    }
-    out.push('…');
-    out
 }
 
 /// Clip `content` to `width` DISPLAY columns without splitting a wide glyph:

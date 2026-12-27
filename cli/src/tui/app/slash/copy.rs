@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 
 use super::super::App;
-use crate::headless::without_pragmas;
+use crate::pragma::without_pragmas;
 use crate::tui::terminal::emit;
 
 /// Copy the latest reply to the clipboard, as the model wrote it.

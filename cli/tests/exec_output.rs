@@ -27,7 +27,7 @@ fn only_a_completed_run_replaces_the_output_file() {
 
     // The model announces its work and calls a tool, then the API fails.
     let rejected = "400 Bad Request\r\nConnection: close\r\n\r\noffline failure".to_owned();
-    let failed = exec(cwd, [interim(), rejected]);
+    let failed = exec(cwd, &[], [interim(), rejected]);
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
     assert!(
         String::from_utf8_lossy(&failed.stdout).contains("Let me look."),
@@ -40,13 +40,47 @@ fn only_a_completed_run_replaces_the_output_file() {
     );
 
     let answer = stream(&[json!({"type": "response.output_text.delta", "delta": "Final notes."})]);
-    let completed = exec(cwd, [interim(), answer]);
+    let completed = exec(cwd, &[], [interim(), answer]);
     assert!(completed.status.success(), "{completed:?}");
     assert_eq!(fs::read_to_string(&notes).unwrap(), "Final notes.");
 }
 
-/// Run `sakana exec -o notes.md`, answering its model requests in order.
-fn exec(cwd: &Path, replies: [String; 2]) -> Output {
+#[test]
+fn every_output_drops_the_session_title_pragma() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let pragma = r#"<!--pragma[@std/session-title] {"title":"Exact OK reply"}-->"#;
+    let reply =
+        |text: &str| stream(&[json!({"type": "response.output_text.delta", "delta": text})]);
+    let answer = format!("OK\n\n{pragma}");
+
+    let text = exec(cwd, &[], [reply(&answer)]);
+    assert!(text.status.success(), "{text:?}");
+    assert_eq!(String::from_utf8_lossy(&text.stdout), "OK\n");
+    assert_eq!(fs::read_to_string(cwd.join("notes.md")).unwrap(), "OK");
+
+    let json = exec(cwd, &["--json"], [reply(&answer)]);
+    assert!(json.status.success(), "{json:?}");
+    assert_eq!(agent_messages(&json), ["OK"]);
+    assert_eq!(fs::read_to_string(cwd.join("notes.md")).unwrap(), "OK");
+
+    let pragma_only = exec(cwd, &["--json"], [reply(pragma)]);
+    assert!(pragma_only.status.success(), "{pragma_only:?}");
+    assert!(agent_messages(&pragma_only).is_empty(), "{pragma_only:?}");
+}
+
+fn agent_messages(run: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["item"]["type"] == "agent_message")
+        .map(|line| line["item"]["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Run `sakana exec -o notes.md` with extra `flags`, answering its model
+/// requests in order.
+fn exec<const N: usize>(cwd: &Path, flags: &[&str], replies: [String; N]) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -86,6 +120,7 @@ fn exec(cwd: &Path, replies: [String; 2]) -> Output {
         .env_remove("SAKANA_MODEL")
         .env_remove("SAKANA_REASONING_EFFORT")
         .args(["exec", "draft", "-o", "notes.md"])
+        .args(flags)
         .output()
         .unwrap()
 }

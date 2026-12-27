@@ -947,6 +947,16 @@ mod tests {
         assert!(held.is_some());
         assert!(lock(root.path(), false).unwrap().is_none());
         drop(held);
-        assert!(lock(root.path(), false).unwrap().is_some());
+        // The lock belongs to the open file description, so a child that a
+        // parallel test forked while `held` was open keeps it until it execs.
+        // Dropping must still free the lock, only not within the same instant.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while lock(root.path(), false).unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock outlived its holder"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

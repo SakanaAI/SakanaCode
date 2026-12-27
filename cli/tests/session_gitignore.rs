@@ -1,8 +1,10 @@
 //! Git sees the project's own files in `.sakana/`, not the session records.
 //!
-//! These tests start Git. They are not unit tests because a child process holds
-//! a duplicate of every open transcript lock until it execs, and that fails the
-//! unit tests that reopen a transcript.
+//! These tests start Git. They are not unit tests of `core` because a child
+//! process holds a duplicate of every open transcript lock until it execs, and
+//! that fails the unit tests that reopen a transcript. They are not in
+//! `core/tests/` because Clippy would then also check `core` without `cfg(test)`,
+//! where Windows has an unused function.
 
 use std::path::Path;
 use std::process::Command;

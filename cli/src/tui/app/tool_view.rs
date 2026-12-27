@@ -19,11 +19,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
-use super::super::toolcard::{clip_text, Detail};
+use super::super::toolcard::Detail;
 use super::super::{theme, ui, working};
 use super::op::Operation;
 use super::tool::{tool_items, Item};
 use super::{App, Block};
+use crate::textutils::clip_text;
 
 /// Where the reader is: the call that is open and the rows on screen.
 pub(super) struct ToolView {

@@ -13,6 +13,8 @@ use super::super::verbosity::Verbosity;
 use super::super::{banner, edits, fish, markdown, theme, ui, working};
 use super::op::{Operation, TurnState};
 use super::App;
+use crate::textutils::{clip_text, one_line};
+use crate::tool_summary::{lead_field, summarize_args};
 
 /// A committed scrollback entry, stored by SOURCE (not painted text) so it can
 /// be re-rendered at any width. Variants grow as event kinds land.
@@ -923,7 +925,7 @@ impl App {
                     Style::default().fg(theme::dim()),
                 ),
                 Span::styled(
-                    toolcard::clip_text(&flat, (width as usize).saturating_sub(2)),
+                    clip_text(&flat, (width as usize).saturating_sub(2)),
                     Style::default().fg(theme::dim()),
                 ),
             ]));
@@ -995,44 +997,6 @@ pub(super) fn row_name(tool: &str) -> &str {
     }
 }
 
-/// The input of a sub-agent tool call: the agent's name and the first line
-/// of its task, or the agents a wait is for.
-fn sub_agent_summary(tool: &str, args: &str) -> Option<String> {
-    let args: Value = serde_json::from_str(args).ok()?;
-    match tool {
-        "spawn_sub_agent" | "run_sub_agent" => {
-            let name = args.get("name")?.as_str()?;
-            let task = args
-                .get("instruction")
-                .and_then(Value::as_str)
-                .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
-                .unwrap_or_default();
-            Some(format!("{name}  {task}"))
-        }
-        "wait_sub_tasks" => {
-            let ids: Vec<&str> = args
-                .get("subtask_ids")?
-                .as_array()?
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            Some(ids.join(", "))
-        }
-        _ => None,
-    }
-}
-
-/// A tool's input as one line: what a sub-agent call names, else the first
-/// common field a JSON call carries (see [`lead_field`]), else the raw
-/// arguments.
-fn summarize_args(tool: &str, args: &str) -> String {
-    let lead = sub_agent_summary(tool, args).or_else(|| {
-        let fields = serde_json::from_str::<Value>(args).ok()?;
-        lead_field(fields.as_object()?).map(|(_, value)| value.to_owned())
-    });
-    one_line_clip(lead.as_deref().unwrap_or(args), 80)
-}
-
 /// The file a call's row leads with, relative to the workspace `cwd`. Whole:
 /// the card cuts a path to the room it has, keeping the filename.
 fn lead_path(args: &str, cwd: &Path) -> Option<String> {
@@ -1066,33 +1030,6 @@ fn every_arg(args: &str) -> String {
         return args.trim().to_owned();
     }
     rows.join("\n")
-}
-
-/// The field that says what a call is about (command/path/pattern/…),
-/// the first of them a call carries as a string.
-fn lead_field(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, &str)> {
-    [
-        "command",
-        "cmd",
-        "path",
-        "file_path",
-        "pattern",
-        "query",
-        "url",
-        "name",
-    ]
-    .into_iter()
-    .find_map(|key| Some((key, fields.get(key)?.as_str()?)))
-}
-
-/// Flatten whitespace and clip to `max` chars, appending `…` on overflow.
-fn one_line_clip(s: &str, max: usize) -> String {
-    toolcard::clip_text(&one_line(s), max)
-}
-
-/// `s` on one line: each run of whitespace is one space.
-fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -1223,30 +1160,17 @@ mod tests {
         );
     }
 
+    /// A line break in a value is kept for the Ctrl+O view.
     #[test]
-    fn summarize_args_probes_json_fields() {
-        assert_eq!(summarize_args("bash", r#"{"command":"ls -la"}"#), "ls -la");
-        assert_eq!(
-            summarize_args("bash", r#"{"file_path":"/a/b.rs"}"#),
-            "/a/b.rs"
-        );
-        assert_eq!(summarize_args("bash", r#"{"pattern":"foo.*"}"#), "foo.*");
-        assert_eq!(
-            summarize_args("bash", "just plain   text"),
-            "just plain text"
-        );
-        // A line break in the value is a line break, flattened for the row
-        // and kept for the Ctrl+O view.
-        assert_eq!(summarize_args("bash", r#"{"command":"a\nb"}"#), "a b");
+    fn every_arg_keeps_line_breaks() {
         assert_eq!(every_arg(r#"{"command":"a\nb"}"#), "a\nb");
     }
 
     /// The open call lists every argument, so two reads of one file at
-    /// different ranges read apart; the row keeps to the lead field.
+    /// different ranges read apart.
     #[test]
     fn every_arg_lists_the_rest_after_the_lead_field() {
         let read = r#"{"path":"src/a.rs","offset":120,"limit":40}"#;
-        assert_eq!(summarize_args("read_file", read), "src/a.rs");
         assert_eq!(every_arg(read), "src/a.rs\nlimit: 40\noffset: 120");
         assert_eq!(
             every_arg(r#"{"subtask_ids":["a","b"]}"#),
@@ -1295,21 +1219,11 @@ mod tests {
         assert_eq!(open.last().unwrap(), "│ old_string not found");
     }
 
-    /// A sub-agent call reads as the agent it is about, not as raw JSON.
     #[test]
-    fn sub_agent_calls_name_their_agents() {
-        let spawn = r#"{"name":"auth","system_prompt":"You trace code.","instruction":"\nTrace the refresh.\nReport the file."}"#;
+    fn rows_are_named_for_what_the_tool_did() {
         for tool in ["spawn_sub_agent", "run_sub_agent"] {
             assert_eq!(row_name(tool), "Agent");
-            assert_eq!(summarize_args(tool, spawn), "auth Trace the refresh.");
         }
-        assert_eq!(
-            summarize_args(
-                "wait_sub_tasks",
-                r#"{"subtask_ids":["auth-01","relay-02"],"timeout_ms":10000}"#
-            ),
-            "auth-01, relay-02"
-        );
         assert_eq!(row_name("bash"), "Ran");
         assert_eq!(row_name("read_file"), "Read");
         assert_eq!(row_name("write_file"), "Wrote");
@@ -1317,16 +1231,6 @@ mod tests {
         assert_eq!(row_name("apply_patch"), "Edited");
         assert_eq!(row_name("read_image"), "Read image");
         assert_eq!(row_name("read_skill"), "Read skill");
-        // Arguments that do not parse fall back to the plain summary.
-        assert_eq!(summarize_args("spawn_sub_agent", "not json"), "not json");
-    }
-
-    #[test]
-    fn one_line_clip_flattens_and_clips() {
-        assert_eq!(one_line_clip("a b   c", 80), "a b c");
-        let clipped = one_line_clip(&"x".repeat(200), 10);
-        assert_eq!(clipped.chars().count(), 10);
-        assert!(clipped.ends_with('…'));
     }
 
     // ── block cache ──

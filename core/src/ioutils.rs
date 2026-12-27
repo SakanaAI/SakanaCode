@@ -12,12 +12,16 @@ use tokio_util::sync::CancellationToken;
 ///
 /// Missing parent directories are created. The new contents go to a temporary
 /// sibling and are renamed over `path`, so a reader sees either the old file
-/// or the new one, never a partial write.
+/// or the new one, never a partial write. The file and its containing directory
+/// are synchronized before returning where directory synchronization is
+/// supported.
 ///
 /// # Errors
 ///
 /// When the parent directory cannot be created, the temporary file cannot be
-/// written, or the rename fails.
+/// written or synchronized, the rename fails, or the containing directory
+/// cannot be synchronized. If directory synchronization fails, the new file
+/// may already have replaced the old one.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     write_atomic_with(path, contents, false)
 }
@@ -38,12 +42,11 @@ fn write_atomic_with(path: &Path, contents: &[u8], private: bool) -> io::Result<
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path names no file"))?;
-    if let Some(parent) = path
+    let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
     // A random nonce keeps concurrent writers apart. `create_new` then refuses
     // a name another process planted instead of writing through it.
     let nonce: u64 = rand::random();
@@ -64,7 +67,8 @@ fn write_atomic_with(path: &Path, contents: &[u8], private: bool) -> io::Result<
         file.sync_all()?;
         // Windows cannot rename a file that is still open.
         drop(file);
-        std::fs::rename(&temporary, path)
+        std::fs::rename(&temporary, path)?;
+        crate::pathutils::flush_dir(parent)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);

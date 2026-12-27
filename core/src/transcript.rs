@@ -765,12 +765,14 @@ fn ignore_session_records(cwd: &Path) {
     let written = Dir::open_ambient_dir(cwd, ambient_authority())
         // Confined to `cwd`: a symlink on the way cannot take the file outside it.
         .and_then(|root| {
-            root.open_with(
+            let mut file = root.open_with(
                 &path,
                 cap_std::fs::OpenOptions::new().write(true).create_new(true),
-            )
-        })
-        .and_then(|mut file| file.write_all(GITIGNORE_CONTENTS.as_bytes()));
+            )?;
+            file.write_all(GITIGNORE_CONTENTS.as_bytes())
+                // Later sessions would leave a cut file alone.
+                .inspect_err(|_| drop(root.remove_file(&path)))
+        });
     match written {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
             // Not on stderr, which `exec --json` keeps silent.

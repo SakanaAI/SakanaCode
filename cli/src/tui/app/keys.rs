@@ -447,10 +447,10 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::super::super::ui;
-    use super::super::super::verbosity::Verbosity;
     use super::super::modal::{Modal, Panel};
     use super::super::slash;
     use super::super::test_support::*;
+    use super::super::verbosity::Verbosity;
     use super::*;
 
     #[tokio::test]

@@ -179,11 +179,12 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | Level | Successful calls | Failed calls |
 | --- | --- | --- |
 | `normal` (default) | One row, with an edit's diff or the last lines of the output | One row, with the last lines of the error |
-| `quiet` | Calls in a row share one row, such as `5 tool calls  Read 2, Ran 3`; an edit keeps its own row | One row with the exit code; a failure without one keeps its error |
+| `quiet` | Calls in a row share one row, such as `5 tool calls  Read 2, Ran 3`; edits and agents keep their own rows | One row with the exit code; a failure without one keeps its error |
 
 - At every level, a run of only file reads shares one row with the file names and a line count.
 - `Ctrl+O` shows every tool call in full at any level. It does not list the provider's web searches, so a search that shares a row in `quiet` does not show its query.
 - A call counts as failed when it reports a non-zero exit code. `cargo test | tail` exits with `0` even when a test fails, so `quiet` shows it as successful.
+- A call that needs approval or was cut short did not finish. `quiet` keeps its row and the message, and marks it as failed.
 - Rows already printed do not change until the terminal's width does, which prints the chat again.
 
 ### CLI Keyboard Shortcuts

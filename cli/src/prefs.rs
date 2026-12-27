@@ -89,10 +89,18 @@ fn write_to(path: &Path, prefs: &Prefs) -> Result<()> {
     let parent = path.parent().context("state file has no parent dir")?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("create state dir {}", parent.display()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("rename into {}", path.display()))?;
-    Ok(())
+    // Another terminal may save at the same time: one name for both would mix
+    // their writes.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let saved = std::fs::write(&tmp, json)
+        .with_context(|| format!("write {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("rename into {}", path.display()))
+        });
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    saved
 }
 
 #[cfg(test)]
@@ -140,6 +148,27 @@ mod tests {
         std::fs::write(&path, "{ not valid json ]").unwrap();
         assert_eq!(load_from(&path), Prefs::default(), "malformed file");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The name every process used to share can be another one's: a save does
+    /// not touch it, and leaves no file of its own behind.
+    #[test]
+    fn a_save_writes_through_a_file_of_its_own() {
+        let path = temp_state();
+        let dir = path.parent().unwrap();
+        let shared = path.with_extension("json.tmp");
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&shared, "half of a").unwrap();
+        save_to(&path, "fugu", None).expect("save");
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "half of a");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+
+        // A directory in the way fails the rename.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        save_to(&path, "fugu", None).expect_err("not a file");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Each command saves its own pick and keeps the other's.

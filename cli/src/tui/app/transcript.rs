@@ -9,9 +9,9 @@ use serde_json::Value;
 
 use super::super::notice::Notice;
 use super::super::toolcard::{self, CardStatus, CardView, Detail};
-use super::super::verbosity::Verbosity;
 use super::super::{banner, edits, fish, markdown, theme, ui, working};
 use super::op::{Operation, TurnState};
+use super::verbosity::Verbosity;
 use super::App;
 use crate::textutils::{clip_text, one_line};
 use crate::tool_summary::{lead_field, summarize_args};
@@ -147,7 +147,7 @@ fn render_block(
         } => {
             // The exit code isn't passed separately: the card reads it off
             // the bash output's first line.
-            let status = if *is_error {
+            let status = if verbosity.shows_failed(output, *is_error) {
                 CardStatus::Error
             } else {
                 CardStatus::Ok
@@ -155,11 +155,11 @@ fn render_block(
             out.extend(tool_card(
                 tool,
                 args,
-                Some(output),
+                Some(&verbosity.settled_output(tool, output)),
                 status,
                 *duration,
                 width as usize,
-                settled_detail(tool, output, *is_error, verbosity),
+                verbosity.settled_detail(tool, output, *is_error),
                 cwd,
             ));
         }
@@ -215,7 +215,8 @@ fn search_row(
 
 /// One tool call's card, at the [`Detail`] the caller shows: a transcript or
 /// running row, or the Ctrl+O view's shut row or open call. A row names its
-/// file relative to the workspace `cwd`.
+/// file relative to the workspace `cwd`. An edit's row without a diff, one
+/// that failed or is a header alone, names what the edit does to the file.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tool_card(
     tool: &str,
@@ -238,13 +239,15 @@ pub(super) fn tool_card(
         (edits::EDIT_CONTEXT, Some(cwd))
     };
     let edit = edits::preview(tool, args, context, edit_cwd);
-    let (input, input_is_path) = match &edit {
-        Some(edit) => (edit.header.clone(), true),
-        None if open => (every_arg(args), false),
-        None => row_input(tool, args, cwd),
+    let has_diff = open || (matches!(detail, Detail::Row) && !matches!(status, CardStatus::Error));
+    let (name, (input, input_is_path)) = match &edit {
+        Some(edit) if !has_diff => (edit.change.verb, (edit.change.files.clone(), true)),
+        Some(edit) => (row_name(tool), (edit.header.clone(), true)),
+        None if open => (row_name(tool), (every_arg(args), false)),
+        None => (row_name(tool), row_input(tool, args, cwd)),
     };
     toolcard::render(CardView {
-        tool: row_name(tool),
+        tool: name,
         input: &input,
         input_is_path,
         result,
@@ -261,21 +264,6 @@ fn row_input(tool: &str, args: &str, cwd: &Path) -> (String, bool) {
     match lead_path(args, cwd) {
         Some(path) => (one_line(&path), true),
         None => (summarize_args(tool, args), false),
-    }
-}
-
-/// How much of a finished call its transcript row shows at `verbosity`.
-fn settled_detail(tool: &str, output: &str, is_error: bool, verbosity: &Verbosity) -> Detail {
-    match verbosity {
-        Verbosity::Normal => Detail::Row,
-        // Failing tests and greps are routine, so the exit code in the header
-        // has to do. A failure without one is explained only by its text.
-        Verbosity::Quiet
-            if is_error && !toolcard::header_says_exit_code(row_name(tool), output) =>
-        {
-            Detail::Row
-        }
-        Verbosity::Quiet => Detail::Header,
     }
 }
 
@@ -341,26 +329,18 @@ fn is_ok_read_file(block: &Block) -> bool {
     )
 }
 
-/// Whether a call of `tool` that succeeds joins its neighbors' row at
-/// [`Verbosity::Quiet`]. An edit keeps a row of its own, which names its file.
-fn folds_when_quiet(tool: &str) -> bool {
-    !matches!(tool, "edit_file" | "apply_patch" | "write_file")
-}
-
 /// Whether `block` shares a transcript row with the blocks around it that do
 /// too (see [`render_run`]).
 fn joins_run(block: &Block, verbosity: &Verbosity) -> bool {
-    match (verbosity, block) {
-        (
-            Verbosity::Quiet,
-            Block::Tool {
-                tool,
-                is_error: false,
-                ..
-            },
-        ) => folds_when_quiet(tool),
-        (Verbosity::Quiet, Block::WebSearch { failed: false, .. }) => true,
-        _ => is_ok_read_file(block),
+    match block {
+        Block::Tool {
+            tool,
+            output,
+            is_error,
+            ..
+        } => verbosity.folds_settled(tool, output, *is_error),
+        Block::WebSearch { failed, .. } => verbosity.folds_search(*failed),
+        _ => false,
     }
 }
 
@@ -776,12 +756,17 @@ impl App {
     /// for a single call, or with nothing running.
     fn running_run(&self, turn: &TurnState, width: u16) -> Option<Vec<Line<'static>>> {
         let transcript = &self.transcript;
-        if transcript.verbosity != Verbosity::Quiet {
-            return None;
-        }
         let held = &transcript.blocks[transcript.open_run_from()..];
-        let tools = || turn.tools.iter().filter(|t| folds_when_quiet(&t.tool));
-        let searches = || turn.searches.live().iter().filter(|s| !s.failed);
+        let verbosity = &transcript.verbosity;
+        let tools = || {
+            turn.tools
+                .iter()
+                .filter(|t| verbosity.folds_running(&t.tool))
+        };
+        let searches = || {
+            let live = turn.searches.live().iter();
+            live.filter(|s| verbosity.folds_search(s.failed))
+        };
         let live = tools().count() + searches().count();
         if live == 0 || held.len() + live < 2 {
             return None;
@@ -846,13 +831,8 @@ impl App {
                     &self.cwd,
                 )
             }));
-            // A body would flash by and go once the call settles without it.
-            let detail = match transcript.verbosity {
-                Verbosity::Normal => Detail::Row,
-                Verbosity::Quiet => Detail::Header,
-            };
             for lt in &turn.tools {
-                if folds && folds_when_quiet(&lt.tool) {
+                if folds && transcript.verbosity.folds_running(&lt.tool) {
                     continue;
                 }
                 out.push(Line::raw(""));
@@ -863,12 +843,12 @@ impl App {
                     CardStatus::Running(self.anim_frame),
                     None,
                     width as usize,
-                    detail,
+                    transcript.verbosity.running_detail(),
                     &self.cwd,
                 ));
             }
             for search in turn.searches.live() {
-                if folds && !search.failed {
+                if folds && transcript.verbosity.folds_search(search.failed) {
                     continue;
                 }
                 out.push(Line::raw(""));
@@ -1711,9 +1691,6 @@ mod tests {
     /// text.
     #[tokio::test]
     async fn quiet_keeps_edits_and_failures_on_their_own_rows() {
-        for tool in ["edit_file", "apply_patch", "write_file"] {
-            assert!(!folds_when_quiet(tool), "{tool}");
-        }
         let mut app = mk_turn(Verbosity::Quiet);
         run_command(&mut app, "ls", 0);
         run_command(&mut app, "pwd", 0);
@@ -1741,6 +1718,137 @@ mod tests {
                 "│ command timed out after 5s",
             ]
         );
+    }
+
+    /// A finished call with no exit code.
+    fn finish(app: &mut App, tool: &str, args: Value, output: &str) {
+        begin(app, tool, tool, args);
+        app.on_core_event(ev(
+            "s",
+            EventMsg::ToolCallEnd {
+                call_id: tool.into(),
+                output: output.into(),
+                exit_code: None,
+                images: Vec::new(),
+            },
+        ));
+    }
+
+    /// A call held back for approval reports no failure. It keeps its own row
+    /// and its text, so it does not pass for one that ran.
+    #[tokio::test]
+    async fn quiet_shows_calls_that_need_approval() {
+        let mut app = mk_turn(Verbosity::Quiet);
+        let held = "tool call requires approval by middleware @x/guard: pushes";
+        run_command(&mut app, "ls", 0);
+        let push = serde_json::json!({ "command": "git push --force" });
+        finish(&mut app, "bash", push, held);
+        run_command(&mut app, "pwd", 0);
+        finish(&mut app, "deploy", serde_json::json!({}), held);
+        let write = serde_json::json!({ "path": "a.rs", "content": "" });
+        finish(&mut app, "write_file", write, held);
+        let edit = serde_json::json!({"file_path": "b.rs", "old_string": "a", "new_string": "b"});
+        finish(&mut app, "edit_file", edit, held);
+        read_file(&mut app, "c.rs");
+        finish(
+            &mut app,
+            "read_file",
+            serde_json::json!({ "path": "d.rs" }),
+            held,
+        );
+        let text = format!("│ {held}");
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            [
+                "● Ran  ls",
+                "● Ran  failed  git push --force",
+                &text,
+                "● Ran  pwd",
+                "● deploy  failed  {}",
+                &text,
+                "● Wrote  failed  a.rs",
+                &text,
+                "● Edited  failed  b.rs",
+                &text,
+                "● Read  c.rs  2 lines",
+                "● Read  failed  d.rs",
+                &text,
+            ]
+        );
+    }
+
+    /// Agents stay in sight like edits, and a wait says how each one ended.
+    #[tokio::test]
+    async fn quiet_keeps_agents_and_how_they_ended() {
+        let mut app = mk_turn(Verbosity::Quiet);
+        run_command(&mut app, "ls", 0);
+        let agent = |name: &str| serde_json::json!({ "name": name, "instruction": "Run them" });
+        finish(&mut app, "spawn_sub_agent", agent("tests"), "spawned");
+        finish(&mut app, "run_sub_agent", agent("docs"), "All good.");
+        let ids = ["tests", "docs"].map(|name| format!("{name}-0123456789abcdef"));
+        let wait = serde_json::json!({ "subtask_ids": ids });
+        begin(&mut app, "w", "wait_sub_tasks", wait.clone());
+        let names = "tests-0123456789abcdef, docs-0123456789abcdef";
+        assert_eq!(live_rows(&app), [format!("○ Wait for agents  {names}")]);
+        let report = serde_json::json!({
+            &ids[0]: "aborted",
+            &ids[1]: "completed",
+        });
+        end(&mut app, "w", &report.to_string(), 0);
+        run_command(&mut app, "pwd", 0);
+        app.on_core_event(ev("s", EventMsg::TurnComplete));
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            [
+                "● Ran  ls",
+                "● Agent  tests Run them",
+                "● Agent  docs Run them",
+                &format!("● Wait for agents  {names}"),
+                "│ completed: docs",
+                "│ aborted: tests",
+                "● Ran  pwd",
+            ]
+        );
+    }
+
+    /// Without its diff, an edit's row still says what happened to the file.
+    #[tokio::test]
+    async fn quiet_tells_added_deleted_and_moved_files_apart() {
+        let mut app = mk_turn(Verbosity::Quiet);
+        for ops in [
+            "*** Add File: src/app.py\n+x",
+            "*** Delete File: src/app.py",
+            "*** Update File: src/app.py\n*** Move to: src/main.py\n@@\n-a\n+b",
+        ] {
+            let input = format!("*** Begin Patch\n{ops}\n*** End Patch");
+            let args = serde_json::json!({ "input": input });
+            finish(&mut app, "apply_patch", args, "Success.");
+        }
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            [
+                "● Added  src/app.py",
+                "● Deleted  src/app.py",
+                "● Edited  src/app.py → src/main.py",
+            ]
+        );
+
+        // One that did not happen has no diff at any level.
+        let input = "*** Begin Patch\n*** Delete File: src/old.py\n*** End Patch";
+        let args = serde_json::json!({ "input": input });
+        let held = "tool call requires approval by middleware @x/guard";
+        finish(&mut app, "apply_patch", args, held);
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            ["● Deleted  failed  src/old.py", &format!("│ {held}")]
+        );
+
+        // Normal keeps the names, and its diffs tell them apart.
+        app.transcript.set_verbosity(Verbosity::Normal);
+        let normal = rows(&app.recent_committed_lines(80, 1_000));
+        let names: Vec<_> = normal.iter().filter(|row| row.contains("app.py")).collect();
+        assert_eq!(names[0], "● Edited  src/app.py");
+        assert!(!normal.iter().any(|row| row.contains('→')), "{normal:#?}");
     }
 
     /// Calls running at once count in the open run's row, which names the

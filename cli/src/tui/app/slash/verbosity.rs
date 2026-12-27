@@ -1,8 +1,8 @@
 //! `/verbosity` — pick how much of the tool calls the chat shows.
 
-use super::super::super::verbosity::Verbosity;
 use super::super::modal::{Modal, Panel};
 use super::super::picker::VerbosityPicker;
+use super::super::verbosity::Verbosity;
 use super::{App, Block};
 
 /// Bare opens the picker; `/verbosity <level>` applies the level without one.

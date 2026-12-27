@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use sakanacode_core::model_catalog;
 
 use super::super::ui;
-use super::super::verbosity::Verbosity;
+use super::verbosity::Verbosity;
 
 /// Fallback models when discovery hasn't answered. Mirrors the GUI's fallback
 /// list (`src/lib/state.ts`).

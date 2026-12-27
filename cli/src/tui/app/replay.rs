@@ -135,6 +135,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
+    /// Calls that never got to their end are not counted as done in quiet: one
+    /// an interrupt answered, and one the core answers for a session that was
+    /// cut off.
+    #[tokio::test]
+    async fn replay_in_quiet_shows_calls_that_were_cut_short() {
+        let deploy = |id: &str| calls("", id, "deploy", r#"{"name":"site"}"#);
+        let (cwd, id) = seed(
+            "replay_cut_short",
+            &[
+                message("user", "ship it"),
+                deploy("c1"),
+                result("c1", None, "done"),
+                deploy("c2"),
+                result("c2", None, "tool call aborted"),
+                calls("", "c3", "run_sub_agent", r#"{"name":"docs"}"#),
+            ],
+        );
+        let mut app = mk_in(cwd.clone());
+        app.restore_verbosity(Some("quiet"));
+        app.show_resumed_session(id);
+        let rows: Vec<String> = app
+            .take_unflushed_lines(80)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        for row in [
+            "● deploy  site",
+            "● deploy  failed  site",
+            "│ tool call aborted",
+            "● Agent  failed  docs",
+        ] {
+            assert!(rows.iter().any(|r| r.trim_end() == row), "{row}: {rows:#?}");
+        }
+        assert!(
+            rows.iter().any(|r| r.contains("agent_aborted")),
+            "{rows:#?}"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
     /// The replayed view pairs each tool call back with its result and drops
     /// the system prompt — what the user reads is the conversation, not the
     /// plumbing.

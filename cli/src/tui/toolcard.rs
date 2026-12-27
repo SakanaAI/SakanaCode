@@ -133,23 +133,24 @@ fn parse_elapsed(line: &str) -> Option<Duration> {
 /// header says instead. It leads the result unless a layer that shortened it
 /// put a notice above; there, the `elapsed` line after it is what tells it
 /// from output. Any other tool's result is its own, whatever lines it holds.
-fn exit_code_line(tool: &str, lines: &[&str]) -> Option<usize> {
-    if !SHELL_TOOLS.contains(&tool) {
+fn exit_code_line<'a>(tool: &str, lines: impl Iterator<Item = &'a str> + Clone) -> Option<usize> {
+    if !is_shell_tool(tool) {
         return None;
     }
-    lines.iter().enumerate().position(|(at, l)| {
-        l.starts_with("exit code ")
-            && (at == 0
-                || lines
-                    .get(at + 1)
-                    .is_some_and(|l| parse_elapsed(l).is_some()))
+    let next = lines.clone().skip(1).chain([""]);
+    lines.zip(next).enumerate().position(|(at, (line, next))| {
+        line.starts_with("exit code ") && (at == 0 || parse_elapsed(next).is_some())
     })
+}
+
+/// Whether `tool` runs commands, which report an exit code in their result.
+pub(super) fn is_shell_tool(tool: &str) -> bool {
+    SHELL_TOOLS.contains(&tool)
 }
 
 /// Whether the header of `tool`'s card says the exit code found in `result`.
 pub(super) fn header_says_exit_code(tool: &str, result: &str) -> bool {
-    let lines: Vec<&str> = result.split('\n').collect();
-    exit_code_line(tool, &lines).is_some()
+    exit_code_line(tool, result.split('\n')).is_some()
 }
 
 /// Render the activity row(s). Returns one `Line` per visual row.
@@ -201,7 +202,7 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
 
     // The shell tool's result carries `exit code N` and `elapsed N.Ns`, which
     // the header says instead. A notice above them stays in the body.
-    let shell_head = exit_code_line(view.tool, &lines);
+    let shell_head = exit_code_line(view.tool, lines.iter().copied());
     let exit_code = shell_head.map(|at| lines[at]);
     let elapsed = shell_head
         .and_then(|at| lines.get(at + 1))

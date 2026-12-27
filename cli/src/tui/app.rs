@@ -23,6 +23,7 @@ mod tool;
 mod tool_view;
 mod transcript;
 mod usage;
+mod verbosity;
 
 use std::path::PathBuf;
 use std::sync::Arc;

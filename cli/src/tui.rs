@@ -25,7 +25,6 @@ mod terminal;
 mod theme;
 mod toolcard;
 mod ui;
-mod verbosity;
 mod working;
 
 use std::path::PathBuf;

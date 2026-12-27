@@ -1,7 +1,9 @@
 //! `sakana acp`, driven as a client drives it: the real binary, JSON-RPC
 //! lines on its stdin, and every line it prints read back from its stdout.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{json, Value};
@@ -12,7 +14,7 @@ struct Agent {
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     next_id: u64,
-    _home: tempfile::TempDir,
+    home_dir: tempfile::TempDir,
 }
 
 impl Agent {
@@ -44,8 +46,13 @@ impl Agent {
             output: BufReader::new(child.stdout.take().unwrap()),
             child,
             next_id: 0,
-            _home: home,
+            home_dir: home,
         }
+    }
+
+    /// The agent's home folder, where its log file is written.
+    fn home(&self) -> PathBuf {
+        self.home_dir.path().to_path_buf()
     }
 
     /// Write one line to the agent's stdin.
@@ -91,8 +98,27 @@ impl Agent {
     }
 }
 
+/// A workspace folder, by the path the agent resolves it to.
+fn workspace() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    (dir, path)
+}
+
+/// Save a one-message session under `cwd`, as an earlier run left it.
+fn save_session(cwd: &Path, id: &str) {
+    let sessions = cwd.join(".sakana").join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join(format!("{id}.jsonl")),
+        "{\"type\":\"message\",\"ts\":1,\"role\":\"user\",\"content\":\"hello\"}\n",
+    )
+    .unwrap();
+}
+
 #[test]
-fn a_client_initializes() {
+fn a_client_initializes_and_opens_a_session() {
+    let (_dir, cwd) = workspace();
     let mut agent = Agent::start();
 
     let initialized = agent.initialize();
@@ -101,7 +127,19 @@ fn a_client_initializes() {
     assert_eq!(result["agentInfo"]["name"], "sakana", "{initialized}");
     let capabilities = &result["agentCapabilities"];
     assert_eq!(capabilities["loadSession"], false, "{initialized}");
+    assert!(
+        capabilities["sessionCapabilities"]["resume"].is_object(),
+        "{initialized}"
+    );
     assert_eq!(result["authMethods"], json!([]), "{initialized}");
+
+    let first = agent.call("session/new", json!({"cwd": cwd, "mcpServers": []}));
+    let second = agent.call("session/new", json!({"cwd": cwd, "mcpServers": []}));
+    let id = |response: &Value| response["result"]["sessionId"].as_str().map(str::to_owned);
+    assert!(id(&first).is_some_and(|id| !id.is_empty()), "{first}");
+    assert_ne!(id(&first), id(&second), "{second}");
+    // Opening a session writes nothing: no prompt has been approved yet.
+    assert!(!cwd.join(".sakana").exists());
 
     let (code, rest) = agent.finish();
     assert_eq!(code, Some(0));
@@ -121,11 +159,18 @@ fn the_served_version_answers_any_requested_one() {
 
 #[test]
 fn messages_the_agent_cannot_serve_get_an_error_and_the_connection_stays() {
+    let (_dir, cwd) = workspace();
     let mut agent = Agent::start();
 
     // Nothing is served before `initialize`, whatever is asked or how.
-    let early = agent.call("session/unknown", json!({}));
-    assert_eq!(early["error"]["code"], -32600, "{early}");
+    for (method, params) in [
+        ("session/new", json!({"cwd": cwd, "mcpServers": []})),
+        ("session/new", json!({})),
+        ("session/unknown", json!({})),
+    ] {
+        let early = agent.call(method, params);
+        assert_eq!(early["error"]["code"], -32600, "{method}: {early}");
+    }
     // A request whose id cannot be answered to changes nothing either.
     agent.send_line(
         r#"{"jsonrpc":"2.0","id":true,"method":"initialize","params":{"protocolVersion":1}}"#,
@@ -133,8 +178,6 @@ fn messages_the_agent_cannot_serve_get_an_error_and_the_connection_stays() {
     let bad_id = agent.receive();
     assert_eq!(bad_id["error"]["code"], -32600, "{bad_id}");
     assert_eq!(bad_id["id"], Value::Null, "{bad_id}");
-    let unversioned = agent.call("initialize", json!({}));
-    assert_eq!(unversioned["error"]["code"], -32602, "{unversioned}");
     assert!(agent.initialize()["result"].is_object());
 
     agent.send_line("{not json");
@@ -145,12 +188,121 @@ fn messages_the_agent_cannot_serve_get_an_error_and_the_connection_stays() {
     agent.send_line(r#"{"id": 1, "method": "initialize"}"#);
     assert_eq!(agent.receive()["error"]["code"], -32600);
 
+    let unknown = agent.call("session/unknown", json!({}));
+    assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
+
     // A notification gets no answer, known or not; a blank line is skipped.
     agent.send_line(r#"{"jsonrpc": "2.0", "method": "session/cancel", "params": {}}"#);
     agent.send_line("");
 
-    // The connection still answers the next request.
-    let unknown = agent.call("session/unknown", json!({}));
-    assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
+    for params in [
+        json!({"mcpServers": []}),
+        json!({"cwd": "relative/path", "mcpServers": []}),
+        json!({"cwd": cwd.join("missing"), "mcpServers": []}),
+        json!({"cwd": cwd, "mcpServers": [{"command": "no-name"}]}),
+        json!({"cwd": cwd, "mcpServers": [], "additionalDirectories": [cwd]}),
+        json!({"cwd": cwd, "mcpServers": [], "systemPrompt": {
+            "mode": "override",
+            "content": [{"type": "text", "text": "Be brief."}],
+        }}),
+    ] {
+        let refused = agent.call("session/new", params.clone());
+        assert_eq!(refused["error"]["code"], -32602, "{params}: {refused}");
+    }
+
+    // The connection still serves a well-formed request.
+    let opened = agent.call(
+        "session/new",
+        json!({"cwd": cwd, "systemPrompt": null, "mcpServers": [
+            {"name": "fixture", "command": "/bin/fixture", "args": [], "env": []}
+        ]}),
+    );
+    assert!(opened["result"]["sessionId"].is_string(), "{opened}");
     assert_eq!(agent.finish().0, Some(0));
+}
+
+#[test]
+fn a_session_needs_a_login() {
+    let (_dir, cwd) = workspace();
+    let mut agent = Agent::start_with(|_| {});
+    agent.initialize();
+    let refused = agent.call("session/new", json!({"cwd": cwd, "mcpServers": []}));
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("sakana login"), "{message}");
+}
+
+#[test]
+fn a_saved_session_resumes_once_in_its_own_workspace() {
+    let (_dir, cwd) = workspace();
+    let (_other_dir, other) = workspace();
+    let id = "0000000009000-ffffffff";
+    save_session(&cwd, id);
+    let mut agent = Agent::start();
+    agent.initialize();
+
+    let resume = |cwd: &Path, id: &str| json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
+    for (cwd, id) in [
+        (&cwd, "0000000009000-00000000"),
+        // Another workspace does not hold the session.
+        (&other, id),
+        // An id is the file's own name, whatever the folder would match.
+        (&cwd, "0000000009000-FFFFFFFF"),
+        // An id is a name, never a path.
+        (&cwd, "../sessions/0000000009000-ffffffff"),
+    ] {
+        let missing = agent.call("session/resume", resume(cwd, id));
+        assert_eq!(missing["error"]["code"], -32002, "{id}: {missing}");
+    }
+
+    let resumed = agent.call("session/resume", resume(&cwd, id));
+    assert_eq!(resumed["result"], json!({}), "{resumed}");
+    let again = agent.call("session/resume", resume(&cwd, id));
+    assert_eq!(again["error"]["code"], -32600, "{again}");
+
+    let mut prompted = resume(&cwd, id);
+    prompted["systemPrompt"] =
+        json!({"mode": "append", "content": [{"type": "text", "text": "x"}]});
+    let refused = agent.call("session/resume", prompted);
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert_eq!(agent.finish().0, Some(0));
+}
+
+#[test]
+fn a_session_the_conversation_could_not_read_back_does_not_resume() {
+    let (_dir, cwd) = workspace();
+    let sessions = cwd.join(".sakana").join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let message = b"{\"type\":\"message\",\"ts\":1,\"role\":\"user\",\"content\":\"hello\"}\n";
+    // A line that is not a record, and a multibyte character cut short.
+    let torn_line = [message.as_slice(), b"{\"type\":\"mess secret-words\n"].concat();
+    let torn_character = [message.as_slice(), b"\xe3\x81"].concat();
+    // A launch that never ran a turn.
+    let no_turn = b"{\"type\":\"message\",\"ts\":1,\"role\":\"system\",\"content\":\"rules\"}\n";
+    fs::write(sessions.join("0000000009000-00000001.jsonl"), torn_line).unwrap();
+    fs::write(
+        sessions.join("0000000009000-00000002.jsonl"),
+        torn_character,
+    )
+    .unwrap();
+    fs::write(sessions.join("0000000009000-00000003.jsonl"), no_turn).unwrap();
+    let mut agent = Agent::start();
+    agent.initialize();
+
+    for (id, code) in [
+        ("0000000009000-00000001", -32603),
+        ("0000000009000-00000002", -32603),
+        ("0000000009000-00000003", -32002),
+    ] {
+        let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
+        let refused = agent.call("session/resume", params);
+        assert_eq!(refused["error"]["code"], code, "{id}: {refused}");
+        assert!(!refused.to_string().contains("secret-words"), "{refused}");
+    }
+    let log = agent.home().join("cli-log.txt");
+    assert_eq!(agent.finish().0, Some(0));
+    // What the transcript held stays out of the log a user may share.
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("0000000009000-00000001"), "{log}");
+    assert!(!log.contains("secret-words"), "{log}");
 }

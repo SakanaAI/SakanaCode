@@ -11,6 +11,10 @@ const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 const INTERNAL_ERROR: i32 = -32603;
+/// ACP: the user has to sign in before the request can be served.
+const AUTH_REQUIRED: i32 = -32000;
+/// ACP: the request names something that does not exist.
+const RESOURCE_NOT_FOUND: i32 = -32002;
 
 /// The error half of a JSON-RPC response.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +49,14 @@ impl RpcError {
 
     pub(super) fn internal(message: impl Into<String>) -> Self {
         Self::new(INTERNAL_ERROR, message)
+    }
+
+    pub(super) fn auth_required(message: impl Into<String>) -> Self {
+        Self::new(AUTH_REQUIRED, message)
+    }
+
+    pub(super) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(RESOURCE_NOT_FOUND, message)
     }
 }
 

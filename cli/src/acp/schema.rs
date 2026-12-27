@@ -3,8 +3,11 @@
 //! Readers keep only the fields they act on and ignore the rest, so a client
 //! that sends a newer field is still served.
 
+use std::path::PathBuf;
+
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 
 /// The one protocol version served.
 pub(super) const PROTOCOL_VERSION: u16 = 1;
@@ -36,6 +39,7 @@ pub(super) struct AgentCapabilities {
     pub(super) load_session: bool,
     pub(super) prompt_capabilities: PromptCapabilities,
     pub(super) mcp_capabilities: McpCapabilities,
+    pub(super) session_capabilities: SessionCapabilities,
 }
 
 /// The content a prompt may carry besides text and resource links.
@@ -54,10 +58,64 @@ pub(super) struct McpCapabilities {
     pub(super) sse: bool,
 }
 
+/// The optional session methods served; a present member is a served one.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(super) struct SessionCapabilities {
+    pub(super) resume: Empty,
+}
+
+/// An object with no members.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(super) struct Empty {}
+
 /// The name and version of one side of the connection.
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Implementation {
     pub(super) name: &'static str,
     pub(super) title: &'static str,
     pub(super) version: &'static str,
+}
+
+/// `session/new` params.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NewSessionParams {
+    pub(super) cwd: PathBuf,
+    #[serde(default)]
+    pub(super) mcp_servers: Vec<McpServer>,
+    #[serde(default)]
+    pub(super) additional_directories: Vec<PathBuf>,
+    /// Instructions the client wants added to or put in place of the agent's.
+    #[serde(default)]
+    pub(super) system_prompt: Option<Value>,
+}
+
+/// `session/new` result.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NewSessionResult {
+    pub(super) session_id: String,
+}
+
+/// `session/resume` params.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ResumeSessionParams {
+    pub(super) session_id: String,
+    pub(super) cwd: PathBuf,
+    #[serde(default)]
+    pub(super) mcp_servers: Vec<McpServer>,
+    #[serde(default)]
+    pub(super) additional_directories: Vec<PathBuf>,
+    /// Instructions the client wants added to or put in place of the agent's.
+    #[serde(default)]
+    pub(super) system_prompt: Option<Value>,
+}
+
+/// An MCP server the client asks the agent to connect to.
+///
+/// Only the name is read; how to reach the server is not kept.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct McpServer {
+    pub(super) name: String,
 }

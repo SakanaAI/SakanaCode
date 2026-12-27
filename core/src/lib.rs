@@ -485,6 +485,70 @@ enabled = true
         assert!(completed, "turn did not emit TurnComplete");
     }
 
+    /// A slash command whose turn compacts before its first model call is
+    /// still expanded: the skills loader reads the command as the last message.
+    #[tokio::test]
+    async fn slash_command_is_expanded_when_its_turn_compacts_first() {
+        init_test_logger();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("ok"))
+            .mount(&server)
+            .await;
+
+        let cwd_guard = tempfile::tempdir().unwrap();
+        let cwd = cwd_guard.path().to_path_buf();
+        let skill_dir = cwd.join(".agents/skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: A demo skill.\n---\nbody",
+        )
+        .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = test_session(
+            LlmClient::new_http(server.uri(), "test-key", "test-model"),
+            cwd.clone(),
+            "command-compaction-e2e-session",
+            tx,
+        );
+        // Under the limit until the command's image is counted.
+        session.record(Message::user("earlier question"));
+        session.record_usage(&crate::client::protocol::Usage {
+            prompt_tokens: session.compact_limit() - 1_000,
+            ..Default::default()
+        });
+        assert!(!session.over_compact_limit());
+
+        std::fs::write(cwd.join("shot.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let image = crate::attachments::inspect(&cwd.join("shot.png")).unwrap();
+        let kept = crate::attachments::keep(&cwd, session.id(), vec![image]).unwrap();
+        run_turn(
+            &session,
+            "turn-1",
+            &crate::protocol::UserInputPayload::new("/demo")
+                .with_attachments(kept)
+                .with_is_cmd(true),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        let mut compactions = 0;
+        let mut skill_reads = 0;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event.msg, EventMsg::Compacted { .. }) {
+                compactions += 1;
+            }
+            if matches!(&event.msg, EventMsg::ToolCallBegin { tool, .. } if tool == "read_skill") {
+                skill_reads += 1;
+            }
+        }
+        assert_eq!(compactions, 1);
+        assert_eq!(skill_reads, 1);
+    }
+
     async fn mount_completion_mock(server: &MockServer, expected_context: String) {
         let mock_name = format!("chat completion with {expected_context}");
         Mock::given(method("POST"))

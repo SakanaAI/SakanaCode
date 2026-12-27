@@ -402,6 +402,7 @@ pub(crate) mod fixture {
     //! Sessions that started agents, written as the core writes them.
 
     use super::*;
+    use std::time::{Duration, Instant};
 
     /// A `spawn_sub_agent` or `run_sub_agent` call at `ts`.
     pub(crate) fn start(ts: u64, call_id: &str, tool: &str, name: &str, task: &str) -> String {
@@ -442,6 +443,19 @@ pub(crate) mod fixture {
         held
     }
 
+    /// End the agent `id` that [`hold`] keeps running.
+    pub(crate) fn release(cwd: &Path, id: &str, held: sakanacode_core::transcript::Transcript) {
+        drop(held);
+        // The lock belongs to the open file description, so a child that a
+        // parallel test forked while `held` was open keeps it until it execs.
+        let path = session_file_path(cwd, &session_of(id));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while is_running(&path) {
+            assert!(Instant::now() < deadline, "the lock outlived its holder");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Write agent `id`'s log.
     pub(crate) fn seed_agent(cwd: &Path, id: &str, lines: &[String]) {
         crate::sessions::fixture::write(cwd, &session_of(id), lines);
@@ -450,7 +464,7 @@ pub(crate) mod fixture {
 
 #[cfg(test)]
 mod tests {
-    use super::fixture::{end, hold, seed_agent, spawned, start};
+    use super::fixture::{end, hold, release, seed_agent, spawned, start};
     use super::*;
     use crate::sessions::fixture::{message_at, write};
 
@@ -578,7 +592,7 @@ mod tests {
         assert_eq!(summary(&agents), [(TESTER, 0, Status::Running)]);
         assert_eq!(agents[0].events.len(), 2);
 
-        drop(held);
+        release(cwd, TESTER, held);
         assert_eq!(summary(&logs.list("main")), [(TESTER, 0, Status::Done)]);
     }
 
@@ -601,7 +615,7 @@ mod tests {
 
         lines.push(r#"{"type":"message","ts":13,"ro"#.to_owned());
         seed_agent(cwd, TESTER, &lines);
-        drop(held);
+        release(cwd, TESTER, held);
         let agents = logs.list("main");
         assert_eq!(summary(&agents), [(TESTER, 0, Status::Stopped)]);
         assert_eq!(agents[0].events.len(), 1);

@@ -18,13 +18,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use sakanacode_core::protocol::EventMsg;
 
-use super::super::toolcard::{clip_row, clip_text, CardStatus, Detail, PULSE_TICKS};
+use super::super::toolcard::{clip_row, CardStatus, Detail, PULSE_TICKS};
 use super::super::{markdown, session_picker, theme, ui, working};
-use super::events::{compacted_note, error_note};
+use super::events::{call_failed, compacted_note, error_note};
 use super::tool_view::first_line;
 use super::transcript::{is_ok_read_file, tool_card, Transcript};
 use super::{App, Block};
 use crate::agents::{Agent, AgentLogs, Status};
+use crate::textutils::clip_text;
 
 /// How often the logs are read again.
 const REFRESH: Duration = Duration::from_secs(1);
@@ -57,7 +58,7 @@ struct LogView {
     max_top: usize,
     /// Stay at the end as the log grows, until the reader scrolls up.
     follow: bool,
-    /// Show each tool call whole rather than as its chat row.
+    /// Show each tool call whole rather than as a row.
     whole: bool,
     /// Rows the last frame showed, the size of a page.
     page: usize,
@@ -196,8 +197,10 @@ impl LogView {
             .get_or_insert_with(|| wrap(&agent.events, key, cwd));
         // Every entry changed height: stay on the one being read.
         if let Some(last) = last.filter(|last| !last.same_layout(wrapped)) {
-            let entry = last.starts.partition_point(|start| *start <= self.top);
-            let entry = entry.saturating_sub(1);
+            let next = last.starts.partition_point(|start| *start <= self.top);
+            let shown = next.checked_sub(1).map_or(0, |at| last.starts[at]);
+            // Reads that share a row start together: the first of them.
+            let entry = last.starts.partition_point(|start| *start < shown);
             self.top = wrapped.starts.get(entry).copied().unwrap_or(self.top);
         }
 
@@ -301,7 +304,7 @@ fn fold(events: &[(u64, EventMsg)], running: bool) -> (Transcript, Vec<(&str, &s
             } => {
                 if let Some(at) = open.iter().position(|(id, ..)| id == call_id) {
                     let (_, tool, args) = open.remove(at);
-                    let is_error = exit_code.is_some_and(|code| code != 0);
+                    let is_error = call_failed(output, *exit_code);
                     settle(&mut blocks, tool, args, output, is_error);
                 }
             }
@@ -334,8 +337,8 @@ fn fold(events: &[(u64, EventMsg)], running: bool) -> (Transcript, Vec<(&str, &s
     (blocks, live)
 }
 
-/// Wrap a log: its finished entries as the chat paints them, or with every
-/// tool call whole.
+/// Wrap a log: its finished entries as the chat paints them at its `normal`
+/// verbosity, or with every tool call whole.
 fn wrap(events: &[(u64, EventMsg)], key: WrapKey, cwd: &Path) -> Wrapped {
     let (log, open) = fold(events, key.running);
     let blocks = log.blocks();
@@ -596,7 +599,7 @@ impl App {
 mod tests {
     use super::super::test_support::{ctrl, mk_in, typ};
     use super::*;
-    use crate::agents::fixture::{end, hold, seed_agent, spawned, start};
+    use crate::agents::fixture::{end, hold, release, seed_agent, spawned, start};
     use crate::sessions::fixture::{message_at, write};
     use crossterm::event::Event as CtEvent;
 
@@ -716,7 +719,7 @@ mod tests {
         let tester = row(&rows, "tester");
         assert!(tester.contains("stopped") && !tester.contains("0s"));
 
-        drop(held);
+        release(dir.path(), REVIEWER, held);
         refresh(&mut app);
         let rows = screen(&mut app, 80, 12);
         assert!(row(&rows, "reviewer").contains("done"));
@@ -847,6 +850,41 @@ mod tests {
         );
     }
 
+    /// Reads that share a row open on the first of them, not the last.
+    #[tokio::test]
+    async fn full_output_opens_a_run_of_reads_on_its_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = session(dir.path());
+        let output: String = (0..30).map(|n| format!("text {n}\n")).collect();
+        let mut lines = reviewer_log(0);
+        for name in ["first.rs", "second.rs", "third.rs"] {
+            let args = serde_json::json!({ "path": name }).to_string();
+            lines.push(crate::sessions::fixture::calls(
+                "",
+                name,
+                "read_file",
+                &args,
+            ));
+            lines.push(end(14, name, &output));
+        }
+        lines.extend((0..30).map(|i| message_at(15, "assistant", &format!("step {i} done"))));
+        seed_agent(dir.path(), REVIEWER, &lines);
+        open(&mut app);
+        press(&mut app, KeyCode::Enter);
+        screen(&mut app, 60, 14);
+        press(&mut app, KeyCode::Home);
+        screen(&mut app, 60, 14);
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Down);
+        }
+        let rows = screen(&mut app, 60, 14);
+        assert!(rows[3..5].concat().contains("3 files"), "{rows:#?}");
+
+        press(&mut app, KeyCode::Enter);
+        let rows = screen(&mut app, 60, 14);
+        assert!(rows[3..6].concat().contains("first.rs"), "{rows:#?}");
+    }
+
     /// Links show their label once, and nothing raw reaches the terminal.
     #[tokio::test]
     async fn a_log_paints_links_and_control_characters_plainly() {
@@ -885,6 +923,29 @@ mod tests {
         assert!(row(&screen(&mut app, 80, 12), "reviewer").contains("stopped"));
         press(&mut app, KeyCode::Enter);
         row(&screen(&mut app, 80, 12), "Error: no route");
+    }
+
+    /// A call that was blocked or interrupted did nothing, and its row says so
+    /// as it does in the chat, short and in full.
+    #[tokio::test]
+    async fn a_call_that_did_not_run_reads_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = session(dir.path());
+        let mut lines = reviewer_log(0);
+        lines.push(bash("t1", "git push"));
+        let blocked = "tool call requires approval by middleware guard: git push";
+        lines.push(end(14, "t1", blocked));
+        lines.push(bash("t2", "make clean"));
+        lines.push(end(15, "t2", "tool call aborted"));
+        seed_agent(dir.path(), REVIEWER, &lines);
+        open(&mut app);
+        press(&mut app, KeyCode::Enter);
+        for _ in 0..2 {
+            let rows = screen(&mut app, 80, 24);
+            let failed = rows.iter().filter(|r| r.starts_with("● Ran  failed"));
+            assert_eq!(failed.count(), 2, "{rows:#?}");
+            press(&mut app, KeyCode::Enter);
+        }
     }
 
     /// A session without agents says so, and the list fits a small screen:

@@ -46,6 +46,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `/agents` | Watch the sub-agents this session started: their status, and the selected one's log as it grows (`Esc` goes back; the agents keep running) |
 | `/model [name]` | Switch the model and reasoning effort |
 | `/effort [level]` | Switch the reasoning effort (`high`, `xhigh`) |
+| `/verbosity [level]` | Choose how much of the tool calls the chat shows (`normal`, `quiet`) |
 | `/compact` | Compact the conversation to free up context |
 | `/copy` | Copy the last response to the clipboard |
 | `/edit [seed]` | Edit the prompt in `$VISUAL` or `$EDITOR` |

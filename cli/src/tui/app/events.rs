@@ -8,6 +8,26 @@ use super::op::{Finish, Operation, TurnState};
 use super::{usage, App, Block, LiveTool};
 use crate::web_search::Search;
 
+/// The result of a call that an interrupt kept from running.
+const ABORTED: &str = "tool call aborted";
+
+/// How the result starts when a middleware held the call back for approval, or
+/// the session was cut off while the call ran.
+const UNFINISHED: [&str; 2] = [
+    "tool call requires approval by middleware ",
+    r#"{"error":{"code":"agent_aborted","#,
+];
+
+/// Whether a call failed, or did not run to its end.
+pub(super) fn call_failed(output: &str, exit_code: Option<i32>) -> bool {
+    match exit_code {
+        Some(code) => code != 0,
+        // Core reports an unfinished call without an exit code, as it does a
+        // file read that worked, so the text is the only sign.
+        None => output == ABORTED || UNFINISHED.iter().any(|start| output.starts_with(start)),
+    }
+}
+
 /// The note for a failed turn, live or replayed: a usage limit says when it
 /// resets; any other failure shows the core's message.
 pub(super) fn error_note(message: &str, error_code: &str, params: &serde_json::Value) -> String {
@@ -167,12 +187,11 @@ impl App {
             } => {
                 let done = self.op.turn_mut().and_then(|t| t.on_tool_end(&call_id));
                 if let Some(lt) = done {
-                    let is_error = matches!(exit_code, Some(code) if code != 0);
                     self.commit(Block::Tool {
                         tool: lt.tool,
                         args: lt.args,
+                        is_error: call_failed(&output, exit_code),
                         output,
-                        is_error,
                         duration: Some(lt.started.elapsed()),
                         seq: lt.seq,
                     });
@@ -1101,6 +1120,52 @@ mod tests {
             app.transcript.blocks(),
             [Block::Banner, Block::Tool { is_error: true, .. }]
         ));
+    }
+
+    /// A call that never ran, or was cut short, is an error block though it has
+    /// no exit code. A tool that reports success may print the same words.
+    #[tokio::test]
+    async fn an_unfinished_call_is_an_error_block() {
+        let held = "tool call requires approval by middleware @x/guard";
+        let cut = r#"{"error":{"code":"agent_aborted","message":"[agent aborted while tool call]","execution_status":"unknown"}}"#;
+        for (output, exit_code, failed) in [
+            (held, None, true),
+            ("tool call aborted", None, true),
+            (cut, None, true),
+            (held, Some(0), false),
+            ("done", None, false),
+            ("tool call aborted at 12:03, retrying", None, false),
+            (
+                "the log says: tool call requires approval by middleware @x/guard",
+                None,
+                false,
+            ),
+        ] {
+            let mut app = mk();
+            app.on_core_event(ev("s", EventMsg::TurnStarted));
+            app.on_core_event(ev(
+                "s",
+                EventMsg::ToolCallBegin {
+                    call_id: "c1".into(),
+                    tool: "deploy".into(),
+                    args: "{}".into(),
+                },
+            ));
+            app.on_core_event(ev(
+                "s",
+                EventMsg::ToolCallEnd {
+                    call_id: "c1".into(),
+                    output: output.into(),
+                    exit_code,
+                    images: Vec::new(),
+                },
+            ));
+            let blocks = app.transcript.blocks();
+            assert!(
+                matches!(blocks, [Block::Banner, Block::Tool { is_error, .. }] if *is_error == failed),
+                "{output} {exit_code:?}"
+            );
+        }
     }
 
     /// Calls commit as they finish and are numbered as they started; a later

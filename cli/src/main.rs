@@ -4,6 +4,7 @@
 //!   resume [ID]        → reopen a past session; no id opens the picker.
 //!                        `--fork` opens a copy of it instead.
 //!   exec [PROMPT] / -p → one headless turn; prompt from stdin when piped.
+//!   acp                → serve the Agent Client Protocol on stdio.
 //!   login [--manual]   → store an API key on this machine.
 //!   logout             → remove the stored API key.
 //!   module list|check  → inspect middleware / validate Wasm (middleware + engine).
@@ -17,6 +18,7 @@
 //!   --engine <engine>  → agent loop: `builtin` or a wasm engine manifest,
 //!                        imported exactly like the GUI's engine selector.
 
+mod acp;
 mod agents;
 mod cli;
 mod doctor;
@@ -25,10 +27,13 @@ mod history;
 mod licenses;
 mod logger;
 mod module;
+mod pragma;
 mod prefs;
 mod promotion_credit;
 mod sessions;
 mod spawn;
+mod textutils;
+mod tool_summary;
 mod tui;
 mod update;
 mod web_search;
@@ -41,7 +46,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use sakanacode_core::client::DEFAULT_MODEL;
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
@@ -66,7 +71,10 @@ fn main() -> Result<()> {
 }
 
 async fn run(args: Cli) -> Result<()> {
-    providers::check()?;
+    let exec = args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. }));
+    let json_exec = exec && args.json;
+    let fail = |error| headless::fail(error, json_exec);
+    providers::check().map_err(fail)?;
 
     // Web search is on unless the flag or `[runtime.client] web_search =
     // false` in the user config turns it off.
@@ -100,15 +108,6 @@ async fn run(args: Cli) -> Result<()> {
         web_search,
     };
 
-    // `-C/--cwd`: the workspace subcommands report on (and, later, the
-    // directory the agent's tools run in). Defaults to the process cwd.
-    let cwd = args
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    // Absolute, once: the sandbox changes root before it enters the folder,
-    // where a relative `-C project` would name `/project`.
-    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
     let mode = args.sandbox_mode();
     let allow_network = !args.deny_network;
     let engine = args.engine.clone();
@@ -120,8 +119,10 @@ async fn run(args: Cli) -> Result<()> {
         }),
         None => args.command,
     };
+    let cwd = working_dir(args.cwd.as_deref()).map_err(fail)?;
 
     match command {
+        Some(Command::Acp) => acp::run(client).await,
         Some(Command::Exec { prompt }) => {
             headless::run(
                 cwd,
@@ -223,6 +224,29 @@ async fn run(args: Cli) -> Result<()> {
             .await
         }
     }
+}
+
+/// The folder to work in: `-C DIR`, else the current one.
+///
+/// Fails when `DIR` is missing, is not a folder, or cannot be read.
+fn working_dir(dir: Option<&Path>) -> Result<PathBuf> {
+    // Absolute either way: the sandbox changes root before it enters the
+    // folder, where a relative `-C project` would name `/project`.
+    let Some(dir) = dir else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        return Ok(std::path::absolute(&cwd).unwrap_or(cwd));
+    };
+    std::fs::read_dir(dir)
+        .and_then(|_| {
+            // On Windows `canonicalize` gives a `\\?\` path, and `cmd.exe`
+            // cannot start in one.
+            if cfg!(windows) {
+                std::path::absolute(dir)
+            } else {
+                dir.canonicalize()
+            }
+        })
+        .with_context(|| format!("cannot use folder {}", dir.display()))
 }
 
 /// The shared session index, opened only for a run that lists or records

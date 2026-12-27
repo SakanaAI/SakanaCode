@@ -135,11 +135,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
-    /// Calls that never got to their end are not counted as done in quiet: one
+    /// Calls that never got to their end are not shown as done at any level: one
     /// an interrupt answered, and one the core answers for a session that was
     /// cut off.
     #[tokio::test]
-    async fn replay_in_quiet_shows_calls_that_were_cut_short() {
+    async fn replay_shows_calls_that_were_cut_short() {
         let deploy = |id: &str| calls("", id, "deploy", r#"{"name":"site"}"#);
         let (cwd, id) = seed(
             "replay_cut_short",
@@ -152,26 +152,31 @@ mod tests {
                 calls("", "c3", "run_sub_agent", r#"{"name":"docs"}"#),
             ],
         );
-        let mut app = mk_in(cwd.clone());
-        app.restore_verbosity(Some("quiet"));
-        app.show_resumed_session(id);
-        let rows: Vec<String> = app
-            .take_unflushed_lines(80)
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        for row in [
-            "● deploy  site",
-            "● deploy  failed  site",
-            "│ tool call aborted",
-            "● Agent  failed  docs",
-        ] {
-            assert!(rows.iter().any(|r| r.trim_end() == row), "{row}: {rows:#?}");
+        for level in ["normal", "quiet"] {
+            let mut app = mk_in(cwd.clone());
+            app.restore_verbosity(Some(level));
+            app.show_resumed_session(id.clone());
+            let rows: Vec<String> = app
+                .take_unflushed_lines(80)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            for row in [
+                "● deploy  site",
+                "● deploy  failed  site",
+                "│ tool call aborted",
+                "● Agent  failed  docs",
+            ] {
+                assert!(
+                    rows.iter().any(|r| r.trim_end() == row),
+                    "{level}, {row}: {rows:#?}"
+                );
+            }
+            assert!(
+                rows.iter().any(|r| r.contains("agent_aborted")),
+                "{level}: {rows:#?}"
+            );
         }
-        assert!(
-            rows.iter().any(|r| r.contains("agent_aborted")),
-            "{rows:#?}"
-        );
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
@@ -365,9 +370,9 @@ mod tests {
     }
 
     /// A recorded non-zero exit code replays as a failed card, the same mark
-    /// the live turn painted. The output's text decides nothing: a file that
-    /// merely holds the words is a read that passed. An empty assistant
-    /// message is not a block of its own.
+    /// the live turn painted. An exit code inside the output decides nothing: a
+    /// file that merely holds the words is a read that passed. An empty
+    /// assistant message is not a block of its own.
     #[tokio::test]
     async fn replay_marks_failed_tool_calls() {
         let (cwd, id) = seed(

@@ -32,8 +32,9 @@ pub enum Block {
         tool: String,
         args: String,
         output: String,
-        /// Derived from the exit code at event time; the code itself lives in
-        /// the output's first line (`exit code N`), so it isn't stored twice.
+        /// Whether the call failed or did not run to its end, decided at event
+        /// time. The exit code itself lives in the output's first line
+        /// (`exit code N`), so it isn't stored twice.
         is_error: bool,
         /// How long the call took. `None` for a replayed session: the
         /// transcript stores messages, not timings.
@@ -147,7 +148,7 @@ fn render_block(
         } => {
             // The exit code isn't passed separately: the card reads it off
             // the bash output's first line.
-            let status = if verbosity.shows_failed(output, *is_error) {
+            let status = if *is_error {
                 CardStatus::Error
             } else {
                 CardStatus::Ok
@@ -1734,8 +1735,8 @@ mod tests {
         ));
     }
 
-    /// A call held back for approval reports no failure. It keeps its own row
-    /// and its text, so it does not pass for one that ran.
+    /// A call held back for approval reads as failed. It keeps its own row and
+    /// its text, so it does not pass for one that ran.
     #[tokio::test]
     async fn quiet_shows_calls_that_need_approval() {
         let mut app = mk_turn(Verbosity::Quiet);
@@ -1773,6 +1774,42 @@ mod tests {
                 "● Read  c.rs  2 lines",
                 "● Read  failed  d.rs",
                 &text,
+            ]
+        );
+    }
+
+    /// In normal too, a call held back for approval reads as failed: no diff of
+    /// an edit that never happened, and no place among the files that were read.
+    #[tokio::test]
+    async fn normal_shows_calls_that_need_approval() {
+        let mut app = mk_turn(Verbosity::Normal);
+        let held = "tool call requires approval by middleware @x/guard: deletes";
+        let input = "*** Begin Patch\n*** Delete File: src/old.py\n*** End Patch";
+        let delete = serde_json::json!({ "input": input });
+        finish(&mut app, "apply_patch", delete, held);
+        let edit = serde_json::json!({"file_path": "b.rs", "old_string": "a", "new_string": "b"});
+        finish(&mut app, "edit_file", edit, held);
+        let push = serde_json::json!({ "command": "git push --force" });
+        finish(&mut app, "bash", push, held);
+        read_file(&mut app, "c.rs");
+        let read = serde_json::json!({ "path": "d.rs" });
+        finish(&mut app, "read_file", read, held);
+        read_file(&mut app, "e.rs");
+        app.on_core_event(ev("s", EventMsg::TurnComplete));
+        let text = format!("│ {held}");
+        assert_eq!(
+            rows(&app.take_unflushed_lines(80)),
+            [
+                "● Deleted  failed  src/old.py",
+                &text,
+                "● Edited  failed  b.rs",
+                &text,
+                "● Ran  failed  git push --force",
+                &text,
+                "● Read  c.rs  2 lines",
+                "● Read  failed  d.rs",
+                &text,
+                "● Read  e.rs  2 lines",
             ]
         );
     }
@@ -1833,7 +1870,7 @@ mod tests {
             ]
         );
 
-        // One that did not happen has no diff at any level.
+        // One that did not happen says so.
         let input = "*** Begin Patch\n*** Delete File: src/old.py\n*** End Patch";
         let args = serde_json::json!({ "input": input });
         let held = "tool call requires approval by middleware @x/guard";

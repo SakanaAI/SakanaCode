@@ -5,15 +5,6 @@ use std::collections::BTreeMap;
 
 use super::super::toolcard::{self, Detail};
 
-/// How the result starts when a call did not run to its end: a middleware held
-/// it back for approval, the turn was interrupted, or the session was cut off.
-// Core reports these without an exit code, so the text is the only sign.
-const UNFINISHED: [&str; 3] = [
-    "tool call requires approval by middleware ",
-    "tool call aborted",
-    r#"{"error":{"code":"agent_aborted","#,
-];
-
 /// A level of tool call detail in the chat.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) enum Verbosity {
@@ -66,12 +57,6 @@ impl Verbosity {
             Self::Quiet if header_says_enough(tool, output, is_error) => Detail::Header,
             Self::Normal | Self::Quiet => Detail::Row,
         }
-    }
-
-    /// Whether a finished call's row shows it as failed. In quiet, one that did
-    /// not run to its end does too.
-    pub(super) fn shows_failed(&self, output: &str, is_error: bool) -> bool {
-        is_error || (*self == Self::Quiet && is_unfinished(output))
     }
 
     /// The text a finished call's transcript row has for its `output`.
@@ -128,12 +113,7 @@ fn header_says_enough(tool: &str, output: &str, is_error: bool) -> bool {
         return toolcard::header_says_exit_code(tool, output);
     }
     // A wait succeeds even when the agents it reports on were aborted.
-    !is_error && tool != "wait_sub_tasks" && !is_unfinished(output)
-}
-
-/// Whether `output` says that the call did not run to its end.
-fn is_unfinished(output: &str) -> bool {
-    UNFINISHED.iter().any(|start| output.starts_with(start))
+    !is_error && tool != "wait_sub_tasks"
 }
 
 /// The agents a wait reports on, a line per status: `aborted: tests, docs`.
@@ -190,9 +170,6 @@ mod tests {
         assert!(!folds("bash", "exit code 1\nelapsed 0.1s\nno", true));
         assert!(!folds("bash", "", false), "no exit code");
         assert!(!folds("powershell", "held back", false), "no exit code");
-        for start in UNFINISHED {
-            assert!(!folds("deploy", &format!("{start} and more"), false));
-        }
         assert!(!folds("deploy", "no", true));
         for tool in [
             "edit_file",

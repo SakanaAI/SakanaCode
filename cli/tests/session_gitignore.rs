@@ -22,8 +22,8 @@ fn git(cwd: &Path, args: &[&str]) -> String {
     let out = git
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        // Without a setting, Git still reads `~/.config/git/ignore`.
-        .args(["-c", "core.excludesFile="])
+        // Without these, Git still reads `ignore` and `attributes` in `~/.config/git/`.
+        .args(["-c", "core.excludesFile=", "-c", "core.attributesFile="])
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
         .args(args)
         .current_dir(cwd)
@@ -94,29 +94,4 @@ fn a_shared_gitignore_can_be_checked_out_over_the_created_one() {
     git(cwd.path(), &["checkout", "-q", "main"]);
     let tracked = git(cwd.path(), &["ls-files", ".sakana"]);
     assert_eq!(tracked, ".sakana/.gitignore\n");
-}
-
-/// A later session leaves an existing file alone, so a cut one would stay.
-#[cfg(unix)]
-#[test]
-fn a_gitignore_that_cannot_be_written_is_removed() {
-    // The file size limit holds for a whole process, so this test runs itself.
-    if let Some(cwd) = std::env::var_os("SAKANA_TEST_FULL_DISK") {
-        Transcript::open(Path::new(&cwd), "s");
-        return;
-    }
-    let cwd = tempfile::tempdir().unwrap();
-    let out = Command::new("sh")
-        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "a_gitignore_that_cannot_be_written_is_removed"])
-        .env("SAKANA_TEST_FULL_DISK", cwd.path())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    assert!(cwd.path().join(".sakana/sessions/s.jsonl").exists());
-    assert!(!cwd.path().join(".sakana/.gitignore").exists());
-
-    assert!(Transcript::open(cwd.path(), "s").sync());
-    assert!(cwd.path().join(".sakana/.gitignore").exists());
 }

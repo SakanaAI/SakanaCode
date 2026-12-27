@@ -39,7 +39,7 @@ name = "apply_patch"
 description = """
 Choosing among the file tools: use `apply_patch` to change part of an existing file in place — one call may also change several files, or add, delete or move a file. Use `write_file` only for a new file or a full rewrite, never to change part of one. If another in-place editing tool is offered beside this one, they are equivalent — use whichever you prefer.
 
-Read the relevant code before editing it. An in-place update verifies its context anchors and normally does not require a registered `read_file` call. Replacing an existing file in full is refused unless this session has read or written it: read it with `read_file` first.
+Read the relevant code before editing it. An in-place update verifies its context anchors and normally does not require a registered `read_file` call. Before replacing an existing file in full, read it with `read_file` first.
 
 The `apply_patch` tool can be used to edit files.
 Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:

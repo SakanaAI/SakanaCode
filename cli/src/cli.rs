@@ -57,6 +57,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_web_search: bool,
 
+    /// Run exec or -p with a minimal prompt and only shell and file tools.
+    /// Disable middleware, external tools, repository instructions and web search.
+    #[arg(long, global = true)]
+    pub bare: bool,
+
     /// Engine that drives the agent loop: `builtin` (the default) or the path
     /// to a wasm engine module's manifest TOML (a GUI-style `wasm:` prefix is
     /// accepted). A broken engine fails the run; it never falls back.
@@ -274,6 +279,14 @@ impl Cli {
             clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
                 "'-p/--prompt' cannot be combined with a subcommand; use `exec` directly\n",
+            )
+            .exit();
+        }
+        if args.bare && args.prompt.is_none() && !matches!(args.command, Some(Command::Exec { .. }))
+        {
+            clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "'--bare' requires `exec` or `-p/--prompt`\n",
             )
             .exit();
         }

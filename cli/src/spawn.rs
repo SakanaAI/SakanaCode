@@ -19,6 +19,7 @@ use sakanacode_core::agent::{AgentState, UiKind};
 use sakanacode_core::client::LlmClient;
 use sakanacode_core::engine::EngineBuilder;
 use sakanacode_core::policy::Policy;
+use sakanacode_core::project_config::{global_config_path, MiddlewareActivation, ToolActivation};
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
@@ -215,6 +216,41 @@ pub fn spawn(
     store: Arc<SessionStore>,
 ) -> Conversation {
     Conversation::spawn_unchecked(agent_state(client, cwd, mode, allow_network, engine, store))
+}
+
+pub fn spawn_bare(
+    client: LlmClient,
+    cwd: &Path,
+    mode: PermissionMode,
+    allow_network: bool,
+    store: Arc<SessionStore>,
+) -> Result<Conversation> {
+    let mut tools = global_config_path()
+        .map(|path| ToolActivation::load(&path))
+        .transpose()?
+        .unwrap_or_default();
+    let allowed = [
+        "@std/fs",
+        "@std/apply-patch",
+        "@std/edit-file",
+        "@std/shell",
+        "@std/powershell",
+    ];
+    for module in sakanacode_core::tools::catalog::tool_modules(&tools) {
+        if module.source.is_some() || !allowed.contains(&module.id.as_str()) {
+            tools.set_module_enabled(module.id, false);
+        }
+    }
+    let state = AgentState::new(client, cwd)
+        .with_middleware_activation_config(MiddlewareActivation {
+            enabled: false,
+            ..Default::default()
+        })
+        .with_ui_kind(&UiKind::Cli)
+        .with_policy(policy_for(mode, cwd, allow_network))
+        .with_tool_activation(&tools)
+        .with_session_store(store);
+    Ok(Conversation::spawn_unchecked(state))
 }
 
 /// Rebuild the conversation under a different `mode`, RESUMING `session_id` so

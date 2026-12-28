@@ -271,7 +271,10 @@ impl Client {
             }
             // A connection closed cleanly before the terminal event is a
             // truncated response, not a success — unless we cut it ourselves.
-            if !acc.is_complete() && !cancel.is_cancelled() {
+            if !acc.is_complete() {
+                if cancel.is_cancelled() {
+                    return Ok(acc.into_cancelled_reply());
+                }
                 return Err(LlmError::Stream(
                     "stream ended before the response completed".to_owned(),
                 ));
@@ -315,7 +318,7 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::NullHandler;
+    use crate::client::{NullHandler, OnContentFn};
     use crate::retry::MaybeRetryable;
 
     /// A 96x96 solid #DC1414 (unambiguously red) PNG, base64. Used by the live
@@ -636,6 +639,58 @@ mod tests {
         let err = stream_once(&server).await.unwrap_err();
         assert!(matches!(err, LlmError::Stream(_)));
         assert!(err.is_retryable());
+    }
+
+    /// An interrupt can cut a tool call off in the middle of its arguments. Only
+    /// the text is kept, so later requests don't repeat a broken call.
+    #[tokio::test]
+    async fn cancelled_stream_keeps_only_its_text() {
+        let reasoning = serde_json::json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {"id": "rs_1", "type": "reasoning", "summary": []},
+        });
+        let call = serde_json::json!({
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {"type": "function_call", "call_id": "call_1", "name": "bash", "arguments": ""},
+        });
+        let arguments = serde_json::json!({
+            "type": "response.function_call_arguments.delta",
+            "output_index": 1,
+            "delta": "{\"comm",
+        });
+        // Last, because the handler cancels at the text.
+        let text = serde_json::json!({"type": "response.output_text.delta", "delta": "On it."});
+
+        for events in [
+            vec![&call, &arguments, &text],
+            vec![&reasoning, &call, &arguments, &text],
+        ] {
+            let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+            let server = MockServer::start().await;
+            mount(
+                &server,
+                ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"),
+            )
+            .await;
+            let cancel = CancellationToken::new();
+            let reply = Client::new(server.uri(), "key", "model")
+                .stream(
+                    &[Message::user("hi")],
+                    &[],
+                    OnContentFn::from(|_: &str| cancel.cancel()),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+
+            assert!(reply.message().tool_calls.is_none());
+            assert_eq!(
+                reply.message().to_response_items(),
+                [serde_json::json!({"role": "assistant", "content": "On it."})]
+            );
+        }
     }
 
     #[tokio::test]

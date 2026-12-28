@@ -194,6 +194,16 @@ where
         Reply::from_parts(self.into_message(), usage)
     }
 
+    /// Finish a stream that was cancelled before its end into its text alone.
+    pub fn into_cancelled_reply(mut self) -> Reply {
+        // A call can be cut off in the middle of its arguments. Finished items
+        // go too: requests send them in place of the text and the calls, so an
+        // incomplete list would hide the rest.
+        self.tool_calls.clear();
+        self.output_items.clear();
+        self.into_reply()
+    }
+
     pub fn into_message(self) -> Message {
         let tool_calls: Vec<ToolCall> = self
             .tool_calls

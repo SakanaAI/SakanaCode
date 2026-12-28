@@ -102,7 +102,7 @@ async fn run(args: Cli) -> Result<()> {
     );
     if let Some(warning) = warning {
         log::warn!("{warning}");
-        if !json_exec {
+        if !args.json {
             let _ = writeln!(std::io::stderr(), "{warning}");
         }
     }

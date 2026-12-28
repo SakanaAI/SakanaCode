@@ -347,6 +347,17 @@ impl Transcript {
     }
 }
 
+impl Drop for Transcript {
+    /// Free the session for the next handle.
+    fn drop(&mut self) {
+        // Closing the file is not enough: a child process that another thread
+        // is starting shares it until it execs, and the lock with it.
+        if let Ok(Some(file)) = self.file.get_mut() {
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// Where `cwd`'s transcripts live.
 pub fn sessions_dir(cwd: &Path) -> PathBuf {
     cwd.join(SAKANA_DIR).join(SESSIONS_SUBDIR)
@@ -1033,6 +1044,19 @@ mod tests {
         assert!(!Transcript::open(cwd.path(), "held").in_use());
         let messages = read_messages(&session_file_path(cwd.path(), "held")).unwrap();
         assert_eq!(messages.len(), 1);
+    }
+
+    /// A child process that another thread starts shares the open file until it
+    /// execs, as a duplicate of the handle does. It must not keep the session.
+    #[test]
+    fn a_dropped_transcript_is_free_while_a_child_shares_its_file() {
+        let cwd = tempfile::tempdir().unwrap();
+        let first = Transcript::open(cwd.path(), "held");
+        let shared = first.file.lock().unwrap().as_ref().unwrap().try_clone();
+
+        drop(first);
+        assert!(!Transcript::open(cwd.path(), "held").in_use());
+        drop(shared);
     }
 
     #[test]

@@ -46,6 +46,39 @@ fn only_a_completed_run_replaces_the_output_file() {
 }
 
 #[test]
+fn a_json_run_keeps_an_unsupported_effort_warning_out_of_merged_output() {
+    let home = tempfile::tempdir().unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_sakana"))
+        .current_dir(home.path())
+        .env("SAKANA_HOME", home.path())
+        .env("SAKANA_DISABLE_AUTOUPDATE", "1")
+        .env_remove("SAKANA_MODEL")
+        .env_remove("SAKANA_REASONING_EFFORT")
+        .args([
+            "--model",
+            "fugu-ultra",
+            "--effort",
+            "invalid",
+            "exec",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    let lines = stdout.lines().collect::<Vec<_>>();
+    let [line] = lines[..] else {
+        panic!("expected one JSON line, got:\n{stdout}");
+    };
+    let event: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(event["type"], "turn.failed");
+    let message = event["error"]["message"].as_str().unwrap();
+    assert!(message.contains("no prompt"), "{message}");
+    assert_eq!(String::from_utf8_lossy(&run.stderr), "");
+    assert_eq!(run.status.code(), Some(1));
+}
+
+#[test]
 fn a_json_run_reports_an_invalid_providers_file_on_stdout() {
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join("providers.json"), "{ not json").unwrap();

@@ -138,10 +138,14 @@ async fn run_inner(
     let mut log = EventLog::beside(convo.transcript_path());
     let mut out = tokio::io::stdout();
 
-    // On stderr in either output mode: stdout stays the JSONL stream.
+    // In text mode on stderr; `--json` logs it so stderr stays silent and a
+    // merged `2>&1` stream remains parseable JSON Lines.
     let policy = spawn::policy_for(mode, &cwd, allow_network);
     if let Some(warning) = sakanacode_core::sandbox::warning(&policy) {
-        eprintln!("warning: {warning}");
+        log::warn!("sandbox: {warning}");
+        if !opts.json {
+            eprintln!("warning: {warning}");
+        }
     }
     if opts.json {
         // codex `thread.started`, with the sakanacode record paths as extras.

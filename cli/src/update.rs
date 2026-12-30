@@ -542,9 +542,20 @@ async fn smoke_test(bin: &Path, version: &Version) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct LockGuard(fs::File);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        // File locks belong to the open file description and a forked child
+        // can keep a duplicated descriptor open after this guard is dropped.
+        let _ = self.0.unlock();
+    }
+}
+
 /// The update lock, so concurrent sakanas never install at once. `None`
 /// when another process holds it and `wait` is false.
-fn lock(root: &Path, wait: bool) -> Result<Option<fs::File>> {
+fn lock(root: &Path, wait: bool) -> Result<Option<LockGuard>> {
     fs::create_dir_all(root)?;
     let file = fs::OpenOptions::new()
         .create(true)
@@ -559,7 +570,7 @@ fn lock(root: &Path, wait: bool) -> Result<Option<fs::File>> {
             fs::TryLockError::Error(e) => Err(e.into()),
         };
     }
-    Ok(Some(file))
+    Ok(Some(LockGuard(file)))
 }
 
 /// Make `exe` the current version under `root` and link it from `bin_dir`;
@@ -958,5 +969,16 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn dropping_the_lock_guard_unlocks_shared_descriptors() {
+        let root = tempfile::tempdir().unwrap();
+        let held = lock(root.path(), false).unwrap().unwrap();
+        let shared = held.0.try_clone().unwrap();
+        drop(held);
+        let replacement = lock(root.path(), false).unwrap();
+        assert!(replacement.is_some());
+        drop(shared);
     }
 }

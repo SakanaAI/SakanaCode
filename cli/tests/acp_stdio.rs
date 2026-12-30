@@ -474,6 +474,23 @@ fn a_prompt_streams_the_turn_and_the_session_keeps_its_conversation() {
     let (updates, response) = agent.prompt(&session, "read the notes");
     assert_eq!(response["result"], json!({"stopReason": "end_turn"}));
     assert_eq!(said(&updates), "Let me look.Final notes.", "{updates:?}");
+    let call = |kind: &str| {
+        updates
+            .iter()
+            .find(|update| update["sessionUpdate"] == kind)
+            .unwrap_or_else(|| panic!("no {kind}: {updates:?}"))
+    };
+    let begun = call("tool_call");
+    assert_eq!(begun["toolCallId"], "c1", "{begun}");
+    assert_eq!(begun["kind"], "read", "{begun}");
+    assert_eq!(begun["status"], "in_progress", "{begun}");
+    assert_eq!(begun["rawInput"], json!({"path": "notes.md"}), "{begun}");
+    let ended = call("tool_call_update");
+    assert_eq!(ended["toolCallId"], "c1", "{ended}");
+    assert_eq!(ended["status"], "completed", "{ended}");
+    let output = ended["content"][0]["content"]["text"].as_str().unwrap();
+    assert!(output.contains("earlier result"), "{ended}");
+
     // The first prompt is what saves the session.
     let transcript = cwd
         .join(".sakana/sessions")

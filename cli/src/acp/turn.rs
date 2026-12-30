@@ -24,6 +24,93 @@ pub(super) enum End {
     Failed(String),
 }
 
+/// The reply of one model step as the client has it.
+///
+/// A client cannot take text back, so what was sent is remembered and later
+/// text is fitted to it: a retried stream that repeats it, and the final
+/// message a module may have added to.
+#[derive(Clone, Debug, Default)]
+struct Reply {
+    /// The text being streamed, with pragma comments held back.
+    stream: PragmaStream,
+    /// What the client was sent of the attempt in flight. An attempt a
+    /// retry answered differently stays with the client but not here.
+    sent: String,
+    /// After a stream retry: the retried text so far, while it only repeats
+    /// what was sent.
+    again: Option<String>,
+}
+
+impl Reply {
+    /// Add streamed text and return what to send for it.
+    fn push(&mut self, delta: &str) -> String {
+        let ready = self.stream.push(delta);
+        self.show(ready)
+    }
+
+    /// The stream starts over: its text so far may come again.
+    fn retry(&mut self) {
+        self.stream = PragmaStream::default();
+        if !self.sent.is_empty() {
+            self.again = Some(String::new());
+        }
+    }
+
+    /// End a reply that was cut short and return what to send of the rest.
+    fn cut(&mut self) -> String {
+        let rest = self.stream.finish();
+        let rest = self.show(rest);
+        *self = Self::default();
+        rest
+    }
+
+    /// End the reply with its final `text` and return what to send so the
+    /// client holds that text.
+    fn finish(&mut self, text: &str) -> String {
+        let rest = self.stream.finish();
+        let mut out = self.show(rest);
+        // A retry that ended while still repeating the cut attempt said less
+        // than the client holds, which makes it a different answer.
+        if let Some(again) = self.again.take() {
+            if !again.is_empty() && again.len() < self.sent.len() {
+                out.push_str(&format!("\n\n{again}"));
+                self.sent = again;
+            }
+        }
+        let text = without_pragmas(text);
+        // Only text that goes on from what was sent can be fitted to it. The
+        // space that set a pragma apart was sent before the pragma was known,
+        // and is not in the final text.
+        let added = text
+            .strip_prefix(self.sent.as_str())
+            .or_else(|| text.strip_prefix(self.sent.trim_end()));
+        out.push_str(added.unwrap_or_default());
+        *self = Self::default();
+        out
+    }
+
+    /// Fit `text` to what the client has and return what to send.
+    fn show(&mut self, text: String) -> String {
+        let Some(again) = &mut self.again else {
+            self.sent.push_str(&text);
+            return text;
+        };
+        again.push_str(&text);
+        if self.sent.starts_with(again.as_str()) {
+            // Still repeating what the client has.
+            return String::new();
+        }
+        let again = self.again.take().unwrap_or_default();
+        let fresh = match again.strip_prefix(self.sent.as_str()) {
+            Some(fresh) => fresh.to_owned(),
+            // The retry answers differently: its reply follows the cut one.
+            None => format!("\n\n{again}"),
+        };
+        self.sent = again;
+        fresh
+    }
+}
+
 /// The state of one prompt turn, from its submission to its end.
 pub(super) struct Turn {
     /// Sets this turn's web searches apart from every other turn's, in this
@@ -34,10 +121,7 @@ pub(super) struct Turn {
     current_id: String,
     /// The continuation a module announced, until it starts or is dropped.
     awaiting_continuation: Option<String>,
-    /// The reply being streamed, with pragma comments held back.
-    reply: PragmaStream,
-    /// Whether the reply in flight sent any text yet.
-    streamed: bool,
+    reply: Reply,
     searches: Searches,
     /// Numbers the web searches, which carry no call id of their own.
     search_count: usize,
@@ -55,8 +139,7 @@ impl Turn {
             search_tag: format!("{:x}", now.as_nanos()),
             current_id: submission_id,
             awaiting_continuation: None,
-            reply: PragmaStream::default(),
-            streamed: false,
+            reply: Reply::default(),
             searches: Searches::default(),
             search_count: 0,
         }
@@ -130,21 +213,11 @@ impl Turn {
 
         let end = match event.msg {
             EventMsg::AgentMessageDelta { delta } => {
-                let ready = self.reply.push(&delta);
-                self.streamed |= push_text(&mut updates, &ready);
+                push_text(&mut updates, &self.reply.push(&delta));
                 None
             }
             EventMsg::AgentMessage { text, .. } => {
-                let rest = self.reply.finish();
-                // A reply that never streamed (a module wrote it) arrives
-                // whole here.
-                let rest = if self.streamed {
-                    rest
-                } else {
-                    without_pragmas(&text)
-                };
-                push_text(&mut updates, &rest);
-                self.streamed = false;
+                push_text(&mut updates, &self.reply.finish(&text));
                 None
             }
             EventMsg::ReasoningSummaryDelta { delta, .. } => {
@@ -169,10 +242,7 @@ impl Turn {
                 None
             }
             EventMsg::StreamRetry { .. } => {
-                // The retry streams the reply again. What was sent stays
-                // with the client, which has no way to take it back; only
-                // the text still held here is dropped.
-                self.reply = PragmaStream::default();
+                self.reply.retry();
                 self.searches.retry();
                 None
             }
@@ -186,14 +256,11 @@ impl Turn {
             EventMsg::TurnComplete => Some(End::Complete),
             EventMsg::TurnAborted => {
                 // What streamed before the interrupt is the reply so far.
-                let rest = self.reply.finish();
-                push_text(&mut updates, &rest);
-                self.streamed = false;
+                push_text(&mut updates, &self.reply.cut());
                 Some(End::Aborted)
             }
             EventMsg::Error { message, .. } => {
-                self.reply = PragmaStream::default();
-                self.streamed = false;
+                self.reply = Reply::default();
                 Some(End::Failed(message))
             }
             _ => None,
@@ -203,12 +270,10 @@ impl Turn {
 }
 
 /// Add `text` to `updates` as a piece of the reply, unless it is empty.
-/// Returns whether it was added.
-fn push_text(updates: &mut Vec<Value>, text: &str) -> bool {
+fn push_text(updates: &mut Vec<Value>, text: &str) {
     if !text.is_empty() {
         updates.push(chunk("agent_message_chunk", text));
     }
-    !text.is_empty()
 }
 
 /// A piece of a message or of the model's reasoning.
@@ -347,6 +412,10 @@ mod tests {
         let mut turn = Turn::new("sub-0".to_owned());
         let (updates, _) = turn.on_event(event("sub-0", message("Rewritten.")));
         assert_eq!(said(&updates), "Rewritten.");
+        // What a module adds to a streamed reply follows it.
+        let (streamed, _) = turn.on_event(event("sub-0", delta("Done.")));
+        let (added, _) = turn.on_event(event("sub-0", message("Done. [progress 1/2]")));
+        assert_eq!(said(&streamed) + &said(&added), "Done. [progress 1/2]");
         // A step that only called tools carries an empty message.
         let (updates, _) = turn.on_event(event("sub-0", message("")));
         assert!(updates.is_empty());
@@ -384,6 +453,60 @@ mod tests {
         assert_eq!(updates[0]["content"][0]["content"]["text"], "hello");
         let (updates, _) = turn.on_event(event("sub-0", end(Some(2))));
         assert_eq!(updates[0]["status"], "failed");
+    }
+
+    /// Everything the turn sends for `events` of the prompt's submission.
+    fn said_for(events: impl IntoIterator<Item = EventMsg>) -> String {
+        let mut turn = Turn::new("sub-0".to_owned());
+        events
+            .into_iter()
+            .map(|msg| said(&turn.on_event(event("sub-0", msg)).0))
+            .collect()
+    }
+
+    #[test]
+    fn a_retried_stream_does_not_repeat_what_was_sent() {
+        let retry = || EventMsg::StreamRetry {
+            attempt: 1,
+            max_attempts: None,
+            message: "reset".to_owned(),
+        };
+        // The same reply again: only its new text is sent.
+        let same = [
+            delta("Let me "),
+            retry(),
+            delta("Let "),
+            delta("me look."),
+            message("Let me look."),
+        ];
+        assert_eq!(said_for(same), "Let me look.");
+        // A different reply follows the one that was cut.
+        let other = [delta("Let me "), retry(), delta("Sure."), message("Sure.")];
+        assert_eq!(said_for(other), "Let me \n\nSure.");
+        // A second retry is fitted to the attempt before it, not to all of
+        // them, and so is what a module adds.
+        let twice = [
+            delta("First "),
+            retry(),
+            delta("Second "),
+            retry(),
+            delta("Second answer."),
+            message("Second answer. [progress 1/2]"),
+        ];
+        assert_eq!(said_for(twice), "First \n\nSecond answer. [progress 1/2]");
+        // A retry that stops short of the cut attempt is a different reply
+        // too, though all of it repeats what was sent.
+        let shorter = [
+            delta("The total is 42"),
+            retry(),
+            delta("The total "),
+            delta("is 4"),
+            message("The total is 4"),
+        ];
+        assert_eq!(said_for(shorter), "The total is 42\n\nThe total is 4");
+        // Nothing was sent before the retry.
+        let early = [retry(), delta("Sure."), message("Sure.")];
+        assert_eq!(said_for(early), "Sure.");
     }
 
     #[test]

@@ -127,7 +127,15 @@ async fn run(args: Cli) -> Result<()> {
     let cwd = working_dir(args.cwd.as_deref()).map_err(fail)?;
 
     match command {
-        Some(Command::Acp) => acp::run(client).await,
+        Some(Command::Acp) => {
+            let options = acp::Options {
+                mode,
+                allow_network,
+                engine,
+                store: open_store(false),
+            };
+            acp::run(client, options).await
+        }
         Some(Command::Exec { prompt }) => {
             headless::run(
                 cwd,

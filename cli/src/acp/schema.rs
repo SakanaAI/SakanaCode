@@ -119,3 +119,34 @@ pub(super) struct ResumeSessionParams {
 pub(super) struct McpServer {
     pub(super) name: String,
 }
+
+/// `session/prompt` params.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PromptParams {
+    pub(super) session_id: String,
+    pub(super) prompt: Vec<ContentBlock>,
+}
+
+/// One piece of a prompt.
+///
+/// Only the kinds every agent serves are read; the others need a prompt
+/// capability this agent does not offer.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ContentBlock {
+    Text {
+        text: String,
+    },
+    /// A file or page the prompt points at without carrying it.
+    ResourceLink {
+        uri: String,
+    },
+}
+
+/// `session/cancel` params.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CancelParams {
+    pub(super) session_id: String,
+}

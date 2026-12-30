@@ -130,6 +130,11 @@ pub(super) fn response(id: &Value, result: Result<Value, RpcError>) -> String {
     .to_string()
 }
 
+/// The line of a notification to the client, without its line break.
+pub(super) fn notification(method: &str, params: &Value) -> String {
+    json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

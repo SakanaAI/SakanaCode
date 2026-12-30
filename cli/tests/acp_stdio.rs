@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -73,12 +74,55 @@ impl Agent {
         serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line:?}"))
     }
 
-    /// Send a request and return its response, checked to carry the same id.
-    fn call(&mut self, method: &str, params: Value) -> Value {
+    /// Start the agent with its model requests answered by `server`.
+    fn start_against(server: SocketAddr) -> Self {
+        Self::start_with(|command| {
+            command
+                .env("SAKANA_API_KEY", "dummy")
+                .env("SAKANA_BASE_URL", format!("http://{server}"))
+                .env("SAKANA_MAX_RETRIES", "0")
+                .env("NO_PROXY", "127.0.0.1");
+        })
+    }
+
+    /// Send a request and return its id, without waiting for the response.
+    fn request(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.send_line(&request.to_string());
+        id
+    }
+
+    /// Read lines up to the response to the request `id`: the lines before
+    /// it, and the response.
+    fn until_response(&mut self, id: u64) -> (Vec<Value>, Value) {
+        let mut before = Vec::new();
+        loop {
+            let line = self.receive();
+            if line["id"] == id {
+                return (before, line);
+            }
+            before.push(line);
+        }
+    }
+
+    /// Open a session in `cwd` and return its id.
+    fn new_session(&mut self, cwd: &Path) -> String {
+        let opened = self.call("session/new", json!({"cwd": cwd, "mcpServers": []}));
+        opened["result"]["sessionId"].as_str().unwrap().to_owned()
+    }
+
+    /// Run a prompt to its end: the session's updates, and the response.
+    fn prompt(&mut self, session: &str, text: &str) -> (Vec<Value>, Value) {
+        let id = self.request("session/prompt", prompt_params(session, text));
+        let (lines, response) = self.until_response(id);
+        (updates_of(session, &lines), response)
+    }
+
+    /// Send a request and return its response, checked to carry the same id.
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.request(method, params);
         let response = self.receive();
         assert_eq!(response["jsonrpc"], "2.0", "{response}");
         assert_eq!(response["id"], id, "{response}");
@@ -307,6 +351,294 @@ fn a_session_the_conversation_could_not_read_back_does_not_resume() {
     let log = fs::read_to_string(log).unwrap();
     assert!(log.contains("0000000009000-00000001"), "{log}");
     assert!(!log.contains("secret-words"), "{log}");
+}
+
+fn prompt_params(session: &str, text: &str) -> Value {
+    json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]})
+}
+
+/// The `update` of each `session/update` among `lines`, checked to be for
+/// `session`.
+fn updates_of(session: &str, lines: &[Value]) -> Vec<Value> {
+    lines
+        .iter()
+        .filter(|line| line["method"] == "session/update")
+        .map(|line| {
+            assert_eq!(line["params"]["sessionId"], session, "{line}");
+            line["params"]["update"].clone()
+        })
+        .collect()
+}
+
+/// The text of the message chunks among `updates`, joined.
+fn said(updates: &[Value]) -> String {
+    updates
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+        .map(|update| update["content"]["text"].as_str().unwrap())
+        .collect()
+}
+
+/// How the model server answers one request.
+enum Reply {
+    /// The whole response, after which the connection closes.
+    Whole(String),
+    /// A response that starts with this text and never ends.
+    Unfinished(String),
+}
+
+/// Serve model requests on a local port, answering them with `replies` in
+/// order and refusing any request past the last.
+fn model_server(replies: Vec<Reply>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut replies = replies.into_iter();
+        // Kept open, so an unfinished response stays unfinished.
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut headers = reader.by_ref().lines().map(Result::unwrap);
+            let discovery = headers.next().unwrap().starts_with("GET ");
+            let len = headers
+                .take_while(|s| !s.is_empty())
+                .filter_map(|s| {
+                    s.to_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse()
+                        .ok()
+                })
+                .last()
+                .unwrap_or(0);
+            reader.read_exact(&mut vec![0; len]).unwrap();
+            let reply = if discovery {
+                Reply::Whole("200 OK\r\nConnection: close\r\n\r\n{\"data\":[]}".to_owned())
+            } else {
+                replies.next().unwrap_or_else(|| Reply::Whole(rejected()))
+            };
+            match reply {
+                Reply::Whole(text) => write!(stream, "HTTP/1.1 {text}").unwrap(),
+                Reply::Unfinished(text) => {
+                    write!(stream, "HTTP/1.1 {text}").unwrap();
+                    stream.flush().unwrap();
+                    open.push(stream);
+                }
+            }
+        }
+    });
+    address
+}
+
+const STREAM_HEAD: &str = "200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+/// A successful reply that streams `events` and completes.
+fn stream(events: &[Value]) -> Reply {
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    Reply::Whole(format!(
+        "{STREAM_HEAD}{body}data: {{\"type\":\"response.completed\"}}\n\n"
+    ))
+}
+
+/// A reply the API refuses.
+fn rejected() -> String {
+    "400 Bad Request\r\nConnection: close\r\n\r\noffline failure".to_owned()
+}
+
+fn text_delta(text: &str) -> Value {
+    json!({"type": "response.output_text.delta", "delta": text})
+}
+
+#[test]
+fn a_prompt_streams_the_turn_and_the_session_keeps_its_conversation() {
+    let (_dir, cwd) = workspace();
+    fs::write(cwd.join("notes.md"), "earlier result").unwrap();
+    let server = model_server(vec![
+        stream(&[
+            text_delta("Let me look."),
+            json!({
+                "type": "response.output_item.done", "output_index": 0,
+                "item": {
+                    "type": "function_call", "name": "read_file", "call_id": "c1",
+                    "arguments": r#"{"path":"notes.md"}"#
+                }
+            }),
+        ]),
+        stream(&[text_delta("Final "), text_delta("notes.")]),
+        stream(&[text_delta("Again.")]),
+    ]);
+    let mut agent = Agent::start_against(server);
+    agent.initialize();
+    let session = agent.new_session(&cwd);
+
+    let (updates, response) = agent.prompt(&session, "read the notes");
+    assert_eq!(response["result"], json!({"stopReason": "end_turn"}));
+    assert_eq!(said(&updates), "Let me look.Final notes.", "{updates:?}");
+    // The first prompt is what saves the session.
+    let transcript = cwd
+        .join(".sakana/sessions")
+        .join(format!("{session}.jsonl"));
+    assert!(transcript.is_file());
+
+    let (updates, response) = agent.prompt(&session, "once more");
+    assert_eq!(response["result"], json!({"stopReason": "end_turn"}));
+    assert_eq!(said(&updates), "Again.", "{updates:?}");
+    let saved = fs::read_to_string(transcript).unwrap();
+    assert!(saved.contains("read the notes") && saved.contains("once more"));
+
+    let (code, rest) = agent.finish();
+    assert_eq!(code, Some(0));
+    assert_eq!(rest, "");
+}
+
+#[test]
+fn a_running_prompt_refuses_another_and_stops_when_cancelled() {
+    let (_dir, cwd) = workspace();
+    let unfinished = format!("{STREAM_HEAD}data: {}\n\n", text_delta("Working"));
+    let server = model_server(vec![Reply::Unfinished(unfinished)]);
+    let mut agent = Agent::start_against(server);
+    agent.initialize();
+    let session = agent.new_session(&cwd);
+
+    let first = agent.request("session/prompt", prompt_params(&session, "take your time"));
+    // The turn is running once its text arrives.
+    let mut lines = Vec::new();
+    while said(&updates_of(&session, &lines)).is_empty() {
+        lines.push(agent.receive());
+    }
+    let second = agent.request("session/prompt", prompt_params(&session, "and this"));
+    let (_, busy) = agent.until_response(second);
+    assert_eq!(busy["error"]["code"], -32600, "{busy}");
+
+    // A cancel for a session that is not this connection's is skipped.
+    for id in ["0000000009000-00000000", &session] {
+        let cancel = json!({
+            "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": id}
+        });
+        agent.send_line(&cancel.to_string());
+    }
+    let (_, response) = agent.until_response(first);
+    assert_eq!(response["result"], json!({"stopReason": "cancelled"}));
+    assert_eq!(agent.finish().0, Some(0));
+}
+
+#[test]
+fn a_prompt_that_cannot_run_gets_an_error_and_the_session_stays() {
+    let (_dir, cwd) = workspace();
+    let (_guarded_dir, guarded) = workspace();
+    fs::write(guarded.join("AGENTS.md"), "Always answer in French.").unwrap();
+    let server = model_server(vec![
+        Reply::Whole(rejected()),
+        stream(&[text_delta("Back.")]),
+    ]);
+    let mut agent = Agent::start_against(server);
+    agent.initialize();
+    let session = agent.new_session(&cwd);
+
+    let unknown = agent.call(
+        "session/prompt",
+        prompt_params("0000000009000-00000000", "hi"),
+    );
+    assert_eq!(unknown["error"]["code"], -32002, "{unknown}");
+    for prompt in [
+        json!([]),
+        json!([{"type": "text", "text": "  "}]),
+        json!([{"type": "image", "mimeType": "image/png", "data": ""}]),
+    ] {
+        let params = json!({"sessionId": session, "prompt": prompt});
+        let refused = agent.call("session/prompt", params.clone());
+        assert_eq!(refused["error"]["code"], -32602, "{params}: {refused}");
+    }
+
+    // A folder whose instructions nobody has reviewed is not worked in.
+    let guarded_session = agent.new_session(&guarded);
+    let (_, untrusted) = agent.prompt(&guarded_session, "hi");
+    let message = untrusted["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("not trusted"), "{untrusted}");
+
+    let (_, failed) = agent.prompt(&session, "hi");
+    assert_eq!(failed["error"]["code"], -32603, "{failed}");
+    let link = json!({"type": "resource_link", "uri": "file:///notes.md", "name": "notes.md"});
+    let params = json!({"sessionId": session, "prompt": [link]});
+    let id = agent.request("session/prompt", params);
+    let (lines, response) = agent.until_response(id);
+    assert_eq!(response["result"], json!({"stopReason": "end_turn"}));
+    assert_eq!(said(&updates_of(&session, &lines)), "Back.");
+    assert_eq!(agent.finish().0, Some(0));
+}
+
+#[test]
+fn a_session_with_queued_input_does_not_resume() {
+    let (_dir, cwd) = workspace();
+    let id = "0000000009000-ffffffff";
+    save_session(&cwd, id);
+    let transcript = cwd.join(".sakana/sessions").join(format!("{id}.jsonl"));
+    let saved = fs::read_to_string(&transcript).unwrap();
+    let queue = |pending: Value| {
+        format!(
+            "{}\n",
+            json!({"type": "queue", "ts": 2, "pending": pending})
+        )
+    };
+    let waiting = queue(json!([{"text": "older task"}]));
+    let mut agent = Agent::start();
+    agent.initialize();
+    let resume = json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
+
+    // An earlier run left an input waiting, which would run ahead of a prompt.
+    fs::write(&transcript, format!("{saved}{waiting}")).unwrap();
+    let refused = agent.call("session/resume", resume.clone());
+    assert_eq!(refused["error"]["code"], -32603, "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("queued input"), "{message}");
+
+    // A queue that emptied since is no obstacle.
+    fs::write(&transcript, format!("{saved}{waiting}{}", queue(json!([])))).unwrap();
+    assert_eq!(agent.call("session/resume", resume)["result"], json!({}));
+    assert_eq!(agent.finish().0, Some(0));
+}
+
+#[test]
+fn a_resumed_session_whose_transcript_changed_does_not_start_over() {
+    let (_dir, cwd) = workspace();
+    let server = model_server(vec![stream(&[text_delta("Fresh start.")])]);
+    let mut agent = Agent::start_against(server);
+    agent.initialize();
+    let sessions = cwd.join(".sakana/sessions");
+    let message = "{\"type\":\"message\",\"ts\":1,\"role\":\"user\",\"content\":\"hello\"}\n";
+    // What happens to the transcript between the resume and the prompt.
+    let cases: [(&str, i64, Option<String>); 4] = [
+        ("0000000009000-00000001", -32002, None),
+        ("0000000009000-00000002", -32002, Some(String::new())),
+        (
+            "0000000009000-00000003",
+            -32603,
+            Some(format!("{message}{{\"type\":\"mess\n")),
+        ),
+        (
+            "0000000009000-00000004",
+            -32603,
+            Some(format!(
+                "{message}{{\"type\":\"queue\",\"ts\":2,\"pending\":[{{\"text\":\"older\"}}]}}\n"
+            )),
+        ),
+    ];
+    for (id, code, change) in cases {
+        save_session(&cwd, id);
+        let resume = json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
+        assert_eq!(agent.call("session/resume", resume)["result"], json!({}));
+        let transcript = sessions.join(format!("{id}.jsonl"));
+        match &change {
+            Some(text) => fs::write(&transcript, text).unwrap(),
+            None => fs::remove_file(&transcript).unwrap(),
+        }
+        let (updates, response) = agent.prompt(id, "go on");
+        assert_eq!(response["error"]["code"], code, "{id}: {response}");
+        assert!(updates.is_empty(), "{id}: {updates:?}");
+        // Nothing was written in its place.
+        assert_eq!(fs::read_to_string(&transcript).ok(), change, "{id}");
+    }
+    assert_eq!(agent.finish().0, Some(0));
 }
 
 #[test]

@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{LazyLock, PoisonError, RwLock};
 
 use glob::glob;
@@ -120,12 +120,18 @@ fn repo_signature(cwd: &Path) -> Option<String> {
 fn repo_prompt_paths(cwd: &Path) -> BTreeSet<PathBuf> {
     // Escape metacharacters in the project path, but not in a canonical Windows
     // prefix. `glob` does not support `\\?\UNC\`, so that one becomes `\\`.
-    let cwd = cwd.to_string_lossy();
-    let (prefix, rest) = [(r"\\?\UNC\", r"\\"), (r"\\?\", r"\\?\")]
-        .iter()
-        .find_map(|(canonical, prefix)| Some((*prefix, cwd.strip_prefix(canonical)?)))
-        .unwrap_or(("", &cwd));
-    let root = format!("{prefix}{}", glob::Pattern::escape(rest));
+    let mut components = cwd.components();
+    let (prefix, rest) = if let Some(Component::Prefix(prefix)) = components.next() {
+        let prefix = if let Prefix::VerbatimUNC(server, share) = prefix.kind() {
+            format!(r"\\{}\{}", server.display(), share.display())
+        } else {
+            prefix.as_os_str().display().to_string()
+        };
+        (prefix, components.as_path())
+    } else {
+        (String::new(), cwd)
+    };
+    let root = format!("{prefix}{}", glob::Pattern::escape(&rest.to_string_lossy()));
     let mut paths = BTreeSet::new();
     // `glob` treats `*` as one path component by default and yields matches in
     // alphabetical order; the set also deduplicates overlapping patterns.

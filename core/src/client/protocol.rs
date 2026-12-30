@@ -116,8 +116,14 @@ impl ToolSpec {
     }
 
     /// Convert to [`Value`] that can be used for OpenAI Responses API call.
+    ///
+    /// The JSON for each function tool includes `"strict": false`.
     pub fn to_json_value(&self) -> Value {
-        serde_json::to_value(self).expect("json serialization should not fail")
+        let mut value = serde_json::to_value(self).expect("json serialization should not fail");
+        // Without `strict`, the API can enable strict mode and require all
+        // optional arguments.
+        value["strict"] = Value::Bool(false);
+        value
     }
 }
 

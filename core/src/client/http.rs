@@ -394,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn nullable_parameter_types_reach_request_without_a_strict_setting() {
+    fn request_preserves_nullable_tool_schema_and_adds_strict_false() {
         let schema = serde_json::json!({
             "type": "function", "name": "lookup", "description": "Look up records",
             "parameters": {
@@ -409,8 +409,9 @@ mod tests {
         let tool: ToolSpec = serde_json::from_value(schema.clone()).unwrap();
         let body = Client::new("http://unused", "key", "model")
             .build_request_payload(&[Message::user("hi")], &[tool]);
-        assert_eq!(body["tools"][0], schema);
-        assert!(body["tools"][0].get("strict").is_none());
+        let mut expected = schema;
+        expected["strict"] = serde_json::json!(false);
+        assert_eq!(body["tools"][0], expected);
     }
 
     /// Every request names its client; blank or unsafe names are ignored.

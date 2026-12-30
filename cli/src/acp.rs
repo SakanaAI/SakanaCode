@@ -22,6 +22,9 @@ use serde_json::Value;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::spawn::ClientSettings;
 use rpc::Incoming;
@@ -33,62 +36,103 @@ use schema::McpServer;
 /// # Errors
 /// When stdin cannot be read or stdout cannot be written.
 pub(crate) async fn run(client: ClientSettings) -> Result<()> {
-    let mut server = Server::new(client);
+    // Everything for the client is queued as whole lines for one task to
+    // write, so a response never splits another message.
+    let (lines, queued) = mpsc::unbounded_channel();
+    let mut writer = tokio::spawn(write_lines(queued));
+    let out = Outbox { lines };
+    let mut server = Server::new(client, out.clone());
     let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
     let mut line = Vec::new();
     loop {
         line.clear();
-        if input.read_until(b'\n', &mut line).await? == 0 {
-            return Ok(());
+        let read = tokio::select! {
+            read = input.read_until(b'\n', &mut line) => read,
+            // stdout is gone: nothing served from here on could be answered.
+            written = &mut writer => {
+                log::error!("acp: stdout closed: {written:?}");
+                // Returning would wait on the thread that reads stdin, which
+                // only ends when the client writes again.
+                std::process::exit(1);
+            }
+        };
+        if read? == 0 {
+            break;
         }
-        let reply = match std::str::from_utf8(&line) {
-            Ok(text) if text.trim().is_empty() => continue,
+        match std::str::from_utf8(&line) {
+            Ok(text) if text.trim().is_empty() => {}
             Ok(text) => server.handle(text),
-            Err(_) => Some(rpc::response(
+            Err(_) => out.respond(
                 &Value::Null,
                 Err(RpcError::parse_error("the message is not UTF-8")),
-            )),
-        };
-        if let Some(mut reply) = reply {
-            reply.push('\n');
-            output.write_all(reply.as_bytes()).await?;
-            output.flush().await?;
+            ),
         }
+    }
+    // The writer ends once every sender is gone.
+    drop(server);
+    drop(out);
+    writer.await??;
+    Ok(())
+}
+
+/// Write each queued line to stdout, in order.
+async fn write_lines(mut queued: UnboundedReceiver<String>) -> std::io::Result<()> {
+    let mut output = tokio::io::stdout();
+    while let Some(mut line) = queued.recv().await {
+        line.push('\n');
+        output.write_all(line.as_bytes()).await?;
+        output.flush().await?;
+    }
+    Ok(())
+}
+
+/// The way to the client: whole lines, written in the order they are queued.
+#[derive(Clone, Debug)]
+struct Outbox {
+    lines: UnboundedSender<String>,
+}
+
+impl Outbox {
+    /// Answer the request `id`.
+    fn respond(&self, id: &Value, result: Result<Value, RpcError>) {
+        if let Err(error) = &result {
+            log::warn!("acp: request failed: {} ({})", error.message, error.code);
+        }
+        // A send fails only once stdout is gone, which ends the run.
+        let _ = self.lines.send(rpc::response(id, result));
     }
 }
 
 /// One client connection: what it negotiated and the sessions it opened.
 struct Server {
     client: ClientSettings,
+    out: Outbox,
     initialized: bool,
     /// The ids of the sessions this connection opened.
     sessions: HashSet<String>,
 }
 
 impl Server {
-    fn new(client: ClientSettings) -> Self {
+    fn new(client: ClientSettings, out: Outbox) -> Self {
         Self {
             client,
+            out,
             initialized: false,
             sessions: HashSet::new(),
         }
     }
 
-    /// Handle one line from the client; returns the line to answer with.
-    fn handle(&mut self, line: &str) -> Option<String> {
+    /// Handle one line from the client.
+    fn handle(&mut self, line: &str) {
         match rpc::parse(line) {
             Ok(Incoming::Request { id, method, params }) => {
                 let result = self.request(&method, params);
-                if let Err(error) = &result {
-                    log::warn!("acp: {method} failed: {} ({})", error.message, error.code);
-                }
-                Some(rpc::response(&id, result))
+                self.out.respond(&id, result);
             }
             // A notification this agent does not know is skipped, as the
             // protocol asks; no request of this side is waiting for a response.
-            Ok(Incoming::Notification { .. } | Incoming::Response) => None,
-            Err(error) => Some(rpc::response(&Value::Null, Err(error))),
+            Ok(Incoming::Notification { .. } | Incoming::Response) => {}
+            Err(error) => self.out.respond(&Value::Null, Err(error)),
         }
     }
 

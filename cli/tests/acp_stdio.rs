@@ -2,7 +2,7 @@
 //! lines on its stdin, and every line it prints read back from its stdout.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 struct Agent {
     child: Child,
     input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    output: Option<BufReader<ChildStdout>>,
     next_id: u64,
     home_dir: tempfile::TempDir,
 }
@@ -43,7 +43,7 @@ impl Agent {
         let mut child = command.spawn().unwrap();
         Self {
             input: child.stdin.take(),
-            output: BufReader::new(child.stdout.take().unwrap()),
+            output: Some(BufReader::new(child.stdout.take().unwrap())),
             child,
             next_id: 0,
             home_dir: home,
@@ -66,7 +66,7 @@ impl Agent {
     fn receive(&mut self) -> Value {
         let mut line = String::new();
         assert_ne!(
-            self.output.read_line(&mut line).unwrap(),
+            self.output.as_mut().unwrap().read_line(&mut line).unwrap(),
             0,
             "stdout closed"
         );
@@ -93,7 +93,9 @@ impl Agent {
     fn finish(&mut self) -> (Option<i32>, String) {
         drop(self.input.take());
         let mut rest = String::new();
-        std::io::Read::read_to_string(&mut self.output, &mut rest).unwrap();
+        if let Some(output) = self.output.as_mut() {
+            output.read_to_string(&mut rest).unwrap();
+        }
         (self.child.wait().unwrap().code(), rest)
     }
 }
@@ -305,4 +307,26 @@ fn a_session_the_conversation_could_not_read_back_does_not_resume() {
     let log = fs::read_to_string(log).unwrap();
     assert!(log.contains("0000000009000-00000001"), "{log}");
     assert!(!log.contains("secret-words"), "{log}");
+}
+
+#[test]
+fn the_agent_stops_when_nobody_reads_its_output() {
+    let mut agent = Agent::start();
+    agent.initialize();
+    drop(agent.output.take());
+    // One response that cannot be written ends the run, with stdin open
+    // and silent from then on.
+    agent.send_line(r#"{"jsonrpc":"2.0","id":9,"method":"session/unknown"}"#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let code = loop {
+        if let Some(status) = agent.child.try_wait().unwrap() {
+            break status.code();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent kept running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(code, Some(1));
 }

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::client::message::Message;
 use crate::constants::path::{RELOCATION_SUBDIR, SAKANA_DIR, SESSIONS_SUBDIR};
 use crate::constants::session_store::{PREVIEW_LINES, SUMMARY_CHARS};
+use crate::ioutils::try_lock_advisory;
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::protocol::{EventMsg, QueueMessageState, UserInputPayload};
 
@@ -280,7 +281,7 @@ impl Transcript {
     pub fn open(cwd: &Path, session_id: &str) -> Self {
         let path = session_file_path(cwd, session_id);
         let mut in_use = false;
-        let file = init_file(&path).and_then(|file| match file.try_lock() {
+        let file = init_file(&path).and_then(|file| match try_lock_advisory(&file) {
             Ok(()) => Some(file),
             Err(std::fs::TryLockError::WouldBlock) => {
                 in_use = true;
@@ -762,7 +763,13 @@ fn init_file(path: &Path) -> Option<File> {
             return None;
         }
     }
-    match OpenOptions::new().create(true).append(true).open(path) {
+    // Windows does not lock a handle that can only append, hence `read`.
+    match OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
+    {
         Ok(file) => Some(file),
         Err(e) => {
             eprintln!("sakanacode: transcript open {}: {e}", path.display());
@@ -1027,6 +1034,10 @@ mod tests {
         assert!(second.in_use());
         assert!(!second.append(&Record::message(Message::user("from the second"))));
         assert!(first.append(&Record::message(Message::user("from the first"))));
+        // The session list and replay read a session that is still open.
+        let path = session_file_path(cwd.path(), "held");
+        assert_eq!(read_messages(&path).unwrap().len(), 1);
+        assert_eq!(summarize(&path).unwrap().turns, 1);
 
         drop(first);
         drop(second);

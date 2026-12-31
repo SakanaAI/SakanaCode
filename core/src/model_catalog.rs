@@ -183,6 +183,11 @@ pub fn auto_compact_limit(model_id: Option<&str>, user_override: Option<u64>) ->
 }
 
 fn cache_path() -> Option<PathBuf> {
+    // Tests share the process-wide list: a cache under `SAKANA_HOME` would carry
+    // one run's models into the next, or replace the developer's own.
+    if cfg!(test) {
+        return None;
+    }
     Some(crate::project_config::global_config_dir()?.join(MODELS_CACHE_FILE))
 }
 

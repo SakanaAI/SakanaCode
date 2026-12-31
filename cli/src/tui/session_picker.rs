@@ -317,7 +317,7 @@ impl SessionPicker {
         match key.code {
             KeyCode::Char('c') if ctrl => return Some(Picked::Quit),
             KeyCode::Char('d') if ctrl => self.ask_delete(),
-            KeyCode::Char('y') if confirming && !ctrl => {
+            KeyCode::Char('y') if confirming && key.modifiers.is_empty() => {
                 self.delete_request = self.selection().map(|s| s.transcript.id.clone());
             }
             KeyCode::Enter | KeyCode::Esc if confirming => {}
@@ -1168,6 +1168,21 @@ mod tests {
         assert!(p.selection().is_none());
         p.on_key(ctrl_d());
         assert!(!p.confirming_delete, "nothing left to delete");
+    }
+
+    #[test]
+    fn modified_y_does_not_confirm_deletion() {
+        for modifier in [
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::SHIFT,
+        ] {
+            let mut p = picker(two());
+            p.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+            p.on_key(KeyEvent::new(KeyCode::Char('y'), modifier));
+            assert!(p.delete_request.is_none());
+            assert!(!p.confirming_delete);
+        }
     }
 
     /// The session the app is on is never offered for deletion.

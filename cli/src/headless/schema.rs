@@ -28,9 +28,10 @@ pub fn command_execution(
     args: &str,
     output: &str,
     exit_code: Option<i32>,
+    completed: bool,
 ) -> Value {
     let status = match exit_code {
-        None if output.is_empty() => "in_progress",
+        _ if !completed => "in_progress",
         Some(c) if c != 0 => "failed",
         _ => "completed",
     };
@@ -159,15 +160,17 @@ mod tests {
         let mut ids = ItemIds::default();
         // A command's started/completed pair shares one item id.
         let id = ids.next();
-        let started = command_execution(&id, "bash", r#"{"command":"ls"}"#, "", None);
+        let started = command_execution(&id, "bash", r#"{"command":"ls"}"#, "", None, false);
         assert_eq!(started["id"], "item_0");
         assert_eq!(started["type"], "command_execution");
         assert_eq!(started["status"], "in_progress");
         assert_eq!(started["exit_code"], Value::Null);
-        let done = command_execution(&id, "bash", r#"{"command":"ls"}"#, "ok", Some(0));
+        let done = command_execution(&id, "bash", r#"{"command":"ls"}"#, "ok", Some(0), true);
         assert_eq!(done["id"], "item_0");
         assert_eq!(done["status"], "completed");
-        let failed = command_execution(&ids.next(), "bash", "{}", "boom", Some(2));
+        let empty_done = command_execution(&id, "read_file", "{}", "", None, true);
+        assert_eq!(empty_done["status"], "completed");
+        let failed = command_execution(&ids.next(), "bash", "{}", "boom", Some(2), true);
         assert_eq!(failed["id"], "item_1");
         assert_eq!(failed["status"], "failed");
 

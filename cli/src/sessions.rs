@@ -13,7 +13,7 @@ use sakanacode_core::attachments;
 use sakanacode_core::protocol::UserInputPayload;
 use sakanacode_core::session::store::{SessionRow, SessionStore};
 pub use sakanacode_core::transcript::PreviewLine;
-use sakanacode_core::transcript::{self, session_file_path, Record, Transcript, TranscriptSummary};
+use sakanacode_core::transcript::{self, session_file_path, Record, TranscriptSummary};
 
 /// A session's name, or `None` when it was never named.
 pub fn read_name(store: &SessionStore, id: &str) -> Option<String> {
@@ -177,25 +177,33 @@ pub fn fork_session(store: &SessionStore, cwd: &Path, source_id: &str) -> Result
     copied.map(|()| id)
 }
 
-/// Delete session `id` of `cwd` for good: its transcript, the files kept
-/// beside it, and its row in the store.
+/// Delete a session's transcript, companion files, relocation record and index row.
 ///
 /// # Errors
 ///
-/// When the session is open, in this or another process, or its files cannot
-/// be removed.
+/// Refuses a session that is open or no longer belongs to this workspace.
+/// Reports any failure to remove the files or index row.
 pub fn delete_session(store: &SessionStore, cwd: &Path, id: &str) -> Result<()> {
-    // Held until the files are gone, so nothing opens the session meanwhile.
-    let transcript = Transcript::open(cwd, id);
-    ensure!(!transcript.in_use(), "the session is open elsewhere");
-    // The row goes last: it still lists the session if a file stays behind.
-    transcript::remove_session_files(cwd, id)?;
-    // A folder that cannot be listed counts as success above.
+    // Transcript::open would recreate a transcript moved since the picker opened.
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(session_file_path(cwd, id))
+        .context("the session is no longer available in this workspace")?;
+    file.try_lock().context("the session is open elsewhere")?;
+    let project = cwd.canonicalize()?;
     ensure!(
-        !session_file_path(cwd, id).try_exists()?,
-        "its files could not be removed"
+        store.get(id)?.is_some_and(|row| row.project == project),
+        "the session is no longer in this workspace"
     );
-    store.delete(id)
+
+    transcript::remove_session_files(cwd, id)?;
+    match std::fs::remove_file(transcript::relocation_metadata_path(cwd, id)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("could not remove the relocation record"),
+    }
+    store.delete(id).context("could not remove the index row")
 }
 
 /// Delete session `id` of `cwd` as [`delete_session`] does, from the saved
@@ -462,21 +470,64 @@ mod tests {
         seed_session(&cwd, kept, &[("user", "keep me")]);
         let files = transcript::sessions_dir(&cwd).join(format!("{gone}.files"));
         std::fs::create_dir_all(&files).unwrap();
+        std::fs::create_dir_all(transcript::relocation_dir(&cwd)).unwrap();
+        for id in [gone, kept] {
+            std::fs::write(transcript::relocation_metadata_path(&cwd, id), "{}").unwrap();
+        }
         assert_eq!(list_sessions(&store, &cwd).len(), 2);
 
-        let open = Transcript::open(&cwd, gone);
+        let open = transcript::Transcript::open(&cwd, gone);
         assert!(delete_session(&store, &cwd, gone).is_err());
         assert_eq!(list_sessions(&store, &cwd).len(), 2);
+        assert!(transcript::relocation_metadata_path(&cwd, gone).exists());
         drop(open);
 
         delete_session(&store, &cwd, gone).unwrap();
         assert!(!session_file_path(&cwd, gone).exists() && !files.exists());
+        assert!(!transcript::relocation_metadata_path(&cwd, gone).exists());
+        assert!(transcript::relocation_metadata_path(&cwd, kept).exists());
         assert!(store.get(gone).unwrap().is_none());
         let left = list_sessions(&store, &cwd);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].transcript.id, kept);
 
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn delete_session_refuses_a_session_moved_since_listing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store_in(root.path());
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        let id = "0000000001000-aaaaaaaa";
+        seed_session(&source, id, &[("user", "keep me")]);
+        assert_eq!(list_sessions(&store, &source).len(), 1);
+        store
+            .relocate_session(root.path(), id, &destination)
+            .unwrap();
+        let moved = store.get(id).unwrap().unwrap();
+
+        assert!(delete_session(&store, &source, id).is_err());
+        assert_eq!(store.get(id).unwrap(), Some(moved));
+        assert!(!session_file_path(&source, id).exists());
+        assert!(session_file_path(&destination, id).exists());
+    }
+
+    #[test]
+    fn delete_session_preserves_a_row_now_owned_by_another_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store_in(root.path());
+        let copy = root.path().join("copy");
+        let id = "0000000001000-aaaaaaaa";
+        seed_session(root.path(), id, &[("user", "original")]);
+        assert_eq!(list_sessions(&store, root.path()).len(), 1);
+        seed_session(&copy, id, &[("user", "copy")]);
+        store.backfill(&copy).unwrap();
+
+        assert!(delete_session(&store, root.path(), id).is_err());
+        assert!(session_file_path(root.path(), id).exists());
+        assert_eq!(store.list(Some(&copy)).unwrap().len(), 1);
     }
 
     /// A sessions folder that hides its files keeps the session listed, so

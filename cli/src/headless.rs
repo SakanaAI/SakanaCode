@@ -24,8 +24,6 @@ mod drain;
 mod event_log;
 mod schema;
 
-pub(crate) use drain::without_pragmas;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -45,7 +43,7 @@ use schema::{outcome_word, turn_failed};
 pub struct Options {
     /// Emit codex-aligned JSON Lines instead of human text.
     pub json: bool,
-    /// Write the final assistant message to this path before exiting.
+    /// Write the final assistant message to this path if the run completes.
     pub output_last_message: Option<PathBuf>,
     /// The session index the run registers in.
     pub store: Arc<SessionStore>,
@@ -67,16 +65,23 @@ pub async fn run(
     engine: Option<String>,
     opts: Options,
 ) -> Result<()> {
-    match run_inner(cwd, prompt, mode, allow_network, client, engine, &opts).await {
-        Ok(()) => Ok(()),
-        Err(e) if opts.json => {
-            // The exit below skips `main`, which logs every other fatal error.
-            log::error!("{e:#}");
-            println!("{}", turn_failed(&format!("{e:#}")));
-            std::process::exit(1);
-        }
-        Err(e) => Err(e),
+    run_inner(cwd, prompt, mode, allow_network, client, engine, &opts)
+        .await
+        .map_err(|e| fail(e, opts.json))
+}
+
+/// End a headless run on an error it cannot recover from.
+///
+/// With `json`, prints a `turn.failed` line on stdout and exits the process
+/// with code 1. Otherwise returns `error` for the caller to propagate.
+pub fn fail(error: anyhow::Error, json: bool) -> anyhow::Error {
+    if json {
+        // The exit below skips `main`, which logs every other fatal error.
+        log::error!("{error:#}");
+        println!("{}", turn_failed(&format!("{error:#}")));
+        std::process::exit(1);
     }
+    error
 }
 
 async fn run_inner(
@@ -133,10 +138,14 @@ async fn run_inner(
     let mut log = EventLog::beside(convo.transcript_path());
     let mut out = tokio::io::stdout();
 
-    // On stderr in either output mode: stdout stays the JSONL stream.
+    // In text mode on stderr; `--json` logs it so stderr stays silent and a
+    // merged `2>&1` stream remains parseable JSON Lines.
     let policy = spawn::policy_for(mode, &cwd, allow_network);
     if let Some(warning) = sakanacode_core::sandbox::warning(&policy) {
-        eprintln!("warning: {warning}");
+        log::warn!("sandbox: {warning}");
+        if !opts.json {
+            eprintln!("warning: {warning}");
+        }
     }
     if opts.json {
         // codex `thread.started`, with the sakanacode record paths as extras.
@@ -185,13 +194,18 @@ async fn run_inner(
     let (mut exit_code, last_message, metrics) =
         drain::drain_turn(&mut convo, &sub_id, opts, &mut out, &mut log).await;
 
-    // `-o/--output-last-message`: persist the final assistant text — only
-    // when there is one, so file presence is a meaningful success signal.
-    // A write failure is reported but never masks the turn's exit code.
+    // `-o/--output-last-message`: persist the final assistant text. A run that
+    // did not complete leaves the file alone: its last message is an interim
+    // step, and writing it would destroy an earlier run's result.
     if let Some(path) = opts.output_last_message.as_deref() {
-        if last_message.is_empty() {
+        let skipped = match exit_code {
+            0 if !last_message.is_empty() => None,
+            0 => Some("no assistant message"),
+            _ => Some("run did not complete"),
+        };
+        if let Some(reason) = skipped {
             if !opts.json {
-                eprintln!("no assistant message; {} not written", path.display());
+                eprintln!("{reason}; {} not written", path.display());
             }
         } else if let Err(e) = write_last_message(&cwd, path, &last_message)
             .with_context(|| format!("writing last message to {}", path.display()))
@@ -202,9 +216,7 @@ async fn run_inner(
             } else {
                 eprintln!("error: {e:#}");
             }
-            if exit_code == 0 {
-                exit_code = 1;
-            }
+            exit_code = 1;
         }
     }
 

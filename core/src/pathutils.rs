@@ -1,11 +1,15 @@
-//! Native-path helpers.
+//! Path and filesystem helpers.
 //!
-//! Paths keep the platform's own syntax: a Windows path carries a drive or
-//! UNC prefix and separates components with `\`.
+//! Everything that operates on a path lives here: path syntax and resolution,
+//! symlink-safe opening and writing, and the tree operations used to move a
+//! session between workspaces. The policy decides lexically, then asks where
+//! the filesystem would really act. The helpers keep the platform's own path
+//! syntax: a Windows path carries a drive or UNC prefix and separates
+//! components with `\`.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -232,6 +236,11 @@ pub fn open_nofollow(path: &Path) -> io::Result<std::fs::File> {
     let root = anchor(path);
     let rel = path.strip_prefix(&root).unwrap_or(path);
     let (dir, leaf) = open_parent_nofollow(&root, rel, false)?;
+    open_leaf_nofollow(&dir, leaf)
+}
+
+/// Open one regular file below `dir` without following a symlink at `leaf`.
+fn open_leaf_nofollow(dir: &Dir, leaf: &Path) -> io::Result<std::fs::File> {
     let refused = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -316,9 +325,126 @@ fn temp_sibling_rel(rel: &Path) -> PathBuf {
     }
 }
 
+/// Copy a file or directory tree, refusing symlinks at every level.
+#[allow(
+    clippy::create_dir,
+    reason = "the parent exists and an existing target must not be merged"
+)]
+pub fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    let kind = std::fs::symlink_metadata(source)?.file_type();
+    if kind.is_dir() {
+        std::fs::create_dir(target)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        flush_dir(target)?;
+    } else {
+        if !kind.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported file type: {}", source.display()),
+            ));
+        }
+        let parent = source
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = Dir::open_ambient_dir(parent, ambient_authority())?;
+        let name = source
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no name"))?;
+        // Parent symlinks remain allowed; the file itself cannot be swapped
+        // for a symlink after the check above.
+        let mut input = open_leaf_nofollow(&parent, Path::new(name))?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)?;
+        io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Whether two trees have the same shape, names, sizes and contents.
+pub fn same_tree(source: &Path, target: &Path) -> io::Result<bool> {
+    let kind = std::fs::symlink_metadata(source)?.file_type();
+    if kind.is_dir() {
+        if !target.is_dir() {
+            return Ok(false);
+        }
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            if !same_tree(&entry.path(), &target.join(entry.file_name()))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    } else if kind.is_file() && target.is_file() {
+        let mut source = std::fs::File::open(source)?;
+        let mut target = std::fs::File::open(target)?;
+        if source.metadata()?.len() != target.metadata()?.len() {
+            return Ok(false);
+        }
+        let mut left = [0; 65536];
+        let mut right = [0; 65536];
+        loop {
+            let count = source.read(&mut left)?;
+            if count == 0 {
+                return Ok(true);
+            }
+            target.read_exact(&mut right[..count])?;
+            if left[..count] != right[..count] {
+                return Ok(false);
+            }
+        }
+    } else {
+        Ok(false)
+    }
+}
+
+/// Remove a file or directory tree without following a symlink leaf.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(path)?.file_type().is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Remove `path` only when it is an empty, non-symlink directory.
+pub fn prune_tree_if_empty(path: &Path) -> io::Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(false);
+    }
+    if std::fs::read_dir(path)?.next().transpose()?.is_some() {
+        return Ok(false);
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Flush a directory's entries to disk; a no-op where the platform cannot.
+pub fn flush_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
 

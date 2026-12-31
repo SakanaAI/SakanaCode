@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{LazyLock, PoisonError, RwLock};
 
 use glob::glob;
@@ -118,18 +118,25 @@ fn repo_signature(cwd: &Path) -> Option<String> {
 
 /// List the existing prompt files under `cwd` in path order.
 fn repo_prompt_paths(cwd: &Path) -> BTreeSet<PathBuf> {
+    // Escape metacharacters in the project path, but not in a canonical Windows
+    // prefix. `glob` does not support `\\?\UNC\`, so that one becomes `\\`.
+    let mut components = cwd.components();
+    let (prefix, rest) = if let Some(Component::Prefix(prefix)) = components.next() {
+        let prefix = if let Prefix::VerbatimUNC(server, share) = prefix.kind() {
+            format!(r"\\{}\{}", server.display(), share.display())
+        } else {
+            prefix.as_os_str().display().to_string()
+        };
+        (prefix, components.as_path())
+    } else {
+        (String::new(), cwd)
+    };
+    let root = format!("{prefix}{}", glob::Pattern::escape(&rest.to_string_lossy()));
     let mut paths = BTreeSet::new();
     // `glob` treats `*` as one path component by default and yields matches in
     // alphabetical order; the set also deduplicates overlapping patterns.
     for pattern in GLOBS_REPO_SPECIFIC_PROMPTS {
-        // A project path may itself contain glob metacharacters; escape it so
-        // only the pattern from the constants is interpreted.
-        let pattern = format!(
-            "{}/{}",
-            glob::Pattern::escape(&cwd.to_string_lossy()),
-            pattern
-        );
-        let Ok(matches) = glob(&pattern) else {
+        let Ok(matches) = glob(&format!("{root}/{pattern}")) else {
             continue;
         };
         for path in matches.flatten().filter(|path| path.is_file()) {
@@ -211,6 +218,22 @@ mod tests {
         let second = repo_signature(dir.path()).unwrap();
 
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn prompts_are_found_under_a_path_with_metacharacters() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("repo[1]");
+        std::fs::create_dir_all(project.join(".claude/skills/one")).unwrap();
+        std::fs::write(project.join(".claude/skills/one/SKILL.md"), "one").unwrap();
+        std::fs::write(project.join("AGENTS.md"), "agents").unwrap();
+
+        let canonical = std::fs::canonicalize(&project).unwrap();
+        let skill: PathBuf = [".claude", "skills", "one", "SKILL.md"].iter().collect();
+        assert_eq!(
+            repo_prompt_paths(&canonical),
+            BTreeSet::from([canonical.join(skill), canonical.join("AGENTS.md")])
+        );
     }
 
     #[test]

@@ -27,7 +27,9 @@ use crate::agent::{AgentState, MailType};
 use crate::client::message::Message;
 use crate::client::protocol::{ToolCall, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
-use crate::constants::agent::{DEFAULT_AUTO_CONTINUATION_LIMIT, TASK_STOP_GRACE};
+use crate::constants::agent::{
+    DEFAULT_AUTO_CONTINUATION_LIMIT, IMAGE_ATTACHMENT_TOKENS, TASK_STOP_GRACE,
+};
 use crate::constants::envkey::AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIMIT_ENV;
 use crate::constants::envkey::AUTO_CONTINUATION_LIMIT as AUTO_CONTINUATION_LIMIT_ENV;
 use crate::constants::session_store::LIVE_TOOL_IMAGE_BUDGET;
@@ -1757,12 +1759,15 @@ fn cap_tool_output(output: &mut String, max_bytes: usize) -> bool {
 
 /// Approximate a history's token size, including Responses output items. Those
 /// items replace the reconstructed tool-call estimate when present so content
-/// is not counted twice.
+/// is not counted twice. Each image a user attached counts
+/// [`IMAGE_ATTACHMENT_TOKENS`].
 pub(crate) fn approx_history_tokens(history: &[Message]) -> u64 {
     history
         .iter()
         .map(|m| {
             let content = approx_token_count(m.content.as_deref().unwrap_or(""));
+            let images = m.attachments.iter().filter(|a| a.is_image()).count() as u64
+                * IMAGE_ATTACHMENT_TOKENS;
             let structured = if m.response_items.is_empty() {
                 m.tool_calls.as_ref().map_or(0, |tc| {
                     approx_token_count(&serde_json::to_string(tc).unwrap_or_default())
@@ -1770,7 +1775,7 @@ pub(crate) fn approx_history_tokens(history: &[Message]) -> u64 {
             } else {
                 approx_token_count(&serde_json::to_string(&m.response_items).unwrap_or_default())
             };
-            content + structured
+            content + images + structured
         })
         .sum()
 }
@@ -2765,6 +2770,29 @@ mod tests {
         let history = vec![msg("system", "aaaa"), msg("user", "bbbb")];
         // 4 bytes -> (4 + 3) / 4 = 1 token each.
         assert_eq!(approx_history_tokens(&history), 2);
+    }
+
+    /// An attached image is sent with every request, so it counts; a file
+    /// the text names by path adds nothing to that text.
+    #[test]
+    fn approx_history_tokens_counts_attached_images() {
+        let attachment = |name: &str, mime: &str| Attachment {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size: 1,
+            sha256: String::new(),
+            path: None,
+            data_url: String::new(),
+        };
+        let mut message = msg("user", "bbbb");
+        message.attachments = vec![
+            attachment("shot.png", "image/png"),
+            attachment("notes.txt", "text/plain"),
+        ];
+        assert_eq!(
+            approx_history_tokens(&[message]),
+            1 + IMAGE_ATTACHMENT_TOKENS
+        );
     }
 
     #[test]

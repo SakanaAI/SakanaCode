@@ -107,8 +107,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Headless output: write the final assistant message to this file
-    /// (applies to `exec` and `-p`).
+    /// Headless output: write the final assistant message to this file if the
+    /// run completes (applies to `exec` and `-p`).
     #[arg(
         short = 'o',
         long = "output-last-message",
@@ -129,6 +129,10 @@ pub enum Command {
         /// The prompt to run.
         prompt: Option<String>,
     },
+    /// Serve the Agent Client Protocol on stdin and stdout, for an editor or
+    /// another host app to drive. Hidden while it cannot run a prompt yet.
+    #[command(hide = true)]
+    Acp,
     /// Reopen a past session of this workspace in the terminal UI.
     ///
     /// With no argument the session picker opens; `--last` takes the most

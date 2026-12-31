@@ -14,6 +14,7 @@ use tokio::io::{AsyncWriteExt, Stdout};
 use super::event_log::EventLog;
 use super::schema::{command_execution, oneline, turn_failed, web_search, ItemIds, Metrics};
 use super::Options;
+use crate::pragma::without_pragmas;
 use crate::web_search::{describe, Search, Searches};
 
 /// Drain ONE submitted turn to its terminal event: `--json` emits the
@@ -330,33 +331,6 @@ async fn emit_terminal(out: &mut Stdout, opts: &Options, line: Value, note: &str
     }
 }
 
-/// `text` without the pragma comments a module asked the model to append
-/// (`@std/session-title`): directives for the host, not output for a script.
-/// Any other HTML comment is the model's own text and passes through.
-pub(crate) fn without_pragmas(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("<!--") {
-        let Some(len) = rest[at + 4..].find("-->") else {
-            break;
-        };
-        let end = at + 4 + len + 3;
-        // Modules trim the comment body before matching their marker.
-        if rest[at + 4..at + 4 + len]
-            .trim_start()
-            .starts_with("pragma[")
-        {
-            // The whitespace that set the pragma apart goes with it.
-            out.push_str(rest[..at].trim_end());
-        } else {
-            out.push_str(&rest[..end]);
-        }
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// `text` with a paragraph break at each of `breaks` (ascending byte
 /// offsets). A break with no text after it separates nothing and is dropped.
 fn with_breaks(mut text: String, breaks: &[usize]) -> String {
@@ -400,7 +374,7 @@ async fn finish_line(out: &mut Stdout) {
 
 #[cfg(test)]
 mod tests {
-    use super::{with_breaks, without_pragmas};
+    use super::with_breaks;
 
     /// The pieces of a reply around its web searches read as paragraphs.
     #[test]
@@ -413,24 +387,5 @@ mod tests {
         assert_eq!(with_breaks(joined.clone(), &[]), joined);
         // A search with no text after it leaves no trailing blank lines.
         assert_eq!(with_breaks("Searching.".to_string(), &[10]), "Searching.");
-    }
-
-    #[test]
-    fn pragma_comments_leave_the_text_output() {
-        let pragma = r#"<!--pragma[@std/session-title] {"title":"Rust errors"}-->"#;
-        assert_eq!(without_pragmas(&format!("Done.\n\n{pragma}")), "Done.");
-        assert_eq!(without_pragmas(&format!("a {pragma} b")), "a b");
-        assert_eq!(without_pragmas(pragma), "");
-        // Spelled with padding or over two lines, as the module's parser accepts.
-        let padded = "Done.\n<!-- pragma[@std/session-title]\n{\"title\":\"Rust\"} -->";
-        assert_eq!(without_pragmas(padded), "Done.");
-        assert_eq!(
-            without_pragmas("<!-- a --> x <!--pragma[y] 1-->"),
-            "<!-- a --> x"
-        );
-        // The model's own comments, and an unclosed pragma, are its text.
-        let html = "<!-- header -->\n<p>hi</p>";
-        assert_eq!(without_pragmas(html), html);
-        assert_eq!(without_pragmas("x <!--pragma[y] {"), "x <!--pragma[y] {");
     }
 }

@@ -24,6 +24,7 @@ use unicode_width::UnicodeWidthChar;
 
 use super::theme::{self, glyph};
 use super::{markdown, ui};
+use crate::textutils::clip_text;
 
 /// Lifecycle status — drives the header mark.
 pub enum CardStatus {
@@ -128,6 +129,30 @@ fn parse_elapsed(line: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(secs.parse().ok()?).ok()
 }
 
+/// The index of the `exit code N` line in a shell tool's result, which the
+/// header says instead. It leads the result unless a layer that shortened it
+/// put a notice above; there, the `elapsed` line after it is what tells it
+/// from output. Any other tool's result is its own, whatever lines it holds.
+fn exit_code_line<'a>(tool: &str, lines: impl Iterator<Item = &'a str> + Clone) -> Option<usize> {
+    if !is_shell_tool(tool) {
+        return None;
+    }
+    let next = lines.clone().skip(1).chain([""]);
+    lines.zip(next).enumerate().position(|(at, (line, next))| {
+        line.starts_with("exit code ") && (at == 0 || parse_elapsed(next).is_some())
+    })
+}
+
+/// Whether `tool` runs commands, which report an exit code in their result.
+pub(super) fn is_shell_tool(tool: &str) -> bool {
+    SHELL_TOOLS.contains(&tool)
+}
+
+/// Whether the header of `tool`'s card says the exit code found in `result`.
+pub(super) fn header_says_exit_code(tool: &str, result: &str) -> bool {
+    exit_code_line(tool, result.split('\n')).is_some()
+}
+
 /// Render the activity row(s). Returns one `Line` per visual row.
 pub fn render(view: CardView) -> Vec<Line<'static>> {
     let width = view.width;
@@ -176,21 +201,8 @@ pub fn render(view: CardView) -> Vec<Line<'static>> {
     let folded = content && !open;
 
     // The shell tool's result carries `exit code N` and `elapsed N.Ns`, which
-    // the header says instead. They lead the result unless a layer that
-    // shortened it put a notice above them: there the pair is what tells them
-    // from output, and the notice stays in the body. Any other tool's result
-    // is its own, whatever lines it holds.
-    let shell_head = lines
-        .iter()
-        .enumerate()
-        .position(|(at, l)| {
-            l.starts_with("exit code ")
-                && (at == 0
-                    || lines
-                        .get(at + 1)
-                        .is_some_and(|l| parse_elapsed(l).is_some()))
-        })
-        .filter(|_| SHELL_TOOLS.contains(&view.tool));
+    // the header says instead. A notice above them stays in the body.
+    let shell_head = exit_code_line(view.tool, lines.iter().copied());
     let exit_code = shell_head.map(|at| lines[at]);
     let elapsed = shell_head
         .and_then(|at| lines.get(at + 1))
@@ -483,31 +495,6 @@ fn clip_path(path: &str, max: usize) -> String {
         .or_else(|| path.char_indices().map(|(at, _)| &path[at..]).find(fits))
         .unwrap_or_default();
     format!("…{tail}")
-}
-
-/// `text` in at most `max` display columns, cut with an ellipsis when longer.
-/// A wide glyph that would straddle the edge is dropped whole.
-pub(in crate::tui) fn clip_text(text: &str, max: usize) -> String {
-    let full: usize = text
-        .chars()
-        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-        .sum();
-    if full <= max {
-        return text.to_string();
-    }
-    let room = max.saturating_sub(1);
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > room {
-            break;
-        }
-        used += w;
-        out.push(ch);
-    }
-    out.push('…');
-    out
 }
 
 /// Clip `content` to `width` DISPLAY columns without splitting a wide glyph:

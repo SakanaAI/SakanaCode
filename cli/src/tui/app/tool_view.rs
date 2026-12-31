@@ -19,11 +19,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
-use super::super::toolcard::{clip_text, Detail};
+use super::super::toolcard::Detail;
 use super::super::{theme, ui, working};
 use super::op::Operation;
 use super::tool::{tool_items, Item};
 use super::{App, Block};
+use crate::textutils::clip_text;
 
 /// Where the reader is: the call that is open and the rows on screen.
 pub(super) struct ToolView {
@@ -502,6 +503,43 @@ mod tests {
             "the turn's status: {text}"
         );
         assert!(text.contains("esc back to chat"), "{text}");
+    }
+
+    /// A delete held back for approval is no success here either: its shut row
+    /// and its open call both say `failed`, and the open call says why.
+    #[tokio::test]
+    async fn a_call_that_needs_approval_reads_as_failed() {
+        let mut app = mk();
+        app.commit(Block::User("clean up".into()));
+        app.on_core_event(ev("s", EventMsg::TurnStarted));
+        let input = "*** Begin Patch\n*** Delete File: src/old.py\n*** End Patch";
+        app.on_core_event(ev(
+            "s",
+            EventMsg::ToolCallBegin {
+                call_id: "c1".into(),
+                tool: "apply_patch".into(),
+                args: serde_json::json!({ "input": input }).to_string(),
+            },
+        ));
+        let held = "tool call requires approval by middleware @x/guard";
+        app.on_core_event(ev(
+            "s",
+            EventMsg::ToolCallEnd {
+                call_id: "c1".into(),
+                output: held.into(),
+                exit_code: None,
+                images: Vec::new(),
+            },
+        ));
+        app.on_term_event(ctrl('o'));
+        let text = screen(&mut app, 80, 24).join("\n");
+        assert!(text.contains("● Edited  failed"), "{text}");
+        assert!(text.contains(&format!("│ {held}")), "{text}");
+
+        app.on_term_event(k(KeyCode::Enter));
+        let text = screen(&mut app, 80, 24).join("\n");
+        assert!(text.contains("● Deleted  failed  src/old.py"), "{text}");
+        assert!(!text.contains(held), "{text}");
     }
 
     /// The view keeps up with the turn: a call that ends shows its output,

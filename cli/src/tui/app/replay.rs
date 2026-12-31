@@ -105,6 +105,81 @@ mod tests {
         &app.transcript.blocks()[1..]
     }
 
+    /// A resumed session prints at the saved `/verbosity` level: in quiet,
+    /// the calls between two replies are one row.
+    #[tokio::test]
+    async fn replay_prints_at_the_saved_verbosity() {
+        let command = |id: &str| calls("", id, "bash", r#"{"command":"make"}"#);
+        let (cwd, id) = seed(
+            "replay_verbosity",
+            &[
+                message("user", "build it"),
+                command("c1"),
+                result("c1", Some(0), "exit code 0\nnoise"),
+                command("c2"),
+                result("c2", Some(0), "exit code 0\nnoise"),
+                message("assistant", "green"),
+            ],
+        );
+        let mut app = mk_in(cwd.clone());
+        app.restore_verbosity(Some("quiet"));
+        app.show_resumed_session(id);
+        let rows: Vec<String> = app
+            .take_unflushed_lines(80)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let row = "● 2 tool calls  Ran 2";
+        assert_eq!(rows.iter().filter(|r| *r == row).count(), 1, "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains("noise")), "{rows:#?}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// Calls that never got to their end are not shown as done at any level: one
+    /// an interrupt answered, and one the core answers for a session that was
+    /// cut off.
+    #[tokio::test]
+    async fn replay_shows_calls_that_were_cut_short() {
+        let deploy = |id: &str| calls("", id, "deploy", r#"{"name":"site"}"#);
+        let (cwd, id) = seed(
+            "replay_cut_short",
+            &[
+                message("user", "ship it"),
+                deploy("c1"),
+                result("c1", None, "done"),
+                deploy("c2"),
+                result("c2", None, "tool call aborted"),
+                calls("", "c3", "run_sub_agent", r#"{"name":"docs"}"#),
+            ],
+        );
+        for level in ["normal", "quiet"] {
+            let mut app = mk_in(cwd.clone());
+            app.restore_verbosity(Some(level));
+            app.show_resumed_session(id.clone());
+            let rows: Vec<String> = app
+                .take_unflushed_lines(80)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            for row in [
+                "● deploy  site",
+                "● deploy  failed  site",
+                "│ tool call aborted",
+                "● Agent  failed  docs",
+            ] {
+                assert!(
+                    rows.iter().any(|r| r.trim_end() == row),
+                    "{level}, {row}: {rows:#?}"
+                );
+            }
+            assert!(
+                rows.iter().any(|r| r.contains("agent_aborted")),
+                "{level}: {rows:#?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
     /// The replayed view pairs each tool call back with its result and drops
     /// the system prompt — what the user reads is the conversation, not the
     /// plumbing.
@@ -295,9 +370,9 @@ mod tests {
     }
 
     /// A recorded non-zero exit code replays as a failed card, the same mark
-    /// the live turn painted. The output's text decides nothing: a file that
-    /// merely holds the words is a read that passed. An empty assistant
-    /// message is not a block of its own.
+    /// the live turn painted. An exit code inside the output decides nothing: a
+    /// file that merely holds the words is a read that passed. An empty
+    /// assistant message is not a block of its own.
     #[tokio::test]
     async fn replay_marks_failed_tool_calls() {
         let (cwd, id) = seed(

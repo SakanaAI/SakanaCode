@@ -14,6 +14,7 @@ use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
 use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::ioutils::read_capped;
+use crate::ioutils::OutputSink;
 use crate::policy::Policy;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
@@ -64,20 +65,6 @@ define_tool!(
             .workdir
             .map_or_else(|| cwd.clone(), |w| cwd.join(&w).clean());
 
-        let started = std::time::Instant::now();
-        // kill_on_drop: if cancel wins the select, the run future drops the child
-        // and the OS process is killed instead of leaking past the interrupt.
-        let mut child = sandboxed_bash(&policy, &workdir, &args.command)
-            .await?
-            .current_dir(&workdir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("spawn bash")?;
-        // So is everything bash started: the sandbox makes bash lead its own
-        // process group, killed whole when `tree` drops.
-        let tree = ProcessTree::of(&child);
         // Wall-clock limit: an unattended run (headless, benchmarks) must
         // never hang on a command that waits forever. The default is roomy
         // (10 min) so real work — builds, test suites, installs — completes;
@@ -85,44 +72,77 @@ define_tool!(
         // in-band as the tool result, so the model can adapt and continue.
         let timeout =
             std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
-        let run = async {
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let (stdout, stderr) = tokio::join!(
-                read_capped(stdout, CAPTURE_MAX_BYTES),
-                read_capped(stderr, CAPTURE_MAX_BYTES),
-            );
-            anyhow::Ok((
-                stdout.context("read stdout")?,
-                stderr.context("read stderr")?,
-                child.wait().await.context("bash")?,
-            ))
-        };
-        let (stdout, stderr, status) = tokio::select! {
-            _ = cancel.cancelled() => anyhow::bail!("cancelled"),
-            res = tokio::time::timeout(timeout, run) => match res {
-                Ok(r) => r?,
-                // kill_on_drop reaps the child as the run future drops.
-                Err(_) => anyhow::bail!("command timed out after {}s", timeout.as_secs()),
-            },
-        };
-        tree.release();
-        let code = status.code().unwrap_or(-1);
-        Ok(ToolOutput {
-            // Line 1 must stay `exit code N`: cli's transcript replay parses it.
-            // Line 2 is `elapsed N.Ns`, timed from spawn so sandbox setup counts.
-            output: format!(
-                "exit code {code}\nelapsed {:.1}s\n{}{}",
-                started.elapsed().as_secs_f64(),
-                stdout.render("stdout"),
-                stderr.render("stderr"),
-            ),
-            exit_code: Some(code),
-            used: Vec::new(),
-            images: Vec::new(),
-        })
+        run(&policy, &workdir, &args.command, timeout, &cancel, &|_| {}).await
     }
 );
+
+/// Run `command` with bash in `workdir` under `policy`, as the tool reports it.
+///
+/// `sink` receives stdout and stderr text as it arrives, interleaved.
+///
+/// # Errors
+///
+/// Fails when bash cannot start, on `cancel`, and after `timeout`; the
+/// command and everything it started are then killed.
+pub(super) async fn run(
+    policy: &Policy,
+    workdir: &Path,
+    command: &str,
+    timeout: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    sink: OutputSink<'_>,
+) -> anyhow::Result<ToolOutput> {
+    let started = std::time::Instant::now();
+    // kill_on_drop: if cancel wins the select, the run future drops the child
+    // and the OS process is killed instead of leaking past the interrupt.
+    let mut child = sandboxed_bash(policy, workdir, command)
+        .await?
+        .current_dir(workdir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn bash")?;
+    // So is everything bash started: the sandbox makes bash lead its own
+    // process group, killed whole when `tree` drops.
+    let tree = ProcessTree::of(&child);
+    let run = async {
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (stdout, stderr) = tokio::join!(
+            read_capped(stdout, CAPTURE_MAX_BYTES, sink),
+            read_capped(stderr, CAPTURE_MAX_BYTES, sink),
+        );
+        anyhow::Ok((
+            stdout.context("read stdout")?,
+            stderr.context("read stderr")?,
+            child.wait().await.context("bash")?,
+        ))
+    };
+    let (stdout, stderr, status) = tokio::select! {
+        _ = cancel.cancelled() => anyhow::bail!("cancelled"),
+        res = tokio::time::timeout(timeout, run) => match res {
+            Ok(r) => r?,
+            // kill_on_drop reaps the child as the run future drops.
+            Err(_) => anyhow::bail!("command timed out after {}s", timeout.as_secs()),
+        },
+    };
+    tree.release();
+    let code = status.code().unwrap_or(-1);
+    Ok(ToolOutput {
+        // Line 1 must stay `exit code N`: cli's transcript replay parses it.
+        // Line 2 is `elapsed N.Ns`, timed from spawn so sandbox setup counts.
+        output: format!(
+            "exit code {code}\nelapsed {:.1}s\n{}{}",
+            started.elapsed().as_secs_f64(),
+            stdout.render("stdout"),
+            stderr.render("stderr"),
+        ),
+        exit_code: Some(code),
+        used: Vec::new(),
+        images: Vec::new(),
+    })
+}
 
 /// `bash -c command` in `workdir` under the session's OS sandbox.
 async fn sandboxed_bash(policy: &Policy, workdir: &Path, command: &str) -> anyhow::Result<Command> {

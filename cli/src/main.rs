@@ -4,6 +4,7 @@
 //!   resume [ID]        → reopen a past session; no id opens the picker.
 //!                        `--fork` opens a copy of it instead.
 //!   exec [PROMPT] / -p → one headless turn; prompt from stdin when piped.
+//!   acp                → serve the Agent Client Protocol on stdio.
 //!   login [--manual]   → store an API key on this machine.
 //!   logout             → remove the stored API key.
 //!   module list|check  → inspect middleware / validate Wasm (middleware + engine).
@@ -17,6 +18,7 @@
 //!   --engine <engine>  → agent loop: `builtin` or a wasm engine manifest,
 //!                        imported exactly like the GUI's engine selector.
 
+mod acp;
 mod cli;
 mod doctor;
 mod headless;
@@ -24,10 +26,13 @@ mod history;
 mod licenses;
 mod logger;
 mod module;
+mod pragma;
 mod prefs;
 mod promotion_credit;
 mod sessions;
 mod spawn;
+mod textutils;
+mod tool_summary;
 mod tui;
 mod update;
 mod web_search;
@@ -40,7 +45,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use sakanacode_core::client::DEFAULT_MODEL;
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
@@ -65,7 +70,10 @@ fn main() -> Result<()> {
 }
 
 async fn run(args: Cli) -> Result<()> {
-    providers::check()?;
+    let exec = args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. }));
+    let json_exec = exec && args.json;
+    let fail = |error| headless::fail(error, json_exec);
+    providers::check().map_err(fail)?;
 
     // Web search is on unless the flag or `[runtime.client] web_search =
     // false` in the user config turns it off.
@@ -79,7 +87,7 @@ async fn run(args: Cli) -> Result<()> {
             .and_then(|config| config.web_search)
             .unwrap_or(true);
     let saved = prefs::load();
-    let (model, effort, model_named) = resolve_model(
+    let (model, effort, model_named, warning) = resolve_model(
         [
             args.model.clone(),
             std::env::var("SAKANA_MODEL").ok(),
@@ -92,6 +100,12 @@ async fn run(args: Cli) -> Result<()> {
         ],
         &model_catalog::model_ids(),
     );
+    if let Some(warning) = warning {
+        log::warn!("{warning}");
+        if !args.json {
+            let _ = writeln!(std::io::stderr(), "{warning}");
+        }
+    }
     let client = spawn::ClientSettings {
         model,
         model_named,
@@ -99,15 +113,6 @@ async fn run(args: Cli) -> Result<()> {
         web_search,
     };
 
-    // `-C/--cwd`: the workspace subcommands report on (and, later, the
-    // directory the agent's tools run in). Defaults to the process cwd.
-    let cwd = args
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    // Absolute, once: the sandbox changes root before it enters the folder,
-    // where a relative `-C project` would name `/project`.
-    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
     let mode = args.sandbox_mode();
     let allow_network = !args.deny_network;
     let engine = args.engine.clone();
@@ -119,8 +124,18 @@ async fn run(args: Cli) -> Result<()> {
         }),
         None => args.command,
     };
+    let cwd = working_dir(args.cwd.as_deref()).map_err(fail)?;
 
     match command {
+        Some(Command::Acp) => {
+            let options = acp::Options {
+                mode,
+                allow_network,
+                engine,
+                store: open_store(false),
+            };
+            acp::run(client, options).await
+        }
         Some(Command::Exec { prompt }) => {
             headless::run(
                 cwd,
@@ -222,6 +237,29 @@ async fn run(args: Cli) -> Result<()> {
             .await
         }
     }
+}
+
+/// The folder to work in: `-C DIR`, else the current one.
+///
+/// Fails when `DIR` is missing, is not a folder, or cannot be read.
+fn working_dir(dir: Option<&Path>) -> Result<PathBuf> {
+    // Absolute either way: the sandbox changes root before it enters the
+    // folder, where a relative `-C project` would name `/project`.
+    let Some(dir) = dir else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        return Ok(std::path::absolute(&cwd).unwrap_or(cwd));
+    };
+    std::fs::read_dir(dir)
+        .and_then(|_| {
+            // On Windows `canonicalize` gives a `\\?\` path, and `cmd.exe`
+            // cannot start in one.
+            if cfg!(windows) {
+                std::path::absolute(dir)
+            } else {
+                dir.canonicalize()
+            }
+        })
+        .with_context(|| format!("cannot use folder {}", dir.display()))
 }
 
 /// The shared session index, opened only for a run that lists or records
@@ -332,16 +370,17 @@ pub(crate) fn unnamed_model(saved: Option<&str>, listed: &[String]) -> String {
     model.unwrap_or_else(|| &listed[0]).to_string()
 }
 
-/// The model, its reasoning effort, and whether the flag or the environment
-/// named the model. Each comes from the first of the flag, the environment
-/// and the saved `/model` pick to name one. No model falls back to
-/// [`unnamed_model`] over `listed`, the cached model list; no effort to the
-/// model's first offered level.
+/// The model, its reasoning effort, whether the flag or the environment
+/// named the model, and a warning when the chosen effort is not accepted.
+/// Each comes from the first of the flag, the environment and the saved
+/// `/model` pick to name one. No model falls back to [`unnamed_model`] over
+/// `listed`, the cached model list; no effort to the model's first offered
+/// level.
 fn resolve_model(
     model: [Option<String>; 3],
     effort: [Option<String>; 3],
     listed: &[String],
-) -> (String, Option<String>, bool) {
+) -> (String, Option<String>, bool, Option<String>) {
     let [flag, env, saved] = model.map(|m| m.filter(|m| !m.trim().is_empty()));
     let named = flag.or(env);
     let model_named = named.is_some();
@@ -351,22 +390,22 @@ fn resolve_model(
         .unwrap_or_else(|| unnamed_model(None, listed));
     let offered = model_catalog::reasoning_efforts(&model);
     let effort = effort.into_iter().flatten().find(|e| !e.trim().is_empty());
+    let mut warning = None;
     // An effort the model doesn't accept would fail every request, as a saved
     // pick can after switching providers; drop it for the model's first level.
     let effort = effort.filter(|effort| {
         let accepted = offered.contains(effort);
         if !accepted {
             let fallback = offered.first().map_or("none", String::as_str);
-            let _ = writeln!(
-                std::io::stderr(),
+            warning = Some(format!(
                 "sakana: {model} doesn't take reasoning effort {effort}; using {fallback}"
-            );
+            ));
         }
         accepted
     });
     // Always explicit: `None` only for a model that offers no efforts.
     let effort = effort.or_else(|| offered.first().cloned());
-    (model, effort, model_named)
+    (model, effort, model_named, warning)
 }
 
 #[cfg(test)]
@@ -436,21 +475,27 @@ mod tests {
         let model = "fugu-ultra";
         let offered = sakanacode_core::model_catalog::reasoning_efforts(model);
         let (first, last) = (offered[0].as_str(), offered[offered.len() - 1].as_str());
-        let effort = |sources| resolve_model([some(model), None, None], sources, &[]).1;
+        let resolve = |sources| resolve_model([some(model), None, None], sources, &[]);
         assert_eq!(
-            effort([some(first), some(last), None]).as_deref(),
+            resolve([some(first), some(last), None]).1.as_deref(),
             Some(first)
         );
-        assert_eq!(effort([None, None, some(last)]).as_deref(), Some(last));
+        assert_eq!(resolve([None, None, some(last)]).1.as_deref(), Some(last));
         // No source names one: the model's first level, never an omitted field.
-        assert_eq!(effort([None, None, None]).as_deref(), Some(first));
+        assert_eq!(resolve([None, None, None]).1.as_deref(), Some(first));
         // Blanks are skipped like an unset source.
-        assert_eq!(effort([None, some(""), some(last)]).as_deref(), Some(last));
-        // One the model does not take falls back to the first level.
         assert_eq!(
-            effort([some("no-such-effort"), None, None]).as_deref(),
-            Some(first)
+            resolve([None, some(""), some(last)]).1.as_deref(),
+            Some(last)
         );
+        // One the model does not take falls back to the first level and warns.
+        let (_, effort, _, warning) = resolve([some("no-such-effort"), None, None]);
+        assert_eq!(effort.as_deref(), Some(first));
+        let warning = warning.expect("an unsupported effort warns");
+        assert!(warning.contains("no-such-effort"), "{warning}");
+        assert!(warning.contains(&format!("using {first}")), "{warning}");
+        // A supported effort is used silently.
+        assert_eq!(resolve([some(first), None, None]).3, None);
     }
 
     #[test]

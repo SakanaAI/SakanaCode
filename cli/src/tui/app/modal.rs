@@ -1,8 +1,8 @@
 //! The bottom modal: a command's panel shown in place of the composer.
 //!
-//! `/usage`, `/status`, `/help` and `/model` answer with something to glance
-//! at or choose from, not something to keep, so none of them writes its
-//! panel into the transcript. The modal
+//! `/usage`, `/status`, `/help`, `/model` and `/verbosity` answer with
+//! something to glance at or choose from, not something to keep, so none of
+//! them writes its panel into the transcript. The modal
 //! takes the composer's and the status line's rows while it is open and owns
 //! the keyboard; closing it gives both back untouched.
 
@@ -18,7 +18,7 @@ use crate::cli::PermissionMode;
 
 use super::super::{markdown, theme, ui};
 use super::modes::mode_status;
-use super::picker::ModelPicker;
+use super::picker::{ModelPicker, VerbosityPicker};
 use super::usage;
 
 /// What a modal shows.
@@ -29,8 +29,10 @@ pub(super) enum Panel {
     Status(StatusInfo),
     /// `/help`.
     Help(Vec<ExtCmd>),
-    /// `/model` and `/effort`: the one panel that takes a choice.
+    /// `/model` and `/effort`, which take a choice.
     Model(ModelPicker),
+    /// `/verbosity`, which takes a choice too.
+    Verbosity(VerbosityPicker),
 }
 
 /// How often an open `/usage` panel asks the provider again.
@@ -91,6 +93,7 @@ impl Modal {
             Panel::Status(_) => "Status".to_string(),
             Panel::Help(_) => "Help".to_string(),
             Panel::Model(picker) => picker.title(),
+            Panel::Verbosity(_) => "Verbosity".to_string(),
         }
     }
 
@@ -118,6 +121,7 @@ impl Modal {
             Panel::Status(info) => status_lines(info, width),
             Panel::Help(commands) => help_lines(width, commands),
             Panel::Model(picker) => picker.rows(),
+            Panel::Verbosity(picker) => picker.rows(),
         }
     }
 
@@ -128,18 +132,20 @@ impl Modal {
         let body = self.body(width);
         // The rule and a blank row above the body, a blank row below it.
         let room = |keys: &[Line]| (max_rows as usize).saturating_sub(3 + keys.len()).max(1);
-        let (keys, top) = match &self.panel {
+        // A list to choose from: what Enter does, and the selected row.
+        let choice = match &self.panel {
+            Panel::Model(picker) => Some((picker.enter_verb(), picker.selected())),
+            Panel::Verbosity(picker) => Some(("apply", picker.selected())),
+            _ => None,
+        };
+        let (keys, top) = match choice {
             // A list follows its selection instead of scrolling by hand.
-            Panel::Model(picker) => {
+            Some((enter, selected)) => {
                 let keys = ui::hints(
-                    &[
-                        ("↑↓", "browse"),
-                        ("enter", picker.enter_verb()),
-                        ("esc", "cancel"),
-                    ],
+                    &[("↑↓", "browse"), ("enter", enter), ("esc", "cancel")],
                     width,
                 );
-                let (room, selected) = (room(&keys), picker.selected());
+                let room = room(&keys);
                 let top = self
                     .top
                     .get()
@@ -147,7 +153,7 @@ impl Modal {
                     .max((selected + 1).saturating_sub(room));
                 (keys, top)
             }
-            _ => {
+            None => {
                 let mut keys = ui::hints(&[("esc", "close")], width);
                 if body.len() > room(&keys) {
                     keys = ui::hints(&[("↑↓", "scroll"), ("esc", "close")], width);

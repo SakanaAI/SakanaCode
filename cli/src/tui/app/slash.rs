@@ -11,6 +11,7 @@ mod copy;
 mod logout;
 mod model;
 mod rename;
+mod verbosity;
 
 use ratatui::text::{Line, Span};
 use sakanacode_core::middleware::ExtCmd;
@@ -127,6 +128,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         desc: "Switch the reasoning effort",
         needs_idle: true,
         run: model::effort,
+    },
+    SlashCmd {
+        name: "verbosity",
+        aliases: &[],
+        desc: "Choose how much of the tool calls the chat shows",
+        needs_idle: false,
+        run: verbosity::run,
     },
     SlashCmd {
         name: "compact",

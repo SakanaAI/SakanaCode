@@ -26,6 +26,11 @@ use super::ui;
 /// change. Three is the unified-diff convention.
 pub(in crate::tui) const EDIT_CONTEXT: usize = 3;
 
+/// The verbs a row gives an edit.
+const ADDED: &str = "Added";
+const DELETED: &str = "Deleted";
+const EDITED: &str = "Edited";
+
 /// V4A envelope markers that carry no diff content of their own.
 const ENVELOPE: [&str; 3] = ["*** Begin Patch", "*** End Patch", "*** End of File"];
 
@@ -35,6 +40,17 @@ pub(in crate::tui) struct EditPreview {
     pub header: String,
     /// Unified-diff body, ready for the card's diff renderer.
     pub diff: String,
+    /// What the diff does, for a row that leaves it out.
+    pub change: Change,
+}
+
+/// What an edit call does to its files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::tui) struct Change {
+    /// `Added` or `Deleted` when that is all the call does, else `Edited`.
+    pub verb: &'static str,
+    /// The header summary, with both paths of a file that moves.
+    pub files: String,
 }
 
 /// The preview for an edit-dialect call; `None` for every other tool.
@@ -72,6 +88,9 @@ fn apply_patch(args: &str, cwd: Option<&Path>) -> Option<EditPreview> {
     let input = value.get("input")?.as_str()?;
 
     let mut files: Vec<String> = Vec::new();
+    let mut verbs: Vec<&'static str> = Vec::new();
+    // Where the first file, the one the summary names, moves to.
+    let mut moved: Option<String> = None;
     let mut diff = String::new();
     // The file header waits until a body line actually needs it, so a
     // `*** Move to:` arriving after the op can still redirect the `+++` side.
@@ -89,6 +108,7 @@ fn apply_patch(args: &str, cwd: Option<&Path>) -> Option<EditPreview> {
             // its header goes out before this one takes its place.
             flush_file_header(&mut diff, &mut pending, &mut synthetic);
             files.push(path.clone());
+            verbs.push(ADDED);
             pending = Some(("/dev/null".to_owned(), path));
             synthetic = Some("@@ added @@");
             continue;
@@ -96,6 +116,7 @@ fn apply_patch(args: &str, cwd: Option<&Path>) -> Option<EditPreview> {
         if let Some(path) = op_path(marker, "*** Delete File: ", cwd) {
             flush_file_header(&mut diff, &mut pending, &mut synthetic);
             files.push(path.clone());
+            verbs.push(DELETED);
             pending = Some((path, "/dev/null".to_owned()));
             synthetic = Some("@@ deleted @@");
             continue;
@@ -103,12 +124,16 @@ fn apply_patch(args: &str, cwd: Option<&Path>) -> Option<EditPreview> {
         if let Some(path) = op_path(marker, "*** Update File: ", cwd) {
             flush_file_header(&mut diff, &mut pending, &mut synthetic);
             files.push(path.clone());
+            verbs.push(EDITED);
             pending = Some((path.clone(), path));
             synthetic = None;
             continue;
         }
         if let Some(path) = op_path(marker, "*** Move to: ", cwd) {
             if let Some((_, new)) = pending.as_mut() {
+                if files.len() == 1 {
+                    moved = Some(path.clone());
+                }
                 *new = path;
             }
             continue;
@@ -135,9 +160,18 @@ fn apply_patch(args: &str, cwd: Option<&Path>) -> Option<EditPreview> {
     if files.is_empty() {
         return None;
     }
+    let header = file_summary(&files);
+    if let Some(path) = moved {
+        let _ = write!(files[0], " → {path}");
+    }
+    let same_verb = verbs.iter().all(|verb| *verb == verbs[0]);
     Some(EditPreview {
-        header: file_summary(&files),
+        header,
         diff,
+        change: Change {
+            verb: if same_verb { verbs[0] } else { EDITED },
+            files: file_summary(&files),
+        },
     })
 }
 
@@ -182,13 +216,20 @@ fn edit_file(args: &str, context: usize, cwd: Option<&Path>) -> Option<EditPrevi
         let _ = writeln!(diff, " {line}");
     }
 
+    let header = if every {
+        format!("{path} (every occurrence)")
+    } else {
+        path.to_owned()
+    };
     Some(EditPreview {
-        header: if every {
-            format!("{path} (every occurrence)")
-        } else {
-            path.to_owned()
-        },
         diff,
+        change: Change {
+            // The dialect creates a file from an empty `old_string`, and
+            // refuses one for a file that exists.
+            verb: if old.is_empty() { ADDED } else { EDITED },
+            files: header.clone(),
+        },
+        header,
     })
 }
 
@@ -270,6 +311,13 @@ mod tests {
         json.to_string()
     }
 
+    fn change(verb: &'static str, files: &str) -> Change {
+        Change {
+            verb,
+            files: files.to_owned(),
+        }
+    }
+
     /// A patch's hunk body passes through, under a synthesized file header.
     #[test]
     fn update_becomes_a_unified_diff() {
@@ -314,6 +362,8 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(p.header, "src/app.py");
+        assert_eq!(p.change, change(EDITED, "src/app.py → src/main.py"));
         assert!(
             p.diff
                 .starts_with("--- src/app.py\n+++ src/main.py\n@@ @@\n"),
@@ -338,6 +388,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.header, "hello.txt +1 more");
+        // Two different operations have no verb in common.
+        assert_eq!(p.change, change(EDITED, "hello.txt +1 more"));
         assert_eq!(
             p.diff,
             concat!(
@@ -369,6 +421,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.header, "a.txt +2 more");
+        assert_eq!(p.change, change(DELETED, "a.txt +2 more"));
         assert_eq!(
             p.diff,
             concat!(
@@ -406,6 +459,23 @@ mod tests {
                 " }\n",
             )
         );
+    }
+
+    /// An empty `old_string` creates the file.
+    #[test]
+    fn edit_without_an_old_string_adds_the_file() {
+        let verb = |old: &str| {
+            let args = args(serde_json::json!({
+                "file_path": "a.rs",
+                "old_string": old,
+                "new_string": "x",
+            }));
+            preview("edit_file", &args, EDIT_CONTEXT, None)
+                .unwrap()
+                .change
+                .verb
+        };
+        assert_eq!((verb(""), verb("y")), (ADDED, EDITED));
     }
 
     /// `replace_all` is said once, in both the header and the hunk marker.

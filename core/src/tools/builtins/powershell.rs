@@ -13,6 +13,8 @@ use super::BuiltinModule;
 use crate::client::protocol::ToolSpec;
 use crate::constants::tool::{CAPTURE_MAX_BYTES, CONFINED_POWERSHELL};
 use crate::ioutils::collect_process_outputs;
+use crate::ioutils::OutputSink;
+use crate::policy::Policy;
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
@@ -61,78 +63,106 @@ define_tool!(
         let workdir = args
             .workdir
             .map_or_else(|| cwd.clone(), |w| cwd.join(&w).clean());
-
-        // -EncodedCommand is UTF-16LE Base64, so quotes and multiline/non-ASCII
-        // scripts survive the Windows process command-line quoting intact.
-        let script = format!(
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {}",
-            args.command
-        );
-        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-        let flags = ["-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand"];
         let timeout =
             std::time::Duration::from_millis(args.timeout_ms.unwrap_or(600_000).min(1_800_000));
-        let started = std::time::Instant::now();
-
-        let (stdout, stderr, code) = if policy.is_unrestricted() {
-            let mut cmd = sandbox::command(&policy, &workdir, "powershell.exe")?;
-            cmd.args(flags)
-                .arg(encoded)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            // A GUI launch must not flash a console window for each tool call.
-            use std::os::windows::process::CommandExt as _;
-            cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            let mut child = cmd.spawn().context("spawn powershell.exe")?;
-            // Dropped on cancel or timeout: kills everything the script started.
-            let tree = ProcessTree::of(&child);
-            let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-            let wait = async { Ok(child.wait().await?.code().unwrap_or(-1)) };
-            let ran = collect_process_outputs(
-                stdout,
-                stderr,
-                Some(CAPTURE_MAX_BYTES),
-                wait,
-                &cancel,
-                timeout,
-            )
-            .await?;
-            tree.release();
-            ran
-        } else {
-            // The sandbox (MXC) starts the process itself; dropped on cancel or
-            // timeout, it kills everything the script started. Do not bypass it
-            // merely because powershell.exe is available on the host.
-            let line = format!("{CONFINED_POWERSHELL} -EncodedCommand {encoded}");
-            let mut child = sandbox::spawn(&policy, dirs::home_dir().as_deref(), &workdir, &line)?;
-            let (stdout, stderr) = (child.take_stdout(), child.take_stderr());
-            collect_process_outputs(
-                stdout,
-                stderr,
-                Some(CAPTURE_MAX_BYTES),
-                child.wait(),
-                &cancel,
-                timeout,
-            )
-            .await?
-        };
-        Ok(ToolOutput {
-            // Keep the same transcript header as bash for replay and the UI.
-            output: format!(
-                "exit code {code}\nelapsed {:.1}s\n{}{}",
-                started.elapsed().as_secs_f64(),
-                stdout.render("stdout"),
-                stderr.render("stderr"),
-            ),
-            exit_code: Some(code),
-            used: Vec::new(),
-            images: Vec::new(),
-        })
+        run(&policy, &workdir, &args.command, timeout, &cancel, &|_| {}).await
     }
 );
+
+/// Run `command` with PowerShell in `workdir` under `policy`, as the tool
+/// reports it.
+///
+/// `sink` receives stdout and stderr text as it arrives, interleaved.
+///
+/// # Errors
+///
+/// Fails when PowerShell cannot start, on `cancel`, and after `timeout`; the
+/// command and everything it started are then killed.
+pub(super) async fn run(
+    policy: &Policy,
+    workdir: &std::path::Path,
+    command: &str,
+    timeout: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    sink: OutputSink<'_>,
+) -> anyhow::Result<ToolOutput> {
+    // -EncodedCommand is UTF-16LE Base64, so quotes and multiline/non-ASCII
+    // scripts survive the Windows process command-line quoting intact.
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); {}",
+        command
+    );
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let flags = [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-OutputFormat",
+        "Text",
+        "-EncodedCommand",
+    ];
+    let started = std::time::Instant::now();
+
+    let (stdout, stderr, code) = if policy.is_unrestricted() {
+        let mut cmd = sandbox::command(policy, workdir, "powershell.exe")?;
+        cmd.args(flags)
+            .arg(encoded)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // A GUI launch must not flash a console window for each tool call.
+        use std::os::windows::process::CommandExt as _;
+        cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = cmd.spawn().context("spawn powershell.exe")?;
+        // Dropped on cancel or timeout: kills everything the script started.
+        let tree = ProcessTree::of(&child);
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let wait = async { Ok(child.wait().await?.code().unwrap_or(-1)) };
+        let ran = collect_process_outputs(
+            stdout,
+            stderr,
+            Some(CAPTURE_MAX_BYTES),
+            wait,
+            cancel,
+            timeout,
+            sink,
+        )
+        .await?;
+        tree.release();
+        ran
+    } else {
+        // The sandbox (MXC) starts the process itself; dropped on cancel or
+        // timeout, it kills everything the script started. Do not bypass it
+        // merely because powershell.exe is available on the host.
+        let line = format!("{CONFINED_POWERSHELL} -EncodedCommand {encoded}");
+        let mut child = sandbox::spawn(policy, dirs::home_dir().as_deref(), workdir, &line)?;
+        let (stdout, stderr) = (child.take_stdout(), child.take_stderr());
+        collect_process_outputs(
+            stdout,
+            stderr,
+            Some(CAPTURE_MAX_BYTES),
+            child.wait(),
+            cancel,
+            timeout,
+            sink,
+        )
+        .await?
+    };
+    Ok(ToolOutput {
+        // Keep the same transcript header as bash for replay and the UI.
+        output: format!(
+            "exit code {code}\nelapsed {:.1}s\n{}{}",
+            started.elapsed().as_secs_f64(),
+            stdout.render("stdout"),
+            stderr.render("stderr"),
+        ),
+        exit_code: Some(code),
+        used: Vec::new(),
+        images: Vec::new(),
+    })
+}
 
 #[cfg(test)]
 mod tests {

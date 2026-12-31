@@ -286,6 +286,28 @@ pub fn respawn_with_trust(
     })
 }
 
+/// Open `session_id` without asking anyone: a new session when no transcript
+/// carries that id yet, else the saved one.
+///
+/// # Errors
+/// [`OpenSessionError::TrustRequired`] when the project carries prompts the
+/// user has not trusted, and [`OpenSessionError::SessionInUse`] while another
+/// process or conversation holds the session.
+pub fn open(
+    client: LlmClient,
+    cwd: &Path,
+    mode: PermissionMode,
+    allow_network: bool,
+    engine: EngineBuilder,
+    session_id: &str,
+    store: Arc<SessionStore>,
+) -> Result<Conversation, OpenSessionError> {
+    Conversation::resume(
+        session_id,
+        agent_state(client, cwd, mode, allow_network, engine, store),
+    )
+}
+
 /// Run `open`, asking the user to trust the project and retrying on `TrustRequired`.
 fn with_trust(
     cwd: &Path,

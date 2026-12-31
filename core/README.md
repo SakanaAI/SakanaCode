@@ -11,7 +11,8 @@ the API landing page.
 
 ## Requirements
 
-- Rust (stable) and a native C/C++ build toolchain.
+- Rust, at the version that `../rust-toolchain.toml` pins (rustup installs it
+  on the first build), and a native C/C++ build toolchain.
 - `cargo-component` (`cargo install cargo-component --locked`) and the
   `wasm32-wasip1` target (`rustup target add wasm32-wasip1`), to build the
   Rust modules in `../std_modules`. `build.rs` only embeds the prebuilt

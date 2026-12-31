@@ -1,0 +1,10 @@
+# The Rust toolchain for local builds and for CI. rustup reads this file from
+# any folder of the repository.
+#
+# A new Rust release adds Clippy lints, and CI treats warnings as errors.
+# Change `channel` in a pull request of its own, together with the fixes for
+# the lints that the new release reports.
+[toolchain]
+channel = "1.101.0"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-wasip1"]

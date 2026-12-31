@@ -189,7 +189,15 @@ where
     }
 
     /// Finish into the assembled reply (message + reported usage).
-    pub fn into_reply(self) -> Reply {
+    ///
+    /// A stream cut off before its terminal event keeps only the text.
+    pub fn into_reply(mut self) -> Reply {
+        if !self.completed {
+            // Providers can reject a replayed partial call, and any completed item
+            // would be sent instead of the text.
+            self.tool_calls.clear();
+            self.output_items.clear();
+        }
         let usage = self.usage;
         Reply::from_parts(self.into_message(), usage)
     }
@@ -375,6 +383,23 @@ mod tests {
         let mut acc = StreamAccumulator::new(NullHandler);
         acc.ingest(r#"data: {"type":"response.output_text.delta","delta":"x"}"#);
         assert!(acc.into_reply().usage().is_none());
+    }
+
+    #[test]
+    fn into_reply_keeps_only_the_text_of_an_interrupted_stream() {
+        let mut acc = StreamAccumulator::new(NullHandler);
+        acc.ingest(r#"data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}"#);
+        acc.ingest(
+            r#"data: {"type":"response.output_text.delta","output_index":1,"delta":"Writing it."}"#,
+        );
+        acc.ingest(r#"data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"call_1","name":"bash","arguments":""}}"#);
+        acc.ingest(r#"data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"comm"}"#);
+
+        let reply = acc.into_reply();
+        assert_eq!(
+            reply.message().to_response_items(),
+            [serde_json::json!({ "role": "assistant", "content": "Writing it." })]
+        );
     }
 
     #[test]

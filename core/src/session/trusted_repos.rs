@@ -6,8 +6,8 @@
 //! first.
 //!
 //! Consent is remembered as a *signature*: the project path and the SHA-256 of
-//! the concatenated prompt contents. Editing a prompt changes the hash, so the
-//! next session asks again.
+//! the prompt files' paths and contents. Editing, moving, or renaming a prompt
+//! changes the hash, so the next session asks again.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -92,8 +92,8 @@ fn is_signature_trusted(signature: &str) -> bool {
 /// Compute the signature of `cwd`'s repository-specific prompts.
 ///
 /// Returns `None` when the project has no prompt file. The signature is
-/// `"{path}\t{hash}"`, where the hash covers the files' contents concatenated
-/// in path order.
+/// `"{path}\t{hash}"`, where the hash covers each file's path under `cwd` and
+/// its contents, in path order.
 fn repo_signature(cwd: &Path) -> Option<String> {
     // Canonicalize so `.`, `..`, and symlinks to the same project produce one
     // signature instead of asking the user again.
@@ -104,7 +104,14 @@ fn repo_signature(cwd: &Path) -> Option<String> {
     for path in paths {
         match std::fs::read(&path) {
             Ok(bytes) => {
-                hasher.update(bytes);
+                // Which file holds a text decides whether it is loaded, and a
+                // skill's folder name reaches the model. The lengths keep two
+                // ways to split the same bytes apart.
+                let name = path.strip_prefix(&cwd).unwrap_or(&path);
+                for part in [name.as_os_str().as_encoded_bytes(), bytes.as_slice()] {
+                    hasher.update(part.len().to_le_bytes());
+                    hasher.update(part);
+                }
                 found = true;
             }
             Err(error) => log::warn!(
@@ -185,26 +192,66 @@ fn save_trusted(path: &Path, trusted: &BTreeSet<String>) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn signature_hashes_prompts_in_path_order() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".agents/skills/beta")).unwrap();
-        std::fs::write(dir.path().join(".agents/skills/beta/SKILL.md"), "beta").unwrap();
-        std::fs::create_dir_all(dir.path().join(".agents/skills/alpha")).unwrap();
-        std::fs::write(dir.path().join(".agents/skills/alpha/SKILL.md"), "alpha").unwrap();
-        // Written last on purpose: the signature must not depend on creation or
-        // directory read order.
-        std::fs::write(dir.path().join("CLAUDE.md"), "claude").unwrap();
-        std::fs::write(dir.path().join("AGENTS.md"), "agents").unwrap();
+    fn write_prompt(root: &Path, file: &str, text: &str) {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
 
-        let signature = repo_signature(dir.path()).unwrap();
-        let canonical = std::fs::canonicalize(dir.path()).unwrap();
-        let expected = format!(
-            "{}\t{:x}",
-            canonical.display(),
-            Sha256::digest(b"alphabetaagentsclaude")
-        );
-        assert_eq!(signature, expected);
+    /// The hash of a signature, without the project path in front of it.
+    fn hash_of(root: &Path) -> String {
+        let signature = repo_signature(root).unwrap();
+        signature.rsplit_once('\t').unwrap().1.to_owned()
+    }
+
+    #[test]
+    fn signature_does_not_depend_on_creation_order() {
+        let prompts = [
+            (".agents/skills/beta/SKILL.md", "beta"),
+            (".agents/skills/alpha/SKILL.md", "alpha"),
+            ("CLAUDE.md", "claude"),
+            ("AGENTS.md", "agents"),
+        ];
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        for (file, text) in prompts {
+            write_prompt(first.path(), file, text);
+        }
+        for (file, text) in prompts.iter().rev() {
+            write_prompt(second.path(), file, text);
+        }
+
+        assert_eq!(hash_of(first.path()), hash_of(second.path()));
+    }
+
+    /// Only `AGENTS.md` is loaded as instructions, so the user would be asked
+    /// about text that is not followed, and not about the text that is.
+    #[test]
+    fn moving_text_between_prompts_changes_the_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        write_prompt(dir.path(), "AGENTS.md", "one");
+        write_prompt(dir.path(), "CLAUDE.md", " two");
+        let first = repo_signature(dir.path()).unwrap();
+
+        write_prompt(dir.path(), "AGENTS.md", "one two");
+        write_prompt(dir.path(), "CLAUDE.md", "");
+        let second = repo_signature(dir.path()).unwrap();
+
+        assert_ne!(first, second);
+    }
+
+    /// The model sees a skill's folder name as its id.
+    #[test]
+    fn renaming_a_skill_changes_the_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        write_prompt(dir.path(), ".agents/skills/first/SKILL.md", "skill");
+        let first = repo_signature(dir.path()).unwrap();
+
+        let skills = dir.path().join(".agents/skills");
+        std::fs::rename(skills.join("first"), skills.join("second")).unwrap();
+        let second = repo_signature(dir.path()).unwrap();
+
+        assert_ne!(first, second);
     }
 
     #[test]

@@ -12,6 +12,7 @@ sakana resume                 # pick a past session in this workspace to reopen
 sakana resume --last          # reopen the most recently active session
 sakana resume "flaky hunt"    # reopen a session by its /rename name or short ID
 sakana resume --last --fork   # continue in a copy of a session, leaving the original as it is
+sakana sessions delete <name> # delete a past session for good; asks first (--yes skips that)
 sakana exec "fix the tests"   # run one prompt headlessly and exit
 echo "prompt" | sakana -p     # pipe a prompt in from stdin
 sakana exec … --json          # emit machine-readable JSONL event stream

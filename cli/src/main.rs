@@ -3,6 +3,7 @@
 //!   (none)             → interactive terminal UI (chat).
 //!   resume [ID]        → reopen a past session; no id opens the picker.
 //!                        `--fork` opens a copy of it instead.
+//!   sessions delete    → delete one past session.
 //!   exec [PROMPT] / -p → one headless turn; prompt from stdin when piped.
 //!   acp                → serve the Agent Client Protocol on stdio.
 //!   login [--manual]   → store an API key on this machine.
@@ -30,6 +31,7 @@ mod pragma;
 mod prefs;
 mod promotion_credit;
 mod sessions;
+mod sessions_cmd;
 mod spawn;
 mod textutils;
 mod tool_summary;
@@ -52,7 +54,7 @@ use sakanacode_core::project_config::{global_config_path, load_runtime_section};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{model_catalog, providers};
 
-use cli::{Cli, Command, ModuleCmd};
+use cli::{Cli, Command, ModuleCmd, SessionsCmd};
 
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
@@ -223,6 +225,9 @@ async fn run(args: Cli) -> Result<()> {
             };
             tui::run(cwd, mode, allow_network, client, engine, resume, store).await
         }
+        Some(Command::Sessions { cmd }) => match cmd {
+            SessionsCmd::Delete { session, yes } => sessions_cmd::delete(&cwd, &session, yes),
+        },
         // Default: the interactive terminal UI (chat), on a new session.
         None => {
             tui::run(

@@ -2,6 +2,7 @@
 //! uses while driving a turn.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::ops::DerefMut;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -510,13 +511,20 @@ impl AgentState {
 
     /// Initialize the parts of the agent state that require asking middleware.
     ///
-    /// Currently this collects the slash commands offered by middleware.
-    pub(crate) async fn initialize(&self) {
-        let slash_commands = self
-            .middleware_host
-            .collect_ext_commands(&self.ui_kind)
-            .await;
-        *self.ext_cmds.lock().unwrap() = slash_commands;
+    /// Currently this collects the slash commands offered by middleware. The
+    /// returned future does not keep the agent state alive.
+    pub(crate) fn initialize(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        // The state holds the event sender, so a strong reference would keep
+        // the session's event stream open until every module has answered.
+        let state = Arc::downgrade(self);
+        let middleware_host = Arc::clone(&self.middleware_host);
+        let ui_kind = self.ui_kind.clone();
+        async move {
+            let slash_commands = middleware_host.collect_ext_commands(&ui_kind).await;
+            if let Some(state) = state.upgrade() {
+                *state.ext_cmds.lock().unwrap() = slash_commands;
+            }
+        }
     }
 
     /// Push a message to the mailbox if it is open.
@@ -1081,7 +1089,7 @@ mod tests {
             "---\nname: demo\ndescription: A demo skill.\n---\nbody",
         )
         .unwrap();
-        let state = AgentState::new(LlmClient::new_null(), cwd.path());
+        let state = Arc::new(AgentState::new(LlmClient::new_null(), cwd.path()));
 
         state.initialize().await;
 

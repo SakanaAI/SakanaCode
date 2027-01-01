@@ -159,6 +159,8 @@ pub struct Session {
     task_cancellation_token: Mutex<Option<CancellationToken>>,
     /// The latest foreground task, so a stopping session can wait for it.
     task: Mutex<Option<JoinHandle<()>>>,
+    /// Id of the latest turn that started, kept until its terminal event.
+    open_turn: Mutex<Option<String>>,
     /// Submit side used by foreground tasks to report completion back to the
     /// engine's fixed event-loop fiber.
     submitter: Option<client::Submitter>,
@@ -194,6 +196,7 @@ impl Session {
             transcript,
             task_cancellation_token: Mutex::new(None),
             task: Mutex::new(None),
+            open_turn: Mutex::new(None),
             submitter: None,
             queue: Mutex::new(Vec::new()),
             accepted: Mutex::new(VecDeque::new()),
@@ -266,6 +269,7 @@ impl Session {
             transcript,
             task_cancellation_token: Mutex::new(None),
             task: Mutex::new(None),
+            open_turn: Mutex::new(None),
             submitter: None,
             queue: Mutex::new(Vec::new()),
             accepted: Mutex::new(VecDeque::new()),
@@ -460,6 +464,14 @@ impl Session {
         {
             task.abort();
             let _ = task.await;
+            // A frontend waits for the turn's terminal event, and the task can
+            // no longer emit it. The `turn.cancel` hooks are left out, because
+            // one of them may be what outlasted the grace period.
+            let open_turn = self.open_turn.lock().unwrap().take();
+            if let Some(id) = open_turn {
+                self.emit_context_usage(&id);
+                self.emit(&id, EventMsg::TurnAborted);
+            }
         }
     }
 
@@ -969,6 +981,13 @@ impl Session {
 
     /// Emit an event with the supplied correlation id.
     pub(crate) fn emit(&self, id: &str, msg: EventMsg) {
+        // Recorded here and not where a task is spawned, because an `Error`
+        // under the same id can precede the turn's `TurnStarted`.
+        if msg == EventMsg::TurnStarted {
+            *self.open_turn.lock().unwrap() = Some(id.to_owned());
+        } else if msg.ends_turn() {
+            self.open_turn.lock().unwrap().take_if(|open| open == id);
+        }
         self.agent_state.emit(id, msg);
     }
 
@@ -1017,8 +1036,7 @@ impl Session {
     /// Collecting middleware slash commands runs Wasm modules, so the
     /// conversation starts right away instead of waiting for it.
     fn spawn_agent_initialization(&self) {
-        let agent_state = self.agent_state();
-        tokio::spawn(async move { agent_state.initialize().await });
+        tokio::spawn(self.agent_state.initialize());
     }
 
     pub(crate) fn client(&self) -> LlmClient {
@@ -3471,6 +3489,188 @@ mod tests {
             ),
             "the stuck task must be gone when the loop returns"
         );
+    }
+
+    /// Interrupt the running task, end the loop, and list what the session
+    /// emitted.
+    async fn events_until_the_loop_ends(
+        session: &Arc<Session>,
+        submitter: &client::Submitter,
+        rx_sub: mpsc::UnboundedReceiver<Submission>,
+        mut rx_event: mpsc::UnboundedReceiver<Event>,
+    ) -> Vec<Event> {
+        submitter.interrupt();
+        submitter.submit(Op::End);
+        crate::engine::EngineImpl::Builtin
+            .main_loop(Arc::clone(session), rx_sub)
+            .await;
+        std::iter::from_fn(|| rx_event.try_recv().ok()).collect()
+    }
+
+    /// A turn that is still open when its task is aborted ends with its usage
+    /// and `TurnAborted`.
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_task_still_ends_its_turn() {
+        let (session, submitter, rx_sub, rx_event) = test_session_with_channels();
+        assert!(!session.set_busy());
+        Arc::clone(&session).spawn_task("stuck", |_session, _cancel| std::future::pending());
+
+        let events = events_until_the_loop_ends(&session, &submitter, rx_sub, rx_event).await;
+
+        let msgs: Vec<_> = events.iter().map(|event| &event.msg).collect();
+        assert!(
+            matches!(
+                msgs[..],
+                [
+                    EventMsg::TurnStarted,
+                    EventMsg::TokenUsage { .. },
+                    EventMsg::TurnAborted
+                ]
+            ),
+            "{msgs:?}"
+        );
+        assert!(events.iter().all(|event| event.id == "stuck"), "{events:?}");
+    }
+
+    /// A turn that ended before its task hung is not ended a second time.
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_task_does_not_end_its_turn_twice() {
+        let (session, submitter, rx_sub, rx_event) = test_session_with_channels();
+        assert!(!session.set_busy());
+        Arc::clone(&session).spawn_task("done", |session, _cancel| async move {
+            session.emit_turn_complete("done");
+            std::future::pending::<()>().await;
+        });
+
+        let events = events_until_the_loop_ends(&session, &submitter, rx_sub, rx_event).await;
+
+        let ends: Vec<_> = events
+            .iter()
+            .filter(|event| event.msg.ends_turn())
+            .map(|event| &event.msg)
+            .collect();
+        assert_eq!(ends, [&EventMsg::TurnComplete]);
+    }
+
+    /// An `Error` for another submission, or one that came before the turn
+    /// started, is not the end of the turn. A Wasm engine can cause both when
+    /// it spawns a task while the session is busy.
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_task_ends_its_turn_after_an_unrelated_error() {
+        let (session, submitter, rx_sub, rx_event) = test_session_with_channels();
+        let refused = || Coded::message_only("busy", "test.busy");
+        assert!(!session.set_busy());
+        Arc::clone(&session).spawn_task("stuck", move |session, _cancel| async move {
+            session.emit_turn_failed("other", &refused());
+            std::future::pending::<()>().await;
+        });
+        // The task runs only once the loop waits, so this comes before its
+        // `TurnStarted`.
+        session.emit_turn_failed("stuck", &refused());
+
+        let events = events_until_the_loop_ends(&session, &submitter, rx_sub, rx_event).await;
+
+        let turn: Vec<_> = events
+            .iter()
+            .filter(|event| event.id == "stuck")
+            .map(|event| &event.msg)
+            .skip_while(|msg| **msg != EventMsg::TurnStarted)
+            .filter(|msg| !matches!(msg, EventMsg::TokenUsage { .. }))
+            .collect();
+        assert_eq!(turn, [&EventMsg::TurnStarted, &EventMsg::TurnAborted]);
+    }
+
+    /// The event stream ends with the session, although a module has not yet
+    /// said which slash commands it offers.
+    #[tokio::test]
+    async fn shutdown_ends_the_event_stream_while_a_module_lists_its_commands() {
+        // The registry is process-wide, so other tests in this process can run
+        // this module too. It asks the model only when the project path
+        // contains `ask-llm-`, and it always returns an empty command list.
+        const MODULE: &str = r#"
+        (component
+          (import "sakanacode:middleware/host@0.1.0" (instance $host
+            (export "simple-call-llm" (func (param "system-prompt" string) (param "user-message" string) (result string)))))
+          (core module $libc
+            (memory (export "memory") 1)
+            (global $next (mut i32) (i32.const 1024))
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+              (local $at i32)
+              (local.set $at (global.get $next))
+              (global.set $next (i32.add (local.get $at) (local.get 3)))
+              (local.get $at)))
+          (core instance $libc (instantiate $libc))
+          (alias core export $libc "memory" (core memory $memory))
+          (alias core export $libc "realloc" (core func $realloc))
+          (core func $ask (canon lower (func $host "simple-call-llm") (memory $memory) (realloc $realloc)))
+          (core module $main
+            (import "env" "memory" (memory 1))
+            (import "env" "ask" (func $ask (param i32 i32 i32 i32 i32)))
+            (data (i32.const 0) "\08\00\00\00\0f\00\00\00{\"commands\":[]}")
+            (data (i32.const 32) "ask-llm-")
+            (func (export "run") (param $at i32) (param $len i32) (result i32)
+              (local $end i32)
+              (local.set $end (i32.add (local.get $at) (local.get $len)))
+              (loop $next
+                (if (i64.eq (i64.load align=1 (local.get $at)) (i64.load (i32.const 32)))
+                  (then
+                    (call $ask (i32.const 32) (i32.const 8) (i32.const 32) (i32.const 8) (i32.const 64))
+                    (return (i32.const 0))))
+                (local.set $at (i32.add (local.get $at) (i32.const 1)))
+                (br_if $next (i32.lt_u (local.get $at) (local.get $end))))
+              (i32.const 0)))
+          (core instance $main (instantiate $main
+            (with "env" (instance (export "memory" (memory $memory)) (export "ask" (func $ask))))))
+          (func (export "handle") (param "event-json" string) (result string)
+            (canon lift (core func $main "run") (memory $memory) (realloc $realloc)))
+          (func (export "slash-commands") (param "context-json" string) (result string)
+            (canon lift (core func $main "run") (memory $memory) (realloc $realloc))))
+        "#;
+        const MANIFEST: &str = r#"
+            name = "@test/ask-while-listing"
+            kind = "middleware.wasm_module"
+            api_version = "1.0.0"
+            source = "./ask.wat"
+        "#;
+
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with({
+                let asked = Arc::clone(&asked);
+                move |_: &wiremock::Request| {
+                    asked.notify_one();
+                    crate::client::mock::completion_response("late")
+                        .set_delay(Duration::from_secs(60))
+                }
+            })
+            .mount(&server)
+            .await;
+        let cwd = tempfile::Builder::new()
+            .prefix("ask-llm-")
+            .tempdir()
+            .unwrap();
+        std::fs::write(cwd.path().join("ask.wat"), MODULE).unwrap();
+        let manifest = cwd.path().join("manifest.toml");
+        std::fs::write(&manifest, MANIFEST).unwrap();
+        let report = crate::middleware::register_middleware(&manifest);
+        assert!(report.error.is_none(), "{:?}", report.error);
+
+        let mut conversation = client::Conversation::spawn_unchecked(
+            AgentState::default_with_client(LlmClient::new_http(server.uri(), "key", "model"))
+                .with_cwd(cwd.path()),
+        );
+        tokio::time::timeout(Duration::from_secs(30), asked.notified())
+            .await
+            .expect("the module asks the model");
+        conversation.shutdown().await;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while conversation.next_event().await.is_some() {}
+        })
+        .await
+        .expect("the event stream must end although the module still waits");
     }
 
     /// With a store, a spawned session gets a row, what it records reaches

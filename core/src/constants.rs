@@ -186,6 +186,17 @@ pub(crate) mod path {
     /// Subdirectory of [`SAKANA_DIR`] holding completed session relocation records.
     pub const RELOCATION_SUBDIR: &str = "relocation";
 
+    /// Name of the file in [`SAKANA_DIR`] that keeps session records out of Git.
+    pub const GITIGNORE_FILE: &str = ".gitignore";
+
+    /// Contents of a new [`GITIGNORE_FILE`].
+    ///
+    /// Lists the file itself, the session records, and the prompt history.
+    // The leading slashes keep a skill's own `sessions/` visible to Git. The
+    // file lists itself because Git refuses to replace an untracked file on
+    // pull or checkout unless it is ignored.
+    pub const GITIGNORE_CONTENTS: &str = "/.gitignore\n/sessions/\n/relocation/\n/history.jsonl\n";
+
     /// File name of the SQLite session index.
     ///
     /// This file lives in the global configuration directory (`$SAKANA_HOME`,

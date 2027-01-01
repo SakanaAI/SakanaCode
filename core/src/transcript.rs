@@ -17,10 +17,14 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 
 use crate::client::message::Message;
-use crate::constants::path::{RELOCATION_SUBDIR, SAKANA_DIR, SESSIONS_SUBDIR};
+use crate::constants::path::{
+    GITIGNORE_CONTENTS, GITIGNORE_FILE, RELOCATION_SUBDIR, SAKANA_DIR, SESSIONS_SUBDIR,
+};
 use crate::constants::session_store::{PREVIEW_LINES, SUMMARY_CHARS};
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::protocol::{EventMsg, QueueMessageState, UserInputPayload};
@@ -292,6 +296,7 @@ impl Transcript {
                 Some(file)
             }
         });
+        ignore_session_records(cwd);
         Self {
             file: Mutex::new(file),
             path,
@@ -753,6 +758,28 @@ pub fn read_messages(path: &Path) -> Result<Vec<Message>> {
         .collect())
 }
 
+/// Create a `.sakana/.gitignore` for the session records under `cwd`, unless
+/// the project has one already. Best-effort: a failure is only logged.
+fn ignore_session_records(cwd: &Path) {
+    let path = Path::new(SAKANA_DIR).join(GITIGNORE_FILE);
+    let written = Dir::open_ambient_dir(cwd, ambient_authority())
+        // Confined to `cwd`: a symlink on the way cannot take the file outside it.
+        .and_then(|root| {
+            root.open_with(
+                &path,
+                cap_std::fs::OpenOptions::new().write(true).create_new(true),
+            )
+        })
+        .and_then(|mut file| file.write_all(GITIGNORE_CONTENTS.as_bytes()));
+    match written {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            // Not on stderr, which `exec --json` keeps silent.
+            log::warn!("{} in {}: {e}", path.display(), cwd.display());
+        }
+        _ => {}
+    }
+}
+
 /// Open the file in append mode, creating parent dirs. `None` on any IO error,
 /// after logging — the session then runs without a transcript rather than failing.
 fn init_file(path: &Path) -> Option<File> {
@@ -1203,6 +1230,55 @@ mod tests {
         let tx = Transcript::open(&cwd, "abc");
         assert_eq!(tx.path(), cwd.join(".sakana/sessions/abc.jsonl").as_path());
         assert!(tx.path().exists());
+    }
+
+    #[test]
+    fn a_gitignore_of_the_project_is_left_alone() {
+        let cwd = tempfile::tempdir().unwrap();
+        let gitignore = cwd.path().join(".sakana/.gitignore");
+        std::fs::create_dir_all(gitignore.parent().unwrap()).unwrap();
+        std::fs::write(&gitignore, "/history.jsonl\n").unwrap();
+
+        assert!(Transcript::open(cwd.path(), "s").sync());
+        assert_eq!(
+            std::fs::read_to_string(&gitignore).unwrap(),
+            "/history.jsonl\n"
+        );
+
+        // Not even a file: the session still has its log.
+        std::fs::remove_file(&gitignore).unwrap();
+        std::fs::create_dir_all(&gitignore).unwrap();
+        assert!(Transcript::open(cwd.path(), "t").sync());
+        assert!(gitignore.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_gitignore_never_leaves_the_project_through_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join(".gitignore");
+
+        // The file itself is a link to one that does not exist yet.
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".sakana")).unwrap();
+        symlink(&target, cwd.path().join(".sakana/.gitignore")).unwrap();
+        assert!(Transcript::open(cwd.path(), "s").sync());
+        assert!(!target.exists());
+
+        // The folder leads outside: the session still has its log.
+        let cwd = tempfile::tempdir().unwrap();
+        symlink(outside.path(), cwd.path().join(".sakana")).unwrap();
+        assert!(Transcript::open(cwd.path(), "s").sync());
+        assert!(!target.exists());
+
+        // A link that stays in the project is where Git finds the records.
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join("state")).unwrap();
+        symlink("state", cwd.path().join(".sakana")).unwrap();
+        assert!(Transcript::open(cwd.path(), "s").sync());
+        assert!(cwd.path().join("state/.gitignore").is_file());
     }
 
     #[test]

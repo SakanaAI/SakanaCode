@@ -1683,12 +1683,14 @@ mod tests {
             wasi: true,
             wasi_http: true,
             wasi_network: false,
+            ..WasmLinkConfig::default()
         };
         assert_eq!(link_capabilities(&net), vec![ToolCapability::Network]);
         let sockets = WasmLinkConfig {
             wasi: true,
             wasi_http: false,
             wasi_network: true,
+            ..WasmLinkConfig::default()
         };
         assert_eq!(link_capabilities(&sockets), vec![ToolCapability::Network]);
         // No networking linked -> nothing declared (and never host control).
@@ -1696,6 +1698,7 @@ mod tests {
             wasi: true,
             wasi_http: false,
             wasi_network: false,
+            ..WasmLinkConfig::default()
         };
         assert!(link_capabilities(&offline).is_empty());
     }

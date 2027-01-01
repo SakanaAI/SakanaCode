@@ -160,6 +160,10 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
     /// Override it with `SAKANA_AUTO_CONTINUATION_LIMIT`; `0` removes the limit.
     pub const DEFAULT_AUTO_CONTINUATION_LIMIT: u32 = 50;
 
+    /// Name of the file with project instructions, read in every directory from
+    /// the top of the Git checkout down to the working directory.
+    pub const PROJECT_INSTRUCTIONS_FILE: &str = "AGENTS.md";
+
     /// Globs to the paths that determines repository-specific prompts.
     pub const GLOBS_REPO_SPECIFIC_PROMPTS: &[&str] = &[
         "AGENTS.md",

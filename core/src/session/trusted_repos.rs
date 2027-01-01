@@ -18,8 +18,9 @@ use glob::glob;
 use sha2::{Digest, Sha256};
 
 use super::OpenSessionError;
-use crate::constants::agent::GLOBS_REPO_SPECIFIC_PROMPTS;
+use crate::constants::agent::{GLOBS_REPO_SPECIFIC_PROMPTS, PROJECT_INSTRUCTIONS_FILE};
 use crate::constants::path::TRUSTED_REPOS_FILE;
+use crate::pathutils::project_root;
 use crate::project_config::global_config_dir;
 
 static USER_TRUSTED_REPOS: LazyLock<RwLock<BTreeSet<String>>> = LazyLock::new(|| {
@@ -116,7 +117,10 @@ fn repo_signature(cwd: &Path) -> Option<String> {
     found.then(|| format!("{}\t{:x}", cwd.display(), hasher.finalize()))
 }
 
-/// List the existing prompt files under `cwd` in path order.
+/// List the prompt files a session in `cwd` loads, in path order.
+///
+/// Besides those under `cwd`, these are the project instructions of its parent
+/// directories up to the top of the Git checkout.
 fn repo_prompt_paths(cwd: &Path) -> BTreeSet<PathBuf> {
     // Escape metacharacters in the project path, but not in a canonical Windows
     // prefix. `glob` does not support `\\?\UNC\`, so that one becomes `\\`.
@@ -142,6 +146,15 @@ fn repo_prompt_paths(cwd: &Path) -> BTreeSet<PathBuf> {
         for path in matches.flatten().filter(|path| path.is_file()) {
             paths.insert(path);
         }
+    }
+    if let Some(root) = project_root(cwd) {
+        let parents = cwd.ancestors().skip(1);
+        paths.extend(
+            parents
+                .take_while(|dir| dir.starts_with(root))
+                .map(|dir| dir.join(PROJECT_INSTRUCTIONS_FILE))
+                .filter(|path| path.is_file()),
+        );
     }
     paths
 }
@@ -218,6 +231,33 @@ mod tests {
         let second = repo_signature(dir.path()).unwrap();
 
         assert_ne!(first, second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instructions_of_parent_directories_need_trust_inside_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("packages/app");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "outside").unwrap();
+        std::fs::write(dir.path().join("packages/AGENTS.md"), "first").unwrap();
+        assert_eq!(repo_signature(&cwd), None);
+
+        std::fs::create_dir_all(dir.path().join("packages/.git")).unwrap();
+        let first = repo_signature(&cwd).unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "still outside").unwrap();
+        assert_eq!(repo_signature(&cwd).unwrap(), first);
+        std::fs::write(dir.path().join("packages/AGENTS.md"), "second").unwrap();
+        let second = repo_signature(&cwd).unwrap();
+        assert_ne!(second, first);
+
+        // With the checkout further up, the files in between still count.
+        std::fs::remove_dir(dir.path().join("packages/.git")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let both = repo_signature(&cwd).unwrap();
+        assert_ne!(both, second);
+        std::fs::write(dir.path().join("packages/AGENTS.md"), "third").unwrap();
+        assert_ne!(repo_signature(&cwd).unwrap(), both);
     }
 
     #[test]

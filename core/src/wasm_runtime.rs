@@ -254,6 +254,11 @@ impl WasmManifestHeader {
                 feature: "wasi_http".to_owned(),
             });
         }
+        if self.links.wasi_project_root && !self.links.wasi {
+            return Err(ManifestError::WasiRequired {
+                feature: "wasi_project_root".to_owned(),
+            });
+        }
         if self.limits.timeout_ms.unwrap_or(u64::MAX) == 0 {
             return Err(ManifestError::LimitMustNotBeZero {
                 field: "timeout_ms".to_owned(),
@@ -433,6 +438,11 @@ pub struct WasmLinkConfig {
     /// wasmtime-wasi-http. Ignored unless `wasi = true`.
     #[serde(default)]
     pub wasi_http: bool,
+    /// If true, a middleware module may read the whole Git checkout around the
+    /// working directory during a turn. Requires `wasi = true`. Without effect
+    /// on Windows.
+    #[serde(default)]
+    pub wasi_project_root: bool,
 }
 
 impl WasmLinkConfig {
@@ -658,6 +668,20 @@ max_output_bytes = 65536
         assert!(matches!(
             err,
             ManifestError::WasiRequired { feature } if feature == "wasi_http"
+        ));
+    }
+
+    #[test]
+    fn wasi_project_root_requires_wasi() {
+        let bad = format!(
+            "{}\n{}",
+            VALID_HEADER_ONLY, "[links]\nwasi_project_root = true\n"
+        );
+        let m: WasmManifestHeader = toml::from_str(&bad).unwrap();
+        let err = m.validate().expect_err("should emit a validation error");
+        assert!(matches!(
+            err,
+            ManifestError::WasiRequired { feature } if feature == "wasi_project_root"
         ));
     }
 }

@@ -80,7 +80,7 @@ Sakana Code is a customizable AI coding and knowledge agent developed by Sakana 
 | Shared user skills | `~/.agents/skills/<name>/SKILL.md` |
 | Project skills | `<project>/.sakana/skills/<name>/SKILL.md` |
 | Shared project skills | `<project>/.agents/skills/<name>/SKILL.md` |
-| Project instructions | `<project>/AGENTS.md` |
+| Project instructions | `<project>/AGENTS.md`, and in a Git repository on macOS and Linux also those of the parent directories up to its top |
 | Custom GUI CSS | `~/.sakana/custom.css` |
 | Application log | `~/.sakana/application-log.txt` |
 | CLI log | `~/.sakana/cli-log.txt` |

@@ -302,7 +302,7 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | `~/.agents/skills/<name>/SKILL.md` | User-level skills shared with other agents |
 | `<project>/.sakana/skills/<name>/SKILL.md` | Project-level skills (override user skills of the same name) |
 | `<project>/.agents/skills/<name>/SKILL.md` | Project-level skills shared through the repository |
-| `<project>/AGENTS.md` | Project instructions automatically loaded into the agent's context |
+| `<project>/AGENTS.md` | Project instructions automatically loaded into the agent's context. In a Git repository on macOS and Linux, the ones in the parent directories up to its top are loaded too |
 | `~/.sakana/custom.css` | Optional custom CSS overrides for the Desktop GUI |
 | `~/.sakana/application-log.txt` | Application and runtime diagnostic logs |
 | `~/.sakana/cli-log.txt` | CLI diagnostic log (log records and panic backtraces) |

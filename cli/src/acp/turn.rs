@@ -8,6 +8,10 @@ use serde_json::Value;
 
 use crate::pragma::without_pragmas;
 use crate::pragma::PragmaStream;
+use crate::tool_summary::summarize_args;
+use crate::web_search::describe;
+use crate::web_search::Search;
+use crate::web_search::Searches;
 
 /// How a turn ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +26,9 @@ pub(super) enum End {
 
 /// The state of one prompt turn, from its submission to its end.
 pub(super) struct Turn {
+    /// Sets this turn's web searches apart from every other turn's, in this
+    /// run or an earlier one of the same session.
+    search_tag: String,
     /// The submission whose events are this turn's. A continuation runs
     /// under a new id, which replaces this one when it starts.
     current_id: String,
@@ -31,16 +38,27 @@ pub(super) struct Turn {
     reply: PragmaStream,
     /// Whether the reply in flight sent any text yet.
     streamed: bool,
+    searches: Searches,
+    /// Numbers the web searches, which carry no call id of their own.
+    search_count: usize,
 }
 
 impl Turn {
     /// A turn that follows the submission `submission_id`.
     pub(super) fn new(submission_id: String) -> Self {
+        // Submission ids start over with each run, so the clock names the
+        // turn instead.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         Self {
+            search_tag: format!("{:x}", now.as_nanos()),
             current_id: submission_id,
             awaiting_continuation: None,
             reply: PragmaStream::default(),
             streamed: false,
+            searches: Searches::default(),
+            search_count: 0,
         }
     }
 
@@ -86,6 +104,30 @@ impl Turn {
             return (updates, None);
         }
 
+        let settled = match &event.msg {
+            EventMsg::WebSearchCall {
+                item_id,
+                status,
+                action,
+                ..
+            } => self
+                .searches
+                .on_event(item_id, status, action.clone())
+                .1
+                .into_iter()
+                .collect(),
+            EventMsg::AgentMessageDelta { .. } => self.searches.on_text(),
+            EventMsg::AgentMessage { .. } | EventMsg::TurnAborted | EventMsg::Error { .. } => {
+                self.searches.finish()
+            }
+            _ => Vec::new(),
+        };
+        for search in settled {
+            self.search_count += 1;
+            let id = format!("web-search-{}-{}", self.search_tag, self.search_count);
+            updates.push(web_search(&id, &search));
+        }
+
         let end = match event.msg {
             EventMsg::AgentMessageDelta { delta } => {
                 let ready = self.reply.push(&delta);
@@ -105,11 +147,33 @@ impl Turn {
                 self.streamed = false;
                 None
             }
+            EventMsg::ReasoningSummaryDelta { delta, .. } => {
+                updates.push(chunk("agent_thought_chunk", &delta));
+                None
+            }
+            EventMsg::ToolCallBegin {
+                call_id,
+                tool,
+                args,
+            } => {
+                updates.push(tool_call(&call_id, &tool, &args));
+                None
+            }
+            EventMsg::ToolCallEnd {
+                call_id,
+                output,
+                exit_code,
+                ..
+            } => {
+                updates.push(tool_call_end(&call_id, &output, exit_code));
+                None
+            }
             EventMsg::StreamRetry { .. } => {
                 // The retry streams the reply again. What was sent stays
                 // with the client, which has no way to take it back; only
                 // the text still held here is dropped.
                 self.reply = PragmaStream::default();
+                self.searches.retry();
                 None
             }
             EventMsg::AutoContinuation { submission_id, .. } => {
@@ -147,9 +211,80 @@ fn push_text(updates: &mut Vec<Value>, text: &str) -> bool {
     !text.is_empty()
 }
 
-/// A piece of a message.
+/// A piece of a message or of the model's reasoning.
 fn chunk(kind: &str, text: &str) -> Value {
     json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+}
+
+/// The ACP kind of a tool, which picks how a client presents the call.
+fn tool_kind(tool: &str) -> &'static str {
+    match tool {
+        "bash" | "powershell" => "execute",
+        "read_file" | "read_image" | "read_skill" => "read",
+        "write_file" | "edit_file" | "apply_patch" => "edit",
+        "grep" | "glob" | "ls" => "search",
+        _ => "other",
+    }
+}
+
+/// A tool call that is about to run.
+fn tool_call(call_id: &str, tool: &str, args: &str) -> Value {
+    let summary = summarize_args(tool, args);
+    let title = if summary.is_empty() {
+        tool.to_owned()
+    } else {
+        format!("{tool}: {summary}")
+    };
+    let mut update = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": call_id,
+        "title": title,
+        "name": tool,
+        "kind": tool_kind(tool),
+        "status": "in_progress",
+    });
+    if let Ok(input @ Value::Object(_)) = serde_json::from_str(args) {
+        update["rawInput"] = input;
+    }
+    update
+}
+
+/// A tool call that finished, with what it printed.
+fn tool_call_end(call_id: &str, output: &str, exit_code: Option<i32>) -> Value {
+    let failed = exit_code.is_some_and(|code| code != 0);
+    let mut update = json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": call_id,
+        "status": if failed { "failed" } else { "completed" },
+    });
+    if !output.is_empty() {
+        update["content"] = json!([
+            {"type": "content", "content": {"type": "text", "text": output}}
+        ]);
+    }
+    update
+}
+
+/// A finished provider web search, reported as one tool call.
+fn web_search(id: &str, search: &Search) -> Value {
+    let (name, input) = describe(search.action.as_ref());
+    let title = if input.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}: {input}")
+    };
+    let kind = if name == "Web search" {
+        "search"
+    } else {
+        "fetch"
+    };
+    json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "title": title,
+        "kind": kind,
+        "status": if search.failed { "failed" } else { "completed" },
+    })
 }
 
 #[cfg(test)]
@@ -215,6 +350,62 @@ mod tests {
         // A step that only called tools carries an empty message.
         let (updates, _) = turn.on_event(event("sub-0", message("")));
         assert!(updates.is_empty());
+    }
+
+    #[test]
+    fn a_tool_call_is_reported_when_it_starts_and_when_it_ends() {
+        let mut turn = Turn::new("sub-0".to_owned());
+        let begin = EventMsg::ToolCallBegin {
+            call_id: "c1".to_owned(),
+            tool: "read_file".to_owned(),
+            args: r#"{"path":"notes.md"}"#.to_owned(),
+        };
+        let (updates, _) = turn.on_event(event("sub-0", begin));
+        assert_eq!(
+            updates,
+            [json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c1",
+                "title": "read_file: notes.md",
+                "name": "read_file",
+                "kind": "read",
+                "status": "in_progress",
+                "rawInput": {"path": "notes.md"},
+            })]
+        );
+        let end = |exit_code| EventMsg::ToolCallEnd {
+            call_id: "c1".to_owned(),
+            output: "hello".to_owned(),
+            exit_code,
+            images: Vec::new(),
+        };
+        let (updates, _) = turn.on_event(event("sub-0", end(None)));
+        assert_eq!(updates[0]["status"], "completed");
+        assert_eq!(updates[0]["content"][0]["content"]["text"], "hello");
+        let (updates, _) = turn.on_event(event("sub-0", end(Some(2))));
+        assert_eq!(updates[0]["status"], "failed");
+    }
+
+    #[test]
+    fn web_search_ids_differ_within_a_turn_and_between_turns() {
+        let search = |item: &str| EventMsg::WebSearchCall {
+            item_id: item.to_owned(),
+            output_index: 0,
+            status: "completed".to_owned(),
+            action: Some(json!({"type": "search", "query": "rust"})),
+        };
+        // The same submission id, as two runs of one session give it.
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let mut turn = Turn::new("sub-0".to_owned());
+            for item in ["ws_1", "ws_2"] {
+                let (updates, _) = turn.on_event(event("sub-0", search(item)));
+                assert_eq!(updates[0]["kind"], "search");
+                ids.insert(updates[0]["toolCallId"].to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(ids.len(), 4, "{ids:?}");
     }
 
     #[test]

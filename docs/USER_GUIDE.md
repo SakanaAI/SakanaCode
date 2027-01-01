@@ -193,6 +193,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | --- | --- |
 | `Enter` | Submit prompt (or insert newline if the line ends with `\`) |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | Insert a newline without sending |
+| `!` at the start of a line | Run the rest of the line as a shell command under the current permission mode, then send its output to the agent (`Esc` stops it) |
 | `Up` / `Down` | Move cursor across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
 | `Ctrl+R` | Search earlier prompts for the text you type (`Ctrl+R` again for an older match, `Enter` to edit it in the composer, `Esc` to go back to your draft) |
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |

@@ -260,7 +260,7 @@ impl App {
             self.tool_view = None;
             return;
         }
-        let calls = tool_items(&self.transcript, &self.op)
+        let calls = tool_items(&self.transcript, &self.op, self.shell.as_ref())
             .iter()
             .filter(|item| item.is_call())
             .count();
@@ -309,7 +309,7 @@ impl App {
         ])
         .split(area);
 
-        let items = tool_items(&self.transcript, &self.op);
+        let items = tool_items(&self.transcript, &self.op, self.shell.as_ref());
         let calls = items.iter().filter(|item| item.is_call()).count();
         let running = items.iter().filter(|item| item.is_running()).count();
         let dim = Style::default().fg(theme::dim());
@@ -701,7 +701,7 @@ mod tests {
         begin(&mut app, "c", "echo later");
         end(&mut app, "c", "later");
 
-        let items = tool_items(&app.transcript, &app.op);
+        let items = tool_items(&app.transcript, &app.op, None);
         let listed: Vec<&str> = items
             .iter()
             .map(|item| match item {

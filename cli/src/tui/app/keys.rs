@@ -8,11 +8,12 @@ use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyMod
 use sakanacode_core::session::client::UserInputOptions;
 use sakanacode_core::transcript::new_session_id;
 
+use super::super::theme;
 use super::composer::Edit;
 use super::modal::Panel;
 use super::op::{Operation, TurnState};
 use super::slash;
-use super::{App, Block};
+use super::{App, Block, Request, ShellRun};
 
 impl Edit {
     /// The editing keymap: every chord that edits the composer, and nothing
@@ -203,7 +204,10 @@ impl App {
                 // must reach the core, which drops it and answers with
                 // AutoContinuationDropped. Clearing the flag here instead
                 // would silently let the autonomous turn start.
-                if self.is_busy() {
+                if self.shell.is_some() {
+                    // The user's own command first: it is what they last started.
+                    self.request = Some(Request::StopShell);
+                } else if self.is_busy() {
                     // Interrupt; the core answers with a terminal event. A
                     // cancelled compaction ends with TurnComplete instead of
                     // TurnAborted, so remember the intent for the outcome
@@ -256,6 +260,11 @@ impl App {
     /// empty one, arm-then-quit (two presses), so a stray Ctrl+C never drops
     /// the session.
     fn on_ctrl_c(&mut self) {
+        if self.shell.is_some() {
+            self.request = Some(Request::StopShell);
+            self.exit_armed = false;
+            return;
+        }
         if self.is_busy() {
             self.submitter.interrupt();
             self.exit_armed = false;
@@ -278,6 +287,17 @@ impl App {
         if text.is_empty() {
             return;
         }
+        // The composer's own first character, as its caret shows: a `!` that
+        // only a paste or the trim brought to the front is prompt text.
+        if let Some(command) = text
+            .strip_prefix('!')
+            .filter(|_| self.composer.text.starts_with('!'))
+        {
+            self.remember(&text);
+            self.composer.clear_submitted();
+            self.run_shell(command.trim());
+            return;
+        }
         // Built-ins run locally; middleware commands go to the session marked
         // as commands so middleware can handle them instead of treating them
         // as ordinary prompts.
@@ -298,6 +318,27 @@ impl App {
         self.submit_prompt(text);
     }
 
+    /// Run the user's own shell command; its output then goes to the agent.
+    fn run_shell(&mut self, command: &str) {
+        if command.is_empty() {
+            return;
+        }
+        if self.shell.is_some() {
+            self.commit(Block::Raw(format!(
+                "{} A command is still running; esc stops it",
+                theme::glyph::DOT
+            )));
+            return;
+        }
+        self.shell = Some(ShellRun {
+            command: command.to_owned(),
+            args: serde_json::json!({ "command": command }).to_string(),
+            seq: self.transcript.next_call_seq(),
+            started: std::time::Instant::now(),
+        });
+        self.request = Some(Request::Shell(command.to_owned()));
+    }
+
     /// Record `text` in prompt history and submit it to the session.
     pub fn submit_prompt(&mut self, text: String) {
         self.submit_prompt_with_options(text, false);
@@ -305,7 +346,12 @@ impl App {
 
     /// Record and submit a prompt, optionally marking it as a middleware command.
     fn submit_prompt_with_options(&mut self, text: String, is_cmd: bool) {
-        self.remember(&text);
+        // Recalled, a prompt must not read as a shell command: the space
+        // keeps its `!` off the composer's first character.
+        match text.starts_with('!') {
+            true => self.remember(&format!(" {text}")),
+            false => self.remember(&text),
+        }
         if self.is_busy() {
             // A running turn reads it before its next model call; otherwise
             // the core queues it behind the work already in line. Held until
@@ -322,7 +368,7 @@ impl App {
                     is_cmd,
                 },
             );
-            self.steering.push((client_message_id, text));
+            self.steering.push((client_message_id, Some(text)));
             return;
         }
         // The core does not echo user input back, so commit it immediately,
@@ -452,6 +498,7 @@ mod tests {
     use super::super::test_support::*;
     use super::super::verbosity::Verbosity;
     use super::*;
+    use sakanacode_core::tools::tooldefs::ToolOutput;
 
     #[tokio::test]
     async fn typing_builds_buffer_and_moves_cursor() {
@@ -1094,6 +1141,173 @@ mod tests {
         ));
     }
 
+    /// A `!` line is the user's own shell command: it is asked of the
+    /// runtime, shown running, and esc stops it instead of clearing a draft.
+    #[tokio::test]
+    async fn a_bang_line_runs_as_a_shell_command() {
+        let mut app = mk();
+        app.composer.text = "! ls -la".to_string();
+        app.submit();
+        assert!(app.composer.is_empty());
+        assert_eq!(
+            app.take_request(),
+            Some(Request::Shell("ls -la".to_string()))
+        );
+        assert!(!app.op.is_active(), "no turn runs while the command does");
+        assert!(app.is_busy(), "the session is busy for as long as it runs");
+
+        app.composer.text = "!pwd".to_string();
+        app.submit();
+        assert_eq!(app.take_request(), None, "one command at a time");
+
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.take_request(), Some(Request::StopShell));
+    }
+
+    #[test]
+    fn a_shell_report_fences_its_parts_and_keeps_both_ends() {
+        let report = super::super::shell_report("ls", "short\n");
+        assert!(report.contains("\n```\nls\n```\n") && report.ends_with("\n```\nshort\n```"));
+        assert!(super::super::shell_report("echo '```'", "").contains("\n````\necho"));
+
+        let long = format!("first{}last", "x".repeat(100_000));
+        let report = super::super::shell_report("ls", &long);
+        assert!(report.len() < 70_000 && report.contains("first") && report.ends_with("last\n```"));
+        assert!(report.contains("bytes left out"));
+    }
+
+    /// Only a `!` the composer itself starts with runs a command, and while
+    /// it runs the session is busy for commands that need it idle.
+    #[tokio::test]
+    async fn a_bang_must_be_the_composers_first_character() {
+        let mut app = mk();
+        app.composer.text = "  !ls".to_string();
+        app.submit();
+        assert_eq!(app.take_request(), None, "sent as a prompt");
+
+        let mut app = mk();
+        app.composer.text = "!sleep 60".to_string();
+        app.submit();
+        let blocks = app.transcript.blocks().len();
+        app.composer.text = "/clear".to_string();
+        app.submit();
+        assert!(app.shell.is_some(), "the command runs on");
+        assert_eq!(
+            app.transcript.blocks().len(),
+            blocks + 1,
+            "refused with a note"
+        );
+    }
+
+    /// A finished command is a tool card and starts a turn that reports it;
+    /// one that never ran, or was stopped, is a card only.
+    #[tokio::test]
+    async fn a_finished_shell_command_is_reported_to_the_agent() {
+        let mut app = mk();
+        app.composer.text = "!ls".to_string();
+        app.submit();
+        app.finish_shell(Ok(ToolOutput {
+            output: "exit code 0\nelapsed 0.1s\na.txt\n".to_string(),
+            exit_code: Some(0),
+            used: Vec::new(),
+            images: Vec::new(),
+        }));
+        assert!(matches!(
+            app.transcript.blocks().last(),
+            Some(Block::Tool { args, is_error: false, .. }) if args.contains("ls")
+        ));
+        assert!(app.is_busy(), "the report starts a turn");
+
+        let mut app = mk();
+        app.composer.text = "!sleep 60".to_string();
+        app.submit();
+        app.finish_shell(Err(anyhow::anyhow!("stopped")));
+        assert!(matches!(
+            app.transcript.blocks().last(),
+            Some(Block::Tool { output, is_error: true, .. }) if output == "stopped"
+        ));
+        assert!(!app.is_busy(), "nothing is reported");
+        assert!(app.shell.is_none());
+    }
+
+    /// A prompt that begins with `!` comes back from history as a prompt.
+    #[tokio::test]
+    async fn a_recalled_bang_prompt_is_still_a_prompt() {
+        let mut app = mk();
+        app.composer.text = "  !echo local".to_string();
+        app.submit();
+        assert!(app.shell.is_none());
+
+        app.history_prev();
+        assert_eq!(app.composer.text, " !echo local");
+        app.submit();
+        assert!(app.shell.is_none(), "sent to the agent again");
+        assert!(matches!(
+            app.steering.last(),
+            Some((_, Some(text))) if text == "!echo local"
+        ));
+    }
+
+    /// A report sent mid-turn is held like a typed message: the session stays
+    /// busy past the turn's end, and the card is all the transcript shows.
+    #[tokio::test]
+    async fn a_shell_report_sent_mid_turn_is_held_as_steering() {
+        use sakanacode_core::protocol::{EventMsg, QueueMessageState};
+        let done = || ToolOutput {
+            output: "exit code 0\n".to_string(),
+            exit_code: Some(0),
+            used: Vec::new(),
+            images: Vec::new(),
+        };
+        let mut app = mk();
+        app.on_core_event(ev("s1", EventMsg::TurnStarted));
+        app.composer.text = "!ls".to_string();
+        app.submit();
+        app.finish_shell(Ok(done()));
+        app.on_core_event(ev("s1", EventMsg::TurnComplete));
+        assert!(app.is_busy(), "the report is still to be read");
+
+        let blocks = app.transcript.blocks().len();
+        app.on_core_event(ev(
+            "s2",
+            EventMsg::QueueMessageState {
+                client_message_id: app.steering[0].0.clone(),
+                state: QueueMessageState::Submitted,
+            },
+        ));
+        assert!(app.steering.is_empty());
+        assert_eq!(app.transcript.blocks().len(), blocks, "no second copy");
+        assert!(app.op.is_active(), "its turn is accepted");
+    }
+
+    /// The Ctrl+O list holds a running command at its place from the start.
+    #[tokio::test]
+    async fn a_running_shell_command_is_in_the_call_list() {
+        use super::super::tool::{tool_items, Item};
+        let mut app = mk();
+        app.composer.text = "!sleep 60".to_string();
+        app.submit();
+        let items = tool_items(&app.transcript, &app.op, app.shell.as_ref());
+        assert!(matches!(
+            items[..],
+            [Item::Tool { args, output: None, .. }] if args.contains("sleep 60")
+        ));
+    }
+
+    /// A model change that waited for a command follows a stopped one too.
+    #[tokio::test]
+    async fn a_stopped_shell_command_lets_the_model_change_through() {
+        let mut app = mk();
+        app.composer.text = "!sleep 60".to_string();
+        app.submit();
+        app.take_request();
+        app.set_known_models(vec!["other-model".to_owned()], None);
+        assert_eq!(app.model, "fugu");
+        app.finish_shell(Err(anyhow::anyhow!("stopped")));
+        assert_eq!(app.model, "other-model");
+        assert!(matches!(app.take_request(), Some(Request::Restart)));
+    }
+
     /// /clear drops the transcript to the banner, resets the context gate,
     /// and raises the flag `tui::run` consumes to wipe the terminal and
     /// spawn the new chat (Codex semantics).
@@ -1315,7 +1529,8 @@ mod tests {
         use sakanacode_core::protocol::{EventMsg, QueueMessageState};
         let mut app = mk();
         app.on_core_event(ev("s1", EventMsg::TurnStarted));
-        app.steering.push(("m1".to_owned(), "next".to_owned()));
+        app.steering
+            .push(("m1".to_owned(), Some("next".to_owned())));
         app.set_known_models(vec!["other-model".to_owned()], None);
         app.on_core_event(ev("s1", EventMsg::TurnComplete));
         app.on_core_event(ev(

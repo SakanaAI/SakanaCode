@@ -894,10 +894,23 @@ impl App {
                 }
             }
         }
+        if let Some(run) = &self.shell {
+            out.push(Line::raw(""));
+            out.extend(tool_card(
+                sakanacode_core::tools::builtins::SHELL_TOOL,
+                &run.args,
+                None,
+                CardStatus::Running(self.anim_frame),
+                None,
+                width as usize,
+                Detail::Row,
+                &self.cwd,
+            ));
+        }
         // Sent but not read yet: one dim row each, under what the model reads
         // first. A row, not the full text, so a long paste can't overflow
         // the live region.
-        for (_, text) in &self.steering {
+        for text in self.steering.iter().filter_map(|(_, text)| text.as_ref()) {
             let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
             out.push(Line::raw(""));
             out.push(Line::from(vec![
@@ -1464,7 +1477,7 @@ mod tests {
             flat(&app.take_unflushed_lines(80)),
             ["", "● Read  2 files (a.rs, b.rs)  5 lines"]
         );
-        let items = tool_items(&app.transcript, &app.op);
+        let items = tool_items(&app.transcript, &app.op, None);
         assert_eq!(items.iter().filter(|item| item.is_call()).count(), 2);
 
         // One file read in pages is that file, not as many files.

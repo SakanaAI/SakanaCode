@@ -207,13 +207,25 @@ impl App {
     /// Rules, not a box: with no side borders the caret sits in the marker
     /// column.
     fn render_composer_into(&mut self, buf: &mut Buffer, outer: Rect) -> Option<Position> {
+        // A `!` line is run as a shell command, not sent as a prompt: the
+        // rules turn to the warning colour and the `!` shows as the caret, in
+        // place of its own column. A history search shows a match in the
+        // composer's place, and Enter sends nothing.
+        let runs_shell = self.history_search.is_none() && self.composer.text.starts_with('!');
+        let (rule, caret) = if runs_shell {
+            let warn = Style::default().fg(theme::warn());
+            (warn, Span::styled("! ", warn.add_modifier(Modifier::BOLD)))
+        } else {
+            (
+                Style::default().fg(theme::dim()),
+                Span::styled("› ", Style::default().fg(theme::brand())),
+            )
+        };
         let boxed = WidgetBlock::default()
             .borders(Borders::TOP | Borders::BOTTOM)
-            .border_style(Style::default().fg(theme::dim()));
+            .border_style(rule);
         let area = boxed.inner(outer);
         boxed.render(outer, buf);
-
-        let caret = Span::styled("› ", Style::default().fg(theme::brand()));
         let ink = Style::default().fg(theme::ink());
         let found = self.history_match();
         // The parts that read apart from the typed text: a match's hit, or
@@ -282,7 +294,8 @@ impl App {
                 };
                 let row = &rows[i];
                 let mut spans = vec![lead];
-                let mut at = row.start;
+                // The caret stands for the `!`.
+                let mut at = row.start + usize::from(runs_shell && i == 0);
                 for part in marks
                     .iter()
                     .filter(|m| m.start < row.end && row.start < m.end)
@@ -293,6 +306,10 @@ impl App {
                     at = end;
                 }
                 spans.push(Span::styled(&composer.text[at..row.end], ink));
+                if runs_shell && composer.text.len() == 1 {
+                    let hint = "Run a shell command  ·  enter run  ·  backspace back";
+                    spans.push(Span::styled(hint, Style::default().fg(theme::dim())));
+                }
                 Line::from(spans)
             })
             .collect();
@@ -303,7 +320,8 @@ impl App {
         // column is DISPLAY width, not chars — CJK input is two columns per
         // glyph, and the hardware cursor is the primary caret.
         let before = &composer.text[rows[cursor_row].start..composer.cursor];
-        let col = 2 + unicode_width::UnicodeWidthStr::width(before) as u16;
+        let hidden = u16::from(runs_shell && cursor_row == 0 && composer.cursor > 0);
+        let col = 2 + unicode_width::UnicodeWidthStr::width(before) as u16 - hidden;
         let (x, y) = (area.x + col, area.y + (cursor_row - top) as u16);
         (x < area.x + area.width && y < area.y + area.height).then_some(Position::new(x, y))
     }
@@ -399,6 +417,38 @@ mod tests {
         };
         assert!(row(h - 1).contains("shift+tab"), "status on the bottom row");
         assert!(row(h - 2).starts_with('─'), "composer bottom rule above it");
+    }
+
+    /// A `!` line shows as shell mode: the `!` is the caret, the rules take
+    /// the warning colour, and the cursor follows the text that is shown.
+    #[tokio::test]
+    async fn a_bang_line_shows_as_shell_mode() {
+        let mut app = mk();
+        let paint = |app: &mut super::App| {
+            let h = app.tail_height(80, u16::MAX);
+            let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, h));
+            let cursor = app.render_tail_into(&mut buf).expect("cursor on screen");
+            let row: String = (0..80)
+                .map(|x| buf.cell((x, cursor.y)).unwrap().symbol().to_string())
+                .collect();
+            let rule = buf.cell((0, cursor.y - 1)).unwrap().fg;
+            (row, cursor.x, rule)
+        };
+        app.composer.set("!ls".to_string());
+        let (row, x, rule) = paint(&mut app);
+        assert!(row.starts_with("! ls "), "{row}");
+        assert_eq!(x, 4, "after `ls`");
+        assert_eq!(rule, super::theme::warn());
+
+        app.composer.set("!".to_string());
+        let (row, x, _) = paint(&mut app);
+        assert!(row.starts_with("! Run a shell command"), "{row}");
+        assert_eq!(x, 2);
+
+        app.composer.set("ls".to_string());
+        let (row, _, rule) = paint(&mut app);
+        assert!(row.starts_with("› ls "), "{row}");
+        assert_eq!(rule, super::theme::dim());
     }
 
     /// A prompt longer than the composer wraps at the terminal width and

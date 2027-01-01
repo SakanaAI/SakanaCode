@@ -33,7 +33,11 @@ use sakanacode_core::middleware::ExtCmd;
 use sakanacode_core::model_catalog;
 use sakanacode_core::providers::{self, Quota};
 use sakanacode_core::session::client::Submitter;
+use sakanacode_core::session::client::UserInputOptions;
 use sakanacode_core::session::store::SessionStore;
+use sakanacode_core::tools::builtins::SHELL_TOOL;
+use sakanacode_core::tools::tooldefs::ToolOutput;
+use sakanacode_core::transcript::new_session_id;
 
 use super::fish;
 use super::session_picker;
@@ -56,6 +60,43 @@ struct LiveTool {
     started: Instant,
 }
 
+/// The user's own shell command (`!` in the composer) while it runs.
+struct ShellRun {
+    command: String,
+    /// The call's arguments, as its card reads them.
+    args: String,
+    /// Its place in start order (see [`Block::Tool`]).
+    seq: usize,
+    started: Instant,
+}
+
+/// What the agent is told about a shell command the user ran themselves.
+///
+/// A long `output` keeps both ends: the end of it carries the final error.
+fn shell_report(command: &str, output: &str) -> String {
+    const KEEP: usize = 32 * 1024;
+    let output = if output.len() <= 2 * KEEP {
+        output.to_owned()
+    } else {
+        let head = &output[..output.floor_char_boundary(KEEP)];
+        let tail = &output[output.ceil_char_boundary(output.len() - KEEP)..];
+        format!(
+            "{head}\n…[{} bytes left out]…\n{tail}",
+            output.len() - head.len() - tail.len()
+        )
+    };
+    let output = output.trim_end();
+    // Longer than any run of backticks inside, so neither block ends early.
+    let longest = [command, output]
+        .iter()
+        .flat_map(|text| text.split(|c| c != '`'))
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("I ran this shell command myself:\n\n{fence}\n{command}\n{fence}\n\nIts output:\n\n{fence}\n{output}\n{fence}")
+}
+
 /// Work the app hands to `tui::run`, which owns the terminal and the
 /// conversation.
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +115,10 @@ pub enum Request {
     Edit(String),
     /// Fetch the quota for the `/usage` panel.
     Usage,
+    /// Run the user's own shell command under the session's sandbox.
+    Shell(String),
+    /// Stop the shell command in flight.
+    StopShell,
 }
 
 /// The TUI state: composer, transcript, and the live turn.
@@ -89,6 +134,9 @@ pub struct App {
     // ── live (current operation) ──
     /// What the session is doing right now (see [`op::Operation`]).
     op: op::Operation,
+
+    /// The user's own shell command in flight, if any.
+    shell: Option<ShellRun>,
 
     /// Animation frame for the running tool's pulse and the working-line
     /// sweep; bumped every tick.
@@ -140,7 +188,8 @@ pub struct App {
     /// Messages sent mid-turn that the model has not read yet, as
     /// `(client message id, text)`. Each becomes a User block when the core
     /// reports it `Steered` into the running turn or `Submitted` as its own.
-    steering: Vec<(String, String)>,
+    /// A shell command's report has no text: its card already shows it.
+    steering: Vec<(String, Option<String>)>,
     /// `dir (branch)` label for the status line.
     cwd_label: String,
     /// The workspace's latest other sessions as `(title, age)`, for the banner.
@@ -231,6 +280,7 @@ impl App {
             cwd,
             transcript: transcript::Transcript::new(),
             op: op::Operation::Idle(None),
+            shell: None,
             anim_frame: 0,
             swim: fish::Swim::default(),
             last_width: 80,
@@ -302,6 +352,49 @@ impl App {
     /// What the app asked `tui::run` to do since the last call, if anything.
     pub fn take_request(&mut self) -> Option<Request> {
         self.request.take()
+    }
+
+    /// Show how the user's shell command ended and tell the agent about it.
+    ///
+    /// A command that did not run, or was stopped, is shown and not reported.
+    pub fn finish_shell(&mut self, ran: anyhow::Result<ToolOutput>) {
+        let Some(run) = self.shell.take() else {
+            return;
+        };
+        let (output, is_error) = match &ran {
+            Ok(ran) => (ran.output.clone(), ran.exit_code != Some(0)),
+            Err(error) => (format!("{error:#}"), true),
+        };
+        self.commit(Block::Tool {
+            tool: SHELL_TOOL.to_owned(),
+            args: run.args,
+            output: output.clone(),
+            is_error,
+            duration: Some(run.started.elapsed()),
+            seq: run.seq,
+        });
+        if ran.is_err() {
+            // A model change waited for the command.
+            self.follow_model_list();
+            return;
+        }
+        // Held like a message typed mid-turn, so the session stays busy
+        // until the core says where the report landed.
+        let busy = self.is_busy();
+        let client_message_id = format!("cli-{}", new_session_id());
+        let sub_id = self.submitter.user_input_with_options(
+            shell_report(&run.command, &output),
+            UserInputOptions {
+                client_message_id: client_message_id.clone(),
+                try_steering: true,
+                ..UserInputOptions::default()
+            },
+        );
+        if busy {
+            self.steering.push((client_message_id, None));
+        } else {
+            self.op = op::Operation::Turn(op::TurnState::new(sub_id));
+        }
     }
 
     /// Hand the quota to the `/usage` modal that asked for it (when it
@@ -376,10 +469,14 @@ impl App {
 
     // ───────────────────────── terminal events ─────────────────────────
 
-    /// Whether a turn or compaction is running, or a continuation or a
-    /// message sent mid-turn is about to start one.
+    /// Whether a turn, a compaction or the user's own shell command is
+    /// running, or a continuation or a message sent mid-turn is about to
+    /// start a turn.
     pub fn is_busy(&self) -> bool {
-        self.op.is_active() || self.continuation_pending.is_some() || !self.steering.is_empty()
+        self.op.is_active()
+            || self.shell.is_some()
+            || self.continuation_pending.is_some()
+            || !self.steering.is_empty()
     }
 
     /// What the terminal is told the session is doing (OSC 7501). A finished

@@ -193,6 +193,7 @@ sakana resume --last --fork   # セッション（名前・ID・--last で指定
 | --- | --- |
 | `Enter` | プロンプトを送信（末尾が `\` の場合は改行を挿入） |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+Enter` / `Ctrl+J` | 送信せずに改行を挿入 |
+| 行頭の `!` | 行の残りを現在の権限モードでシェルコマンドとして実行し、その出力をエージェントに送信（`Esc` で停止） |
 | `Up` / `Down` | 複数行の下書き内を行移動（先頭・末尾で行移動するとプロンプト入力履歴を呼び出し） |
 | `Ctrl+R` | 入力した文字列を含む過去のプロンプトを検索（もう一度 `Ctrl+R` でさらに古い候補、`Enter` で入力欄に取り込んで編集、`Esc` で元の下書きに戻る） |
 | `Shift+Tab` | 権限モードを `workspace-write` と `read-only` で切り替え（`full-access` からは `workspace-write` に戻る） |

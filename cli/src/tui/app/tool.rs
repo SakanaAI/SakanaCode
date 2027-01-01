@@ -5,11 +5,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use ratatui::text::Line;
+use sakanacode_core::tools::builtins::SHELL_TOOL;
 
 use super::super::toolcard::{CardStatus, Detail};
 use super::op::Operation;
 use super::transcript::{tool_card, Transcript};
-use super::Block;
+use super::{Block, ShellRun};
 
 /// One list item: a prompt heading the calls it led to, or a tool call.
 pub(super) enum Item<'a> {
@@ -71,7 +72,11 @@ impl Item<'_> {
 /// started before it: a call's own number, and for a prompt the count when
 /// it landed. In that order the list only grows, so the selection stays on
 /// its call.
-pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> Vec<Item<'a>> {
+pub(super) fn tool_items<'a>(
+    transcript: &'a Transcript,
+    op: &'a Operation,
+    shell: Option<&'a ShellRun>,
+) -> Vec<Item<'a>> {
     let mut items = Vec::new();
     for (block, started) in transcript.blocks_by_start() {
         match block {
@@ -107,6 +112,16 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
             };
             (t.seq, tool)
         }));
+    }
+    if let Some(run) = shell {
+        let tool = Item::Tool {
+            tool: SHELL_TOOL,
+            args: &run.args,
+            output: None,
+            is_error: false,
+            duration: Some(run.started.elapsed()),
+        };
+        items.push((run.seq, tool));
     }
     // A prompt comes ahead of the call that started next.
     items.sort_by_key(|(started, item)| (*started, item.is_call()));

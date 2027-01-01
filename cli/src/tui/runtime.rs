@@ -16,6 +16,8 @@ use sakanacode_core::providers::Quota;
 use sakanacode_core::session::client::Conversation;
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
+use sakanacode_core::tools::builtins::run_user_shell;
+use sakanacode_core::tools::tooldefs::ToolOutput;
 use tokio::sync::{mpsc, oneshot};
 
 use super::app::{App, Block, Request};
@@ -51,6 +53,12 @@ struct Runtime {
     update_rx: Option<mpsc::Receiver<crate::update::Status>>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
+    /// The user's own shell command in flight: its answer and its task,
+    /// aborted to stop the command.
+    shell: Option<(
+        oneshot::Receiver<Result<ToolOutput>>,
+        tokio::task::JoinHandle<()>,
+    )>,
     tick: tokio::time::Interval,
     /// Interactive drag-resize delivers a burst of Resize events, and every
     /// intermediate width would erase-and-repaint the tail. Hold repaints
@@ -203,6 +211,13 @@ impl Runtime {
                     self.app.show_usage(quota);
                 }
             },
+            ran = async { (&mut self.shell.as_mut().expect("guarded").0).await },
+                if self.shell.is_some() =>
+            {
+                self.shell = None;
+                // An aborted task drops its sender: the command was stopped.
+                self.app.finish_shell(ran.unwrap_or_else(|_| Err(anyhow::anyhow!("stopped"))));
+            },
             continued = async { self.continued_rx.as_mut().expect("guarded").recv().await },
                 if self.continued_rx.is_some() => match continued {
                 // Whatever the terminal holds now, it may not be ours.
@@ -253,6 +268,21 @@ impl Runtime {
             Request::Usage => {
                 if self.quota_rx.is_none() {
                     self.quota_rx = Some(super::spawn_quota_query());
+                }
+            }
+            // Under the policy the session's own shell tool runs with.
+            Request::Shell(command) => {
+                let policy = spawn::policy_for(self.app.mode(), &self.cwd, self.allow_network);
+                let cwd = self.cwd.clone();
+                let (tx, rx) = oneshot::channel();
+                let task = tokio::spawn(async move {
+                    let _ = tx.send(run_user_shell(&policy, &cwd, &command, &|_| {}).await);
+                });
+                self.shell = Some((rx, task));
+            }
+            Request::StopShell => {
+                if let Some((_, task)) = &self.shell {
+                    task.abort();
                 }
             }
         }
@@ -736,6 +766,7 @@ pub(super) async fn run(
         models_rx: Some(super::spawn_model_discovery()),
         update_rx: Some(crate::update::spawn_background()),
         quota_rx: None,
+        shell: None,
         tick: tokio::time::interval(Duration::from_millis(90)),
         resize_hold: None,
         advertised: None,

@@ -203,8 +203,9 @@ impl App {
                     .iter()
                     .position(|(id, _)| *id == client_message_id)
                 {
-                    let (_, text) = self.steering.remove(i);
-                    self.commit(Block::User(text));
+                    if let (_, Some(text)) = self.steering.remove(i) {
+                        self.commit(Block::User(text));
+                    }
                     // Its turn is accepted: busy from here, not from its
                     // `TurnStarted`.
                     if state == QueueMessageState::Submitted && !self.op.is_active() {

@@ -181,10 +181,10 @@ fn linked_worktree_dirs(worktree: &Path) -> Option<[PathBuf; 2]> {
 
 /// The text of a regular file of at most [`POINTER_FILE_LIMIT`] bytes.
 ///
-/// The files read for a `.git` pointer are workspace content: a FIFO there
+/// The files read under a `.git` entry are workspace content: a FIFO there
 /// must not block startup, and a huge file must not be read whole. The kind
 /// is checked on the opened handle, which is the file that is then read.
-fn read_small(path: &Path) -> Option<String> {
+pub(crate) fn read_small(path: &Path) -> Option<String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

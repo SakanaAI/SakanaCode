@@ -81,6 +81,10 @@ pub struct Composer {
     /// The labelled buffer `set` last replaced. A history walk returns to
     /// its draft by setting the same text again, and gets the labels back.
     away: Option<(String, Labels)>,
+    /// Index into `pastes` of the last paste, when it went in as a label. The
+    /// same text pasted next expands that label while it is in the text.
+    /// `set`, `clear_submitted` and [`Composer::end_fresh_paste`] end this.
+    fresh_paste: Option<usize>,
 }
 
 impl Composer {
@@ -94,6 +98,7 @@ impl Composer {
             pastes: Vec::new(),
             labels: Vec::new(),
             away: None,
+            fresh_paste: None,
         }
     }
 
@@ -171,6 +176,7 @@ impl Composer {
         self.cursor = 0;
         self.undo.clear();
         self.pastes.clear();
+        self.fresh_paste = None;
         self.labels.clear();
         self.away = None;
         self.moved();
@@ -179,6 +185,7 @@ impl Composer {
     /// Replace the whole buffer, cursor at the end.
     pub fn set(&mut self, text: String) {
         self.snapshot();
+        self.fresh_paste = None;
         let labels = match &self.away {
             Some((draft, labels)) if *draft == text => labels.clone(),
             _ => Vec::new(),
@@ -214,8 +221,21 @@ impl Composer {
     }
 
     /// Insert pasted text as its own undo step. A large paste goes in as a
-    /// label that [`Composer::expanded`] turns back into the text.
+    /// label that [`Composer::expanded`] turns back into the text. While
+    /// [`Composer::paste_again_expands`] is true, pasting the same text again
+    /// replaces that label with the text.
     pub fn paste(&mut self, text: &str) {
+        let to_expand = self
+            .fresh_label()
+            .filter(|(_, content)| *content == text)
+            .map(|(label, _)| label);
+        self.fresh_paste = None;
+        if let Some(label) = to_expand {
+            self.snapshot();
+            self.cursor = label.start + text.len();
+            self.splice(label, text);
+            return;
+        }
         let lines = text.lines().count();
         let chars = text.chars().count();
         self.coalescing = false;
@@ -232,9 +252,30 @@ impl Composer {
             self.insert(&label);
             self.labels.push((at, self.pastes.len()));
             self.labels.sort_unstable();
+            self.fresh_paste = Some(self.pastes.len());
             self.pastes.push((label, text.to_string()));
         }
         self.coalescing = false;
+    }
+
+    /// Whether pasting the last paste's text again would expand its label.
+    pub fn paste_again_expands(&self) -> bool {
+        self.fresh_label().is_some()
+    }
+
+    /// Make the next paste an ordinary one, whatever its text.
+    pub fn end_fresh_paste(&mut self) {
+        self.fresh_paste = None;
+    }
+
+    /// The label the same paste would expand, and the text behind it.
+    fn fresh_label(&self) -> Option<(Range<usize>, &str)> {
+        let &(start, paste) = self
+            .labels
+            .iter()
+            .find(|&&(_, paste)| Some(paste) == self.fresh_paste)?;
+        let (label, content) = &self.pastes[paste];
+        Some((start..start + label.len(), content))
     }
 
     /// The text with every paste label replaced by what was pasted.
@@ -679,6 +720,42 @@ mod tests {
         c.reset();
         c.paste(&format!("[Pasted text #1 +12 lines]{}", "\n".repeat(11)));
         assert!(c.expanded().starts_with("[Pasted text #1 +12 lines]\n"));
+    }
+
+    /// The text takes the place of its own label as one undo step, and a
+    /// label behind it still stands for its own paste.
+    #[test]
+    fn the_same_paste_again_expands_its_label_in_place() {
+        let first = "x".repeat(PASTE_BLOCK_CHARS + 1);
+        let second = "y".repeat(PASTE_BLOCK_CHARS + 1);
+        let labels = "[Pasted text #2 1001 chars]|[Pasted text #1 1001 chars]";
+        let mut c = at("|");
+        c.paste(&first);
+        c.home();
+        c.paste(&second);
+        assert_eq!(shown(&c), labels);
+        assert!(c.paste_again_expands());
+
+        c.paste(&second);
+        assert_eq!(shown(&c), format!("{second}|[Pasted text #1 1001 chars]"));
+        assert_eq!(c.expanded(), format!("{second}{first}"));
+        assert!(!c.paste_again_expands());
+
+        assert!(c.undo());
+        assert_eq!(shown(&c), labels);
+        assert_eq!(c.expanded(), format!("{second}{first}"));
+    }
+
+    /// A label that has left the text is not offered, and the same text
+    /// pasted then is a new label.
+    #[test]
+    fn a_deleted_label_is_not_expanded() {
+        let mut c = pasted(12);
+        assert!(c.paste_again_expands());
+        c.backspace();
+        assert!(!c.paste_again_expands());
+        c.paste(&format!("{}\n", ["line"; 12].join("\n")));
+        assert_eq!(shown(&c), "see [Pasted text #2 +12 lines]|");
     }
 
     /// Only a paste makes a label: the same words typed or pasted by hand

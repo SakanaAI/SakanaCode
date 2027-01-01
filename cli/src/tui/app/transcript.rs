@@ -927,21 +927,29 @@ impl App {
         };
         out.push(Line::raw(""));
         out.push(fish::line_in(&self.swim, width, coat));
+        let expand = self
+            .composer
+            .paste_again_expands()
+            .then_some("paste again to expand");
         out.push(match &self.op {
             Operation::Compact(_) => {
-                working::compacting_line(elapsed, &["esc cancel"], self.anim_frame, width as usize)
+                let mut hints = vec!["esc cancel"];
+                hints.extend(expand);
+                working::compacting_line(elapsed, &hints, self.anim_frame, width as usize)
             }
             Operation::Turn(t) => {
+                let mut hints = vec!["esc interrupt"];
+                // A narrow terminal drops the last hint first, so this one
+                // goes ahead of `ctrl+o tool calls`.
+                hints.extend(expand);
                 // A running call is the one Ctrl+O can show in full.
-                let hints: &[&str] = if t.tools.is_empty() {
-                    &["esc interrupt"]
-                } else {
-                    &["esc interrupt", "ctrl+o tool calls"]
-                };
+                if !t.tools.is_empty() {
+                    hints.push("ctrl+o tool calls");
+                }
                 working::working_line(
                     elapsed,
                     t.activity().as_deref(),
-                    hints,
+                    &hints,
                     self.anim_frame,
                     width as usize,
                 )
@@ -952,7 +960,7 @@ impl App {
                 Line::styled("esc again to clear ", Style::default().fg(theme::dim()))
                     .right_aligned()
             }
-            Operation::Idle(_) => match self.transient_note {
+            Operation::Idle(_) => match expand.or(self.transient_note) {
                 Some(note) => Line::styled(format!("{note} "), Style::default().fg(theme::dim()))
                     .right_aligned(),
                 None => Line::raw(""),

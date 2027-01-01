@@ -111,6 +111,8 @@ impl App {
         // Only the Esc that confirms a clear reads this; every key disarms.
         let clear_armed = std::mem::take(&mut self.clear_armed);
         self.transient_note = None;
+        // Here rather than in the edits: a key that edits nothing ends it too.
+        self.composer.end_fresh_paste();
 
         // The Ctrl+O view owns the keyboard, history walk included.
         if self.tool_view.is_some() {
@@ -448,6 +450,7 @@ impl App {
 mod tests {
     use super::super::super::ui;
     use super::super::modal::{Modal, Panel};
+    use super::super::op::CompactState;
     use super::super::slash;
     use super::super::test_support::*;
     use super::super::verbosity::Verbosity;
@@ -887,7 +890,12 @@ mod tests {
     /// The painted row right above the composer's top rule, where the
     /// working words go.
     fn words_row(app: &mut App) -> String {
-        let (w, h) = (40, app.tail_height(40, u16::MAX));
+        words_row_at(app, 40)
+    }
+
+    /// [`words_row`] on a terminal `w` columns wide.
+    fn words_row_at(app: &mut App, w: u16) -> String {
+        let h = app.tail_height(w, u16::MAX);
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, w, h));
         app.render_tail_into(&mut buf);
         let row = |y: u16| -> String {
@@ -897,6 +905,192 @@ mod tests {
         };
         let rule = (0..h).find(|&y| row(y).starts_with('─')).unwrap();
         row(rule - 1)
+    }
+
+    const EXPAND_HINT: &str = "paste again to expand";
+
+    /// A text of 12 lines, all reading `word`: enough to go in as a label.
+    fn large(word: &str) -> String {
+        [word; 12].join("\n")
+    }
+
+    fn paste(app: &mut App, text: &str) {
+        app.on_term_event(CtEvent::Paste(text.into()));
+    }
+
+    /// The draft with `|` at the cursor.
+    fn draft(app: &App) -> String {
+        let mut out = app.composer.text.clone();
+        out.insert(app.composer.cursor, '|');
+        out
+    }
+
+    /// The hint offers the same text, however the terminal sends its line
+    /// breaks; taking it is one undo step and sends nothing. A third paste
+    /// starts over.
+    #[tokio::test]
+    async fn pasting_the_same_text_again_expands_its_label() {
+        let mut app = mk();
+        typ(&mut app, "ab");
+        app.on_term_event(k(KeyCode::Left));
+        paste(&mut app, &large("line").replace('\n', "\r\n"));
+        assert_eq!(draft(&app), "a[Pasted text #1 +12 lines]|b");
+        assert!(words_row(&mut app).ends_with("  paste again to expand "));
+
+        // A resize is neither a key nor a paste.
+        app.on_term_event(CtEvent::Resize(90, 30));
+        paste(&mut app, &large("line").replace('\n', "\r"));
+        assert_eq!(draft(&app), format!("a{}|b", large("line")));
+        assert_eq!(words_row(&mut app).trim(), "");
+        assert!(matches!(app.transcript.blocks(), [Block::Banner]));
+
+        typ(&mut app, "x");
+        app.on_term_event(ctrl('z'));
+        assert_eq!(draft(&app), format!("a{}|b", large("line")));
+        app.on_term_event(ctrl('z'));
+        assert_eq!(draft(&app), "a[Pasted text #1 +12 lines]|b");
+        assert_eq!(words_row(&mut app).trim(), "");
+
+        let mut app = mk();
+        for _ in 0..3 {
+            paste(&mut app, &large("line"));
+        }
+        assert_eq!(
+            draft(&app),
+            format!("{}[Pasted text #2 +12 lines]|", large("line"))
+        );
+        assert!(words_row(&mut app).contains(EXPAND_HINT));
+    }
+
+    /// Any key withdraws the offer, one that changes nothing included, and
+    /// the same paste is then a second label.
+    #[tokio::test]
+    async fn any_key_ends_the_offer_to_expand() {
+        for key in [
+            kmod(KeyCode::BackTab, KeyModifiers::SHIFT),
+            k(KeyCode::Right),
+            k(KeyCode::Esc),
+            k(KeyCode::F(5)),
+        ] {
+            let mut app = mk();
+            paste(&mut app, &large("line"));
+            assert!(words_row(&mut app).contains(EXPAND_HINT));
+            app.on_term_event(key.clone());
+            assert!(!words_row(&mut app).contains(EXPAND_HINT), "{key:?}");
+            paste(&mut app, &large("line"));
+            assert_eq!(
+                draft(&app),
+                "[Pasted text #1 +12 lines][Pasted text #2 +12 lines]|",
+                "{key:?}"
+            );
+        }
+    }
+
+    /// Replacing the draft ends the offer, also when the same draft comes
+    /// back with its label.
+    #[tokio::test]
+    async fn replacing_the_draft_ends_the_offer_to_expand() {
+        let mut app = mk();
+        paste(&mut app, &large("line"));
+        let labelled = app.composer.text.clone();
+        app.set_composer("edited".to_string());
+        assert_eq!(words_row(&mut app).trim(), "");
+        app.set_composer(labelled);
+        assert_eq!(app.composer.expanded(), large("line"));
+        assert_eq!(words_row(&mut app).trim(), "");
+        paste(&mut app, &large("line"));
+        assert_eq!(
+            draft(&app),
+            "[Pasted text #1 +12 lines][Pasted text #2 +12 lines]|"
+        );
+    }
+
+    /// A paste of other text ends the offer as a key does, an empty one
+    /// included. A large one makes its own.
+    #[tokio::test]
+    async fn another_paste_ends_the_offer_to_expand() {
+        for other in ["", "small"] {
+            let mut app = mk();
+            paste(&mut app, &large("line"));
+            paste(&mut app, other);
+            assert_eq!(words_row(&mut app).trim(), "", "{other:?}");
+            paste(&mut app, &large("line"));
+            assert_eq!(
+                draft(&app),
+                format!("[Pasted text #1 +12 lines]{other}[Pasted text #2 +12 lines]|")
+            );
+        }
+
+        let mut app = mk();
+        paste(&mut app, &large("one"));
+        paste(&mut app, &large("two"));
+        assert!(words_row(&mut app).contains(EXPAND_HINT));
+        paste(&mut app, &large("two"));
+        assert_eq!(
+            draft(&app),
+            format!("[Pasted text #1 +12 lines]{}|", large("two"))
+        );
+    }
+
+    /// A paste into the tool call view or the history search leaves the
+    /// composer's label as it is, and no offer is left once the view closes.
+    #[tokio::test]
+    async fn a_paste_into_another_view_never_expands_a_label() {
+        for open in ['o', 'r'] {
+            let mut app = mk();
+            paste(&mut app, &large("line"));
+            app.on_term_event(ctrl(open));
+            paste(&mut app, &large("line"));
+            app.on_term_event(k(KeyCode::Esc));
+            assert_eq!(draft(&app), "[Pasted text #1 +12 lines]|", "ctrl+{open}");
+            assert!(!words_row(&mut app).contains(EXPAND_HINT), "ctrl+{open}");
+        }
+    }
+
+    /// During a turn or a compaction the hint joins the working line. A narrow
+    /// terminal drops the tool call hint before it, and it before the
+    /// interrupt hint.
+    #[tokio::test]
+    async fn the_working_line_offers_to_expand_a_paste() {
+        let mut app = mk();
+        app.op = Operation::Turn(TurnState::new("t".into()));
+        app.on_core_event(ev(
+            "t",
+            sakanacode_core::protocol::EventMsg::ToolCallBegin {
+                call_id: "c".into(),
+                tool: "bash".into(),
+                args: "{}".into(),
+            },
+        ));
+        paste(&mut app, &large("line"));
+        assert!(words_row_at(&mut app, 100)
+            .contains(" · esc interrupt · paste again to expand · ctrl+o tool calls)"));
+        assert!(words_row_at(&mut app, 70).contains(" · esc interrupt · paste again to expand)"));
+        assert!(words_row_at(&mut app, 50).contains(" · esc interrupt)"));
+        paste(&mut app, &large("line"));
+        assert_eq!(draft(&app), format!("{}|", large("line")));
+        assert!(words_row_at(&mut app, 100).contains(" · esc interrupt · ctrl+o tool calls)"));
+
+        let mut app = mk();
+        app.op = Operation::Compact(CompactState::new("c".into()));
+        paste(&mut app, &large("line"));
+        assert!(words_row_at(&mut app, 80).contains(" · esc cancel · paste again to expand)"));
+        paste(&mut app, &large("line"));
+        assert!(words_row_at(&mut app, 80).contains(" · esc cancel)"));
+    }
+
+    /// A turn that ends between the two pastes leaves the hint on the words
+    /// line, and the same text still expands.
+    #[tokio::test]
+    async fn the_offer_to_expand_outlives_the_turn_it_was_made_in() {
+        let mut app = mk();
+        app.op = Operation::Turn(TurnState::new("t".into()));
+        paste(&mut app, &large("line"));
+        assert!(words_row_at(&mut app, 80).contains(" · esc interrupt · paste again to expand)"));
+        app.on_core_event(ev("t", sakanacode_core::protocol::EventMsg::TurnComplete));
+        assert!(words_row(&mut app).ends_with("  paste again to expand "));
+        paste(&mut app, &large("line"));
+        assert_eq!(draft(&app), format!("{}|", large("line")));
     }
 
     /// A transient note sits on the words line until the next key.

@@ -199,6 +199,7 @@ Type `/` in the composer to open the command palette (`↑`/`↓` to select, `Ta
 | `Ctrl+G` | Open the current draft in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
 | `Ctrl+Z` | Undo the last composer edit |
+| Paste the same text again | Replace the label of the large paste you just made, such as `[Pasted text #1 +51 lines]`, with its text (`Ctrl+Z` brings the label back) |
 | `Alt+Left` / `Alt+Right` (or `Alt+B` / `Alt+F`) | Move cursor backward / forward by word |
 | `Ctrl+A` / `Ctrl+E` (or `Home` / `End`) | Jump to start / end of line |
 | `Ctrl+W` / `Alt+Backspace` | Delete word before cursor |

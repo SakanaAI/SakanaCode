@@ -7,6 +7,7 @@
 
 mod app;
 mod banner;
+mod clipboard_image;
 mod editor;
 mod edits;
 mod fish;

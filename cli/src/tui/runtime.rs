@@ -51,6 +51,8 @@ struct Runtime {
     update_rx: Option<mpsc::Receiver<crate::update::Status>>,
     /// The answer to a `/usage` in flight.
     quota_rx: Option<oneshot::Receiver<Quota>>,
+    /// When the last read of the clipboard for an image ended.
+    clipboard_read_at: Option<std::time::Instant>,
     tick: tokio::time::Interval,
     /// Interactive drag-resize delivers a burst of Resize events, and every
     /// intermediate width would erase-and-repaint the tail. Hold repaints
@@ -105,6 +107,9 @@ enum Flow {
 
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
+    /// A request to read the clipboard this soon after a read of it ended is
+    /// taken for a key pressed during that read, and dropped.
+    const CLIPBOARD_GAP: Duration = Duration::from_millis(250);
 
     /// One frame: the Ctrl+O view on the alternate screen while it is open,
     /// else the chat.
@@ -214,6 +219,12 @@ impl Runtime {
             },
             _ = self.tick.tick() => self.app.on_tick(),
         }
+        // The app holds one request at a time, and an event of the core can
+        // ask for another, as a model switch does when a turn ends. What a
+        // key just asked for is served first.
+        if self.app.has_request() {
+            return Flow::Continue;
+        }
         self.drain_core_events().await
     }
 
@@ -249,6 +260,17 @@ impl Runtime {
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
             Request::Edit(seed) => self.edit(&seed)?,
+            Request::PasteImage { quiet } => {
+                // A read blocks this loop for up to its limit, and the keys
+                // pressed meanwhile wait in line. Each `Ctrl+V` among them
+                // would start the next read at once, and an `Esc` behind it
+                // would wait through that one too.
+                let last = self.clipboard_read_at;
+                if last.is_none_or(|at| at.elapsed() >= Self::CLIPBOARD_GAP) {
+                    self.app.paste_image(super::clipboard_image::read(), quiet);
+                    self.clipboard_read_at = Some(std::time::Instant::now());
+                }
+            }
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
@@ -736,6 +758,7 @@ pub(super) async fn run(
         models_rx: Some(super::spawn_model_discovery()),
         update_rx: Some(crate::update::spawn_background()),
         quota_rx: None,
+        clipboard_read_at: None,
         tick: tokio::time::interval(Duration::from_millis(90)),
         resize_hold: None,
         advertised: None,

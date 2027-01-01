@@ -505,6 +505,19 @@ mod tests {
         assert_eq!((draft(&app), app.mode()), (text, mode));
     }
 
+    /// The clipboard is asked for in the composer only.
+    #[tokio::test]
+    async fn the_paste_key_of_the_terminal_types_its_letter_into_the_query() {
+        let (mut app, _ws) = app_with(PROMPTS);
+        app.on_term_event(ctrl('r'));
+        let paste_key = kmod(KeyCode::Char('v'), KeyModifiers::SUPER);
+        for query in ["v", "vv"] {
+            app.on_term_event(paste_key.clone());
+            assert_eq!(app.history_search.as_ref().unwrap().query, query);
+            assert_eq!(app.take_request(), None);
+        }
+    }
+
     /// The panels that own the keyboard keep it: Ctrl+R opens nothing there.
     /// Nor does Ctrl+Alt+R, which is how Windows reports AltGr+R.
     #[tokio::test]

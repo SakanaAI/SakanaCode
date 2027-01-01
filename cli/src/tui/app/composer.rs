@@ -23,7 +23,16 @@ const UNDO_DEPTH: usize = 64;
 const PASTE_BLOCK_CHARS: usize = 1000;
 const PASTE_BLOCK_LINES: usize = 10;
 
-/// Paste labels in a text as `(start, index into pastes)`, in text order.
+/// What a label stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Pasted {
+    /// A large text.
+    Text(String),
+    /// The path that a message gives for a clipboard image.
+    Image(String),
+}
+
+/// Labels in a text as `(start, index into pastes)`, in text order.
 type Labels = Vec<(usize, usize)>;
 
 /// One editing operation on the composer. The keys that produce each one are
@@ -71,10 +80,10 @@ pub struct Composer {
     /// returns to the original column instead of drifting left. Any other key
     /// clears it.
     goal_col: Option<usize>,
-    /// Large pastes as `(label, content)`. The label stands in the text and
-    /// edits as one unit; submitting sends the content. Kept until then even
-    /// when the label is deleted, so undo can bring it back.
-    pastes: Vec<(String, String)>,
+    /// Large pastes and images as `(label, content)`. The label stands in the
+    /// text and edits as one unit; submitting sends the content. Kept until
+    /// then even when the label is deleted, so undo can bring it back.
+    pastes: Vec<(String, Pasted)>,
     /// The labels in the text. Position, not wording, is what makes text a
     /// label: the same words typed or pasted by hand are plain text.
     labels: Labels,
@@ -227,30 +236,68 @@ impl Composer {
             } else {
                 format!("{chars} chars")
             };
-            let label = format!("[Pasted text #{} {size}]", self.pastes.len() + 1);
-            let at = self.cursor;
-            self.insert(&label);
-            self.labels.push((at, self.pastes.len()));
-            self.labels.sort_unstable();
-            self.pastes.push((label, text.to_string()));
+            let number = self.count(|paste| matches!(paste, Pasted::Text(_))) + 1;
+            let label = format!("[Pasted text #{number} {size}]");
+            self.insert_label(label, Pasted::Text(text.to_owned()));
         }
         self.coalescing = false;
     }
 
-    /// The text with every paste label replaced by what was pasted.
+    /// Insert an `[Image #N]` label that stands for `path`, as its own undo step.
+    pub fn paste_image(&mut self, path: &str) {
+        self.coalescing = false;
+        let number = self.count(|paste| matches!(paste, Pasted::Image(_))) + 1;
+        self.insert_label(format!("[Image #{number}]"), Pasted::Image(path.to_owned()));
+        self.coalescing = false;
+    }
+
+    /// Insert `label` at the cursor, standing for `paste`.
+    fn insert_label(&mut self, label: String, paste: Pasted) {
+        let at = self.cursor;
+        self.insert(&label);
+        self.labels.push((at, self.pastes.len()));
+        self.labels.sort_unstable();
+        self.pastes.push((label, paste));
+    }
+
+    /// How many pastes since the last submit are of a `kind`.
+    fn count(&self, kind: impl Fn(&Pasted) -> bool) -> usize {
+        self.pastes.iter().filter(|(_, paste)| kind(paste)).count()
+    }
+
+    /// The text with every label replaced by what it stands for.
+    ///
+    /// A space goes between the path of an image and a character that touches
+    /// it, unless that is whitespace. All else is as it was typed or pasted.
     pub fn expanded(&self) -> String {
+        let in_word = |c: char| !c.is_whitespace();
         let mut out = String::new();
+        let mut after_image = false;
+        let mut push = |piece: &str, is_image: bool| {
+            // The composer shows the label, so the user cannot see that the
+            // path would run into what is beside it.
+            if (is_image || after_image) && out.ends_with(in_word) && piece.starts_with(in_word) {
+                out.push(' ');
+            }
+            out.push_str(piece);
+            if !piece.is_empty() {
+                after_image = is_image;
+            }
+        };
         let mut at = 0;
         for (range, &(_, paste)) in self.label_ranges().into_iter().zip(&self.labels) {
-            out.push_str(&self.text[at..range.start]);
-            out.push_str(&self.pastes[paste].1);
+            push(&self.text[at..range.start], false);
+            match &self.pastes[paste].1 {
+                Pasted::Text(text) => push(text, false),
+                Pasted::Image(path) => push(path, true),
+            }
             at = range.end;
         }
-        out.push_str(&self.text[at..]);
+        push(&self.text[at..], false);
         out
     }
 
-    /// Where the paste labels sit in the text, in order.
+    /// Where the labels sit in the text, in order.
     pub fn label_ranges(&self) -> Vec<Range<usize>> {
         self.labels
             .iter()
@@ -762,6 +809,229 @@ mod tests {
         c.move_right();
         c.delete_word_back();
         assert_eq!(shown(&c), "see | end");
+    }
+
+    #[test]
+    fn images_and_text_pastes_are_numbered_apart() {
+        let big = "x".repeat(PASTE_BLOCK_CHARS + 1);
+        let mut c = at("|");
+        c.paste(&big);
+        c.paste_image("/a.png");
+        c.paste(&big);
+        c.paste_image("/b.png");
+        assert_eq!(
+            c.text,
+            "[Pasted text #1 1001 chars][Image #1][Pasted text #2 1001 chars][Image #2]"
+        );
+        assert_eq!(c.expanded(), format!("{big} /a.png {big} /b.png"));
+
+        c.clear_submitted();
+        c.paste_image("/c.png");
+        assert_eq!(c.text, "[Image #1]");
+    }
+
+    /// `|` stands for the image.
+    #[test]
+    fn a_space_keeps_the_path_of_an_image_apart_from_a_word() {
+        for (draft, sent) in [
+            ("|", "/a.png"),
+            ("|what", "/a.png what"),
+            ("see|", "see /a.png"),
+            ("見て|、これ", "見て /a.png 、これ"),
+            ("see |\nthis", "see /a.png\nthis"),
+            ("see\t| this", "see\t/a.png this"),
+            // U+3000, the space that a Japanese input method types.
+            ("見て\u{3000}|", "見て\u{3000}/a.png"),
+        ] {
+            let mut c = at(draft);
+            c.paste_image("/a.png");
+            assert_eq!(c.text, draft.replace('|', "[Image #1]"));
+            assert_eq!(c.expanded(), sent);
+        }
+
+        // No space goes between a large text and a typed word.
+        let lines = "line\n".repeat(PASTE_BLOCK_LINES + 1);
+        let word = "x".repeat(PASTE_BLOCK_CHARS + 1);
+        let mut c = at("a|b");
+        c.paste_image("/a.png");
+        c.paste(&lines);
+        c.paste_image("/b.png");
+        c.paste_image("/c.png");
+        c.paste(&word);
+        assert_eq!(
+            c.expanded(),
+            format!("a /a.png {lines}/b.png /c.png {word}b")
+        );
+    }
+
+    /// What a draft is made of: a character, or a label with what it stands
+    /// for and whether that is an image.
+    #[derive(Clone, Debug)]
+    enum Piece {
+        Char(char),
+        Label(String, bool),
+    }
+
+    /// A composer that is a plain list of pieces. Undo takes back a run of
+    /// typing at once, and every other edit by itself.
+    #[derive(Debug, Default)]
+    struct Model {
+        pieces: Vec<Piece>,
+        cursor: usize,
+        undo: Vec<(Vec<Piece>, usize)>,
+        typing: bool,
+    }
+
+    impl Model {
+        fn put(&mut self, pieces: Vec<Piece>, typed: bool) {
+            if !(typed && self.typing) {
+                self.undo.push((self.pieces.clone(), self.cursor));
+            }
+            self.typing = typed;
+            let end = self.cursor + pieces.len();
+            self.pieces.splice(self.cursor..self.cursor, pieces);
+            self.cursor = end;
+        }
+
+        fn go(&mut self, to: usize) {
+            self.cursor = to;
+            self.typing = false;
+        }
+
+        fn delete(&mut self, range: Range<usize>) {
+            if range.is_empty() {
+                return;
+            }
+            self.undo.push((self.pieces.clone(), self.cursor));
+            self.typing = false;
+            self.cursor = range.start;
+            self.pieces.drain(range);
+        }
+
+        fn line(&self) -> Range<usize> {
+            let newline = |piece: &Piece| matches!(piece, Piece::Char('\n'));
+            let (before, after) = self.pieces.split_at(self.cursor);
+            let start = before.iter().rposition(newline).map_or(0, |i| i + 1);
+            let end = after.iter().position(newline);
+            start..end.map_or(self.pieces.len(), |i| self.cursor + i)
+        }
+
+        fn sent(&self) -> String {
+            let pieces: Vec<_> = self
+                .pieces
+                .iter()
+                .map(|piece| match piece {
+                    Piece::Char(c) => (c.to_string(), false),
+                    Piece::Label(content, is_image) => (content.clone(), *is_image),
+                })
+                .collect();
+            let mut sent = String::new();
+            for (i, (content, is_image)) in pieces.iter().enumerate() {
+                sent.push_str(content);
+                if let Some((next, next_is_image)) = pieces.get(i + 1) {
+                    let touch = !content.ends_with(char::is_whitespace)
+                        && !next.starts_with(char::is_whitespace);
+                    if touch && (*is_image || *next_is_image) {
+                        sent.push(' ');
+                    }
+                }
+            }
+            sent
+        }
+    }
+
+    #[test]
+    fn random_drafts_are_sent_as_a_list_of_the_same_pieces_would_be() {
+        const DRAFTS: usize = 300;
+        // Below UNDO_DEPTH: the model keeps every step.
+        const STEPS: usize = 60;
+        let mut seed: u64 = 122;
+        let mut random = |below: usize| {
+            // The generator of Knuth's MMIX.
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % below
+        };
+        let mut images_sent = 0;
+        for draft in 0..DRAFTS {
+            let mut c = Composer::new();
+            let mut model = Model::default();
+            for step in 0..STEPS {
+                match random(15) {
+                    0..=3 => {
+                        let typed = ['a', '画', ' ', '\n', '[', '\u{3000}'][random(6)];
+                        c.insert(&typed.to_string());
+                        model.put(vec![Piece::Char(typed)], true);
+                    }
+                    4 => {
+                        let small = ["b c", " [Image #1]", "\nd"][random(3)];
+                        c.paste(small);
+                        model.put(small.chars().map(Piece::Char).collect(), false);
+                    }
+                    5 => {
+                        let end = ["", "\n", " "][random(3)];
+                        let large = format!("{step}{}{end}", "\nline".repeat(PASTE_BLOCK_LINES));
+                        c.paste(&large);
+                        model.put(vec![Piece::Label(large, false)], false);
+                    }
+                    6 => {
+                        c.paste_image("e.png");
+                        model.put(vec![Piece::Label("e.png".to_owned(), true)], false);
+                    }
+                    // At an edge these two do nothing, so typing goes on.
+                    7 | 8 => {
+                        c.move_left();
+                        if model.cursor > 0 {
+                            model.go(model.cursor - 1);
+                        }
+                    }
+                    9 => {
+                        c.move_right();
+                        if model.cursor < model.pieces.len() {
+                            model.go(model.cursor + 1);
+                        }
+                    }
+                    10 => {
+                        c.home();
+                        model.go(model.line().start);
+                    }
+                    11 => {
+                        c.backspace();
+                        model.delete(model.cursor.saturating_sub(1)..model.cursor);
+                    }
+                    12 => {
+                        c.delete_forward();
+                        model.delete(model.cursor..model.pieces.len().min(model.cursor + 1));
+                    }
+                    13 => {
+                        if random(2) == 0 {
+                            c.kill_to_line_start();
+                            model.delete(model.line().start..model.cursor);
+                        } else {
+                            c.kill_to_line_end();
+                            model.delete(model.cursor..model.line().end);
+                        }
+                    }
+                    _ => {
+                        let step = model.undo.pop();
+                        assert_eq!(c.undo(), step.is_some());
+                        if let Some((pieces, cursor)) = step {
+                            model.pieces = pieces;
+                            model.go(cursor);
+                        }
+                    }
+                }
+                assert_eq!(
+                    c.expanded(),
+                    model.sent(),
+                    "step {step} of draft {draft}: {:?}, {model:?}",
+                    shown(&c)
+                );
+            }
+            images_sent += model.sent().matches(".png").count();
+        }
+        assert!(images_sent > DRAFTS, "{images_sent} images in all drafts");
     }
 
     #[test]

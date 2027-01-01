@@ -8,11 +8,14 @@ use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyMod
 use sakanacode_core::session::client::UserInputOptions;
 use sakanacode_core::transcript::new_session_id;
 
+use super::super::input::is_terminal_paste_key;
 use super::composer::Edit;
 use super::modal::Panel;
 use super::op::{Operation, TurnState};
 use super::slash;
-use super::{App, Block};
+use super::{App, Block, Request};
+use crate::agent_image::AgentImage;
+use crate::session_images::{self, SessionImage};
 
 impl Edit {
     /// The editing keymap: every chord that edits the composer, and nothing
@@ -89,6 +92,11 @@ impl App {
                 self.history.end_walk();
                 self.clear_armed = false;
                 self.transient_note = None;
+                // What some terminals send for their paste key when the
+                // clipboard holds an image and no text.
+                if s.is_empty() {
+                    self.request = Some(Request::PasteImage { quiet: true });
+                }
                 // Terminals send a pasted line break as `\r` (or `\r\n`);
                 // the composer's line break is `\n`.
                 self.composer
@@ -137,6 +145,14 @@ impl App {
             return;
         }
 
+        // Before the editing chords, which would type its `v`. Ghostty 1.3.1
+        // passes this key on when the clipboard holds an image and no text.
+        if is_terminal_paste_key(&key) {
+            self.request = Some(Request::PasteImage { quiet: true });
+            self.exit_armed = false;
+            return;
+        }
+
         // Editing chords first; what is left below is the app's own keys.
         if let Some(edit) = Edit::from_key(&key) {
             self.edit(edit);
@@ -163,6 +179,9 @@ impl App {
             // Not Ctrl+Alt: Windows reports AltGr, which types text, that way.
             KeyCode::Char('o') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_tool_view()
+            }
+            KeyCode::Char('v') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.request = Some(Request::PasteImage { quiet: false })
             }
             KeyCode::Char('r') if ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_history_search()
@@ -252,6 +271,33 @@ impl App {
         }
     }
 
+    /// Take what a read of the clipboard found: an image that the agent can
+    /// open goes into the draft as a marker, and anything else is noted. A
+    /// `quiet` read does not note that there is no image.
+    pub fn paste_image(&mut self, read: Result<Option<Vec<u8>>, String>, quiet: bool) {
+        let note = match read {
+            Ok(Some(bytes)) => match AgentImage::new(bytes) {
+                Ok(image) => {
+                    let image = SessionImage::new(&self.session_id, image);
+                    self.composer.paste_image(image.path());
+                    self.palette_selected = 0;
+                    // The same picture twice is held once.
+                    if !self.unsent_images.iter().any(|i| i.path() == image.path()) {
+                        self.unsent_images.push(image);
+                    }
+                    return;
+                }
+                Err(why) => format!("The agent cannot open the image on the clipboard: {why}"),
+            },
+            Ok(None) if quiet => return,
+            Ok(None) => "No image on the clipboard".to_owned(),
+            Err(reason) => reason,
+        };
+        // A line of the transcript, not the words line: that one shows a note
+        // only at rest, and the draft takes an image during a turn too.
+        self.note(format!("· {note}"));
+    }
+
     /// Ctrl+C: interrupt a running turn; else clear a non-empty composer; on an
     /// empty one, arm-then-quit (two presses), so a stray Ctrl+C never drops
     /// the session.
@@ -283,8 +329,10 @@ impl App {
         // as ordinary prompts.
         if let Some((name, args)) = slash::parse(&text) {
             if slash::extension_command(&name, &self.ext_cmds).is_some() {
-                self.composer.clear_submitted();
-                self.submit_prompt_with_options(text, true);
+                if self.save_named_images(&text) {
+                    self.composer.clear_submitted();
+                    self.submit_prompt_with_options(text, true);
+                }
                 return;
             }
             // Recorded like any other line: a shell's history keeps its
@@ -294,8 +342,29 @@ impl App {
             self.run_slash(&name, &args);
             return;
         }
-        self.composer.clear_submitted();
-        self.submit_prompt(text);
+        if self.save_named_images(&text) {
+            self.composer.clear_submitted();
+            self.submit_prompt(text);
+        }
+    }
+
+    /// Write the files of the unsent images whose paths the message `text`
+    /// names, and drop the images it leaves out. When that fails, say why and
+    /// return `false`: the message must not be sent.
+    fn save_named_images(&mut self, text: &str) -> bool {
+        let named: Vec<_> = self
+            .unsent_images
+            .iter()
+            .filter(|image| text.contains(image.path()))
+            .collect();
+        if let Err(e) = session_images::save(&self.cwd, &named) {
+            self.note(format!(
+                "· Message not sent, the pasted image could not be saved: {e:#}"
+            ));
+            return false;
+        }
+        self.unsent_images.clear();
+        true
     }
 
     /// Record `text` in prompt history and submit it to the session.
@@ -452,6 +521,11 @@ mod tests {
     use super::super::test_support::*;
     use super::super::verbosity::Verbosity;
     use super::*;
+    use crate::agent_image::fixture;
+    use crate::cli::PermissionMode;
+    use crate::spawn::policy_for;
+    use sakanacode_core::session::client::Conversation;
+    use sakanacode_core::transcript::{self, Record};
 
     #[tokio::test]
     async fn typing_builds_buffer_and_moves_cursor() {
@@ -866,6 +940,496 @@ mod tests {
         app.on_term_event(k(KeyCode::Left));
         app.on_term_event(CtEvent::Paste("XY".into()));
         assert_eq!(app.composer.text, "aXYb");
+    }
+
+    // ── images ──
+
+    /// An app in a workspace of its own, over a session that stays alive, so
+    /// what reaches it is on record in its transcript.
+    fn mk_live_ws() -> (App, Conversation, tempfile::TempDir) {
+        let ws = tempfile::tempdir().unwrap();
+        let (app, convo) = mk_live(ws.path().to_path_buf());
+        (app, convo, ws)
+    }
+
+    /// The text of the `n`-th message, from 0, that the session received from
+    /// the user. No file may be attached to it.
+    async fn received_nth(convo: &Conversation, n: usize) -> String {
+        for _ in 0..1000 {
+            let records = transcript::read_records(convo.transcript_path()).unwrap_or_default();
+            let mut messages = records.into_iter().filter_map(|record| match record {
+                Record::Message { message, .. } if message.role == "user" => Some(message),
+                _ => None,
+            });
+            if let Some(message) = messages.nth(n) {
+                assert_eq!(message.attachments, [], "a file was attached");
+                return message.content.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the session never received message {n}");
+    }
+
+    /// The text of the first message that the session received.
+    async fn received(convo: &Conversation) -> String {
+        received_nth(convo, 0).await
+    }
+
+    /// The image files that were written for the messages of the workspace
+    /// `ws`, as paths relative to it.
+    fn written(ws: &tempfile::TempDir) -> Vec<String> {
+        let mut files = Vec::new();
+        let mut dirs = vec![ws.path().join(".sakana")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if std::fs::read(&path).is_ok_and(|b| AgentImage::new(b).is_ok()) {
+                    let path = path.strip_prefix(ws.path()).unwrap();
+                    files.push(path.display().to_string());
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// The path that the image `png(tag)` gets in the session of the tests.
+    fn path_of(tag: &str) -> String {
+        let image = AgentImage::new(png(tag)).unwrap();
+        let image = SessionImage::new("test-session-id", image);
+        image.path().to_owned()
+    }
+
+    /// The notes on screen, in order.
+    fn notes(app: &App) -> Vec<&str> {
+        app.transcript
+            .blocks()
+            .iter()
+            .filter_map(|block| match block {
+                Block::Raw(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A dropped file arrives as a paste of its path.
+    #[tokio::test]
+    async fn the_pasted_path_of_an_image_is_text_like_any_other() {
+        let eleven = "DIR/a.png\n".repeat(11);
+        for (paste_of, label) in [
+            ("DIR/a.png", None),
+            ("DIR/my shot.png", None),
+            ("'DIR/my shot.png'", None),
+            ("\"DIR/my shot.png\"", None),
+            ("DIR/my\\ shot.png", None),
+            ("  DIR/a.png \r\n", None),
+            ("DIR/a.png  DIR/b.png ", None),
+            ("DIR/a.png\r'DIR/my shot.png'", None),
+            ("DIR/retina.png", None),
+            (&eleven, Some("[Pasted text #1 +11 lines]")),
+        ] {
+            for in_workspace in [true, false] {
+                let (mut app, convo, ws) = mk_live_ws();
+                let elsewhere = tempfile::tempdir().unwrap();
+                let dir = if in_workspace { &ws } else { &elsewhere }.path();
+                for (name, image) in [
+                    ("a.png", png("a")),
+                    ("b.png", png("b")),
+                    ("my shot.png", png("shot")),
+                    ("retina.png", fixture::png_sized(3024, 1964)),
+                ] {
+                    std::fs::write(dir.join(name), image).unwrap();
+                }
+                let pasted = paste_of.replace("DIR", &dir.display().to_string());
+                let text = pasted.replace("\r\n", "\n").replace('\r', "\n");
+
+                typ(&mut app, "see ");
+                app.on_term_event(CtEvent::Paste(pasted));
+                assert_eq!(app.composer.text, format!("see {}", label.unwrap_or(&text)));
+                assert_eq!(image_chips(&mut app), [""; 0]);
+                assert_eq!(app.take_request(), None);
+                assert!(app.unsent_images.is_empty(), "an image is held");
+
+                app.on_term_event(k(KeyCode::Enter));
+                assert_eq!(received(&convo).await, format!("see {text}").trim());
+                assert_eq!(notes(&app), [""; 0]);
+                assert_eq!(written(&ws), [""; 0]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deleted_marker_sends_nothing_of_its_path_and_undo_brings_it_back() {
+        for undo in [false, true] {
+            let (mut app, convo, ws) = mk_live_ws();
+            typ(&mut app, "see ");
+            ctrl_v(&mut app, Ok(Some(png("a"))));
+            app.on_term_event(k(KeyCode::Backspace));
+            assert_eq!(app.composer.text, "see ");
+            if undo {
+                app.on_term_event(ctrl('z'));
+                assert_eq!(app.composer.text, "see [Image #1]");
+            }
+            app.on_term_event(k(KeyCode::Enter));
+            let (sent, files) = if undo {
+                (format!("see {}", path_of("a")), vec![path_of("a")])
+            } else {
+                ("see".to_owned(), vec![])
+            };
+            assert_eq!(received(&convo).await, sent);
+            assert_eq!(written(&ws), files);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_typed_marker_is_sent_as_typed() {
+        let (mut app, convo, ws) = mk_live_ws();
+        ctrl_v(&mut app, Ok(Some(png("a"))));
+        app.on_term_event(k(KeyCode::Backspace));
+        typ(&mut app, "[Image #1]");
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(received(&convo).await, "[Image #1]");
+        assert_eq!(written(&ws), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_clipboard_image_is_written_when_its_path_is_sent() {
+        let (mut app, convo, ws) = mk_live_ws();
+        typ(&mut app, "what is ");
+        ctrl_v(&mut app, Ok(Some(png("shot"))));
+        assert_eq!(app.composer.text, "what is [Image #1]");
+        assert_eq!(image_chips(&mut app), ["[Image #1]"]);
+        assert_eq!(written(&ws), [""; 0], "nothing is sent yet");
+
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(app.composer.is_empty());
+        let text = received(&convo).await;
+        let path = text.strip_prefix("what is ").unwrap();
+        let file = ws.path().join(path);
+        assert_eq!(std::fs::read(&file).unwrap(), png("shot"));
+        assert_eq!(written(&ws), [path]);
+        // The agent opens the file itself, in each mode that confines it.
+        for mode in [PermissionMode::WorkspaceWrite, PermissionMode::ReadOnly] {
+            assert!(policy_for(mode, ws.path(), true).check_read(&file));
+        }
+
+        transcript::remove_session_files(ws.path(), "test-session-id").unwrap();
+        assert_eq!(written(&ws), [""; 0], "it goes with its session");
+    }
+
+    #[tokio::test]
+    async fn a_clipboard_image_that_the_agent_cannot_open_is_noted() {
+        for (clipboard, why) in [
+            (
+                fixture::png_sized(3024, 1964),
+                "3024x1964 is too many pixels",
+            ),
+            // The start of a JPEG.
+            (
+                b"\xff\xd8\xff\xe0\0\x10JFIF\0".to_vec(),
+                "it is not a PNG image",
+            ),
+        ] {
+            let mut app = mk();
+            typ(&mut app, "look");
+            ctrl_v(&mut app, Ok(Some(clipboard)));
+            assert_eq!(app.composer.text, "look");
+            let note = format!("· The agent cannot open the image on the clipboard: {why}");
+            assert_eq!(notes(&app), [note]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clipboard_image_is_sent_while_a_turn_runs() {
+        let (mut app, convo, ws) = mk_live_ws();
+        app.op = Operation::Turn(TurnState::new("t".into()));
+        ctrl_v(&mut app, Ok(Some(png("a"))));
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(received(&convo).await, path_of("a"));
+        assert_eq!(written(&ws), [path_of("a")]);
+    }
+
+    /// Two paths in a row, or a path and a word, would read as one.
+    #[tokio::test]
+    async fn the_path_of_an_image_is_sent_apart_from_what_its_marker_touches() {
+        let (mut app, convo, _ws) = mk_live_ws();
+        ctrl_v(&mut app, Ok(Some(png("a"))));
+        typ(&mut app, "what");
+        ctrl_v(&mut app, Ok(Some(png("b"))));
+        ctrl_v(&mut app, Ok(Some(png("b"))));
+        typ(&mut app, "と ");
+        ctrl_v(&mut app, Ok(Some(png("c"))));
+        assert_eq!(
+            app.composer.text,
+            "[Image #1]what[Image #2][Image #3]と [Image #4]"
+        );
+        app.on_term_event(k(KeyCode::Enter));
+        let [a, b, c] = ["a", "b", "c"].map(path_of);
+        assert_eq!(received(&convo).await, format!("{a} what {b} {b} と {c}"));
+    }
+
+    #[tokio::test]
+    async fn the_same_picture_twice_is_one_file() {
+        let (mut app, convo, ws) = mk_live_ws();
+        ctrl_v(&mut app, Ok(Some(png("a"))));
+        ctrl_v(&mut app, Ok(Some(png("a"))));
+        ctrl_v(&mut app, Ok(Some(png("b"))));
+        assert_eq!(app.unsent_images.len(), 2, "held in memory once");
+        app.on_term_event(k(KeyCode::Enter));
+        let [a, b] = ["a", "b"].map(path_of);
+        assert_eq!(received(&convo).await, format!("{a} {a} {b}"));
+        let mut expected = [a, b];
+        expected.sort();
+        assert_eq!(written(&ws), expected);
+    }
+
+    #[tokio::test]
+    async fn a_clipboard_image_whose_marker_was_deleted_leaves_no_file() {
+        let (mut app, convo, ws) = mk_live_ws();
+        ctrl_v(&mut app, Ok(Some(png("gone"))));
+        app.on_term_event(k(KeyCode::Backspace));
+        ctrl_v(&mut app, Ok(Some(png("kept"))));
+        assert_eq!(app.composer.text, "[Image #2]");
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(received(&convo).await, path_of("kept"));
+        assert_eq!(written(&ws), [path_of("kept")]);
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cannot_be_saved_sends_nothing() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut app = mk_in(ws.path().to_path_buf());
+        typ(&mut app, "see ");
+        ctrl_v(&mut app, Ok(Some(png("a"))));
+        ctrl_v(&mut app, Ok(Some(png("b"))));
+        let blocker = ws.path().join(path_of("b"));
+        std::fs::create_dir_all(&blocker).unwrap();
+        app.on_term_event(k(KeyCode::Enter));
+
+        assert!(!app.is_busy());
+        assert_eq!(app.composer.text, "see [Image #1][Image #2]");
+        assert_eq!(image_chips(&mut app), ["[Image #1]", "[Image #2]"]);
+        assert!(matches!(
+            notes(&app)[..],
+            [note] if note.starts_with("· Message not sent, the pasted image could not be saved: ")
+        ));
+        assert!(app.history.entries().is_empty());
+        assert_eq!(written(&ws), [""; 0], "the first is gone again");
+
+        std::fs::remove_dir(&blocker).unwrap();
+        app.on_term_event(k(KeyCode::Enter));
+        assert!(app.is_busy() && app.composer.is_empty());
+        assert_eq!(written(&ws).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_middleware_command_takes_the_path() {
+        let (mut app, convo, ws) = mk_live_ws();
+        app.set_ext_cmds(vec![sakanacode_core::middleware::ExtCmd {
+            module_id: "@test/commands".to_string(),
+            name: "deploy".to_string(),
+            descriptions: std::collections::HashMap::new(),
+        }]);
+        typ(&mut app, "/deploy");
+        ctrl_v(&mut app, Ok(Some(png("a"))));
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(received(&convo).await, format!("/deploy {}", path_of("a")));
+        assert_eq!(written(&ws), [path_of("a")]);
+    }
+
+    /// Ctrl+G and `/edit` hand the draft over as plain text and take plain
+    /// text back. What it names is written when it is sent.
+    #[tokio::test]
+    async fn the_editor_works_on_the_path() {
+        for command in [false, true] {
+            let (mut app, convo, ws) = mk_live_ws();
+            if command {
+                typ(&mut app, "/edit ");
+            }
+            typ(&mut app, "see ");
+            ctrl_v(&mut app, Ok(Some(png("a"))));
+            app.on_term_event(if command {
+                k(KeyCode::Enter)
+            } else {
+                ctrl('g')
+            });
+            let draft = format!("see {}", path_of("a"));
+            assert_eq!(app.take_request(), Some(Request::Edit(draft.clone())));
+            assert_eq!(written(&ws), [""; 0]);
+
+            let edited = format!("{draft} please");
+            app.set_composer(edited.clone());
+            assert_eq!(app.composer.text, edited);
+            assert_eq!(image_chips(&mut app), [""; 0]);
+            app.on_term_event(k(KeyCode::Enter));
+            assert_eq!(received(&convo).await, edited);
+            assert_eq!(written(&ws), [path_of("a")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_that_the_editor_took_out_leaves_no_file_until_undo() {
+        for undo in [false, true] {
+            let (mut app, convo, ws) = mk_live_ws();
+            typ(&mut app, "see ");
+            ctrl_v(&mut app, Ok(Some(png("a"))));
+            app.set_composer("no image".to_owned());
+            if undo {
+                app.on_term_event(ctrl('z'));
+                assert_eq!(image_chips(&mut app), ["[Image #1]"]);
+            }
+            app.on_term_event(k(KeyCode::Enter));
+            let (sent, files) = if undo {
+                (format!("see {}", path_of("a")), vec![path_of("a")])
+            } else {
+                ("no image".to_owned(), vec![])
+            };
+            assert_eq!(received(&convo).await, sent);
+            assert_eq!(written(&ws), files);
+        }
+    }
+
+    #[tokio::test]
+    async fn up_brings_a_sent_prompt_back_with_the_path_as_text() {
+        let (mut app, convo, ws) = mk_live_ws();
+        typ(&mut app, "see ");
+        ctrl_v(&mut app, Ok(Some(png("a"))));
+        app.on_term_event(k(KeyCode::Enter));
+        let sent = format!("see {}", path_of("a"));
+        assert_eq!(received(&convo).await, sent);
+        app.on_term_event(k(KeyCode::Esc));
+        app.op = Operation::Idle(None);
+
+        app.on_term_event(k(KeyCode::Up));
+        assert_eq!(app.composer.text, sent);
+        assert_eq!(image_chips(&mut app), [""; 0]);
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(received_nth(&convo, 1).await, sent);
+        assert_eq!(written(&ws), [path_of("a")]);
+    }
+
+    /// A respawn can put the app on another session while a draft waits.
+    #[tokio::test]
+    async fn an_image_is_written_where_its_marker_says_after_the_session_changed() {
+        let (mut app, convo, ws) = mk_live_ws();
+        ctrl_v(&mut app, Ok(Some(png("a"))));
+        app.set_session_id("next-session-id".to_owned());
+        app.on_term_event(k(KeyCode::Enter));
+        assert_eq!(received(&convo).await, path_of("a"));
+        assert_eq!(written(&ws), [path_of("a")]);
+    }
+
+    /// What asks for the image on the clipboard: Ctrl+V, and the terminal's
+    /// own paste key, which arrives as Super+V or as an empty paste.
+    fn triggers() -> [CtEvent; 3] {
+        [
+            ctrl('v'),
+            kmod(KeyCode::Char('v'), KeyModifiers::SUPER),
+            CtEvent::Paste(String::new()),
+        ]
+    }
+
+    #[tokio::test]
+    async fn each_trigger_puts_the_clipboard_image_into_the_draft_and_types_nothing() {
+        for trigger in triggers() {
+            let (mut app, convo, ws) = mk_live_ws();
+            typ(&mut app, "see ");
+            read_clipboard(&mut app, trigger, Ok(Some(png("a"))));
+            assert_eq!(app.composer.text, "see [Image #1]");
+            app.on_term_event(k(KeyCode::Enter));
+            assert_eq!(received(&convo).await, format!("see {}", path_of("a")));
+            assert_eq!(written(&ws), [path_of("a")]);
+        }
+    }
+
+    /// The user who pressed the terminal's paste key did not ask for an image.
+    /// A failed read is always told.
+    #[tokio::test]
+    async fn only_ctrl_v_notes_that_the_clipboard_holds_no_image() {
+        let none = "· No image on the clipboard";
+        for (trigger, on_none) in triggers().into_iter().zip([&[none][..], &[], &[]]) {
+            for op in [
+                Operation::Idle(None),
+                Operation::Turn(TurnState::new("t".into())),
+            ] {
+                let mut app = mk();
+                app.op = op;
+                typ(&mut app, "look");
+                read_clipboard(&mut app, trigger.clone(), Ok(None));
+                assert_eq!(notes(&app), on_none, "{trigger:?}");
+                read_clipboard(&mut app, trigger.clone(), Err("no display".to_owned()));
+                assert_eq!(notes(&app), [on_none, &["· no display"]].concat());
+                assert_eq!(app.composer.text, "look");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_after_an_empty_paste_keeps_what_was_typed_before_it() {
+        for (clipboard, steps) in [
+            (None, &["abcdef", "abc", ""][..]),
+            (
+                Some(png("a")),
+                &["abc[Image #1]def", "abc[Image #1]", "abc", ""],
+            ),
+        ] {
+            let mut app = mk();
+            typ(&mut app, "abc");
+            read_clipboard(&mut app, CtEvent::Paste(String::new()), Ok(clipboard));
+            typ(&mut app, "def");
+            for shown in steps {
+                assert_eq!(app.composer.text, *shown);
+                app.on_term_event(ctrl('z'));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_clipboard_is_asked_for_in_the_composer_only() {
+        let mut app = mk();
+        // Windows reports AltGr+V as Ctrl+Alt+V. A paste of whitespace is one
+        // of text.
+        for event in [
+            kmod(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            kmod(KeyCode::Char('v'), KeyModifiers::ALT | KeyModifiers::SUPER),
+            k(KeyCode::Char('v')),
+            CtEvent::Paste("text".to_owned()),
+            CtEvent::Paste(" ".to_owned()),
+            CtEvent::Paste("\r\n".to_owned()),
+        ] {
+            app.on_term_event(event.clone());
+            assert_eq!(app.take_request(), None, "{event:?}");
+        }
+
+        for event in triggers() {
+            app.composer.reset();
+            app.on_term_event(ctrl('r'));
+            assert!(app.history_search.is_some());
+            app.on_term_event(event.clone());
+            app.on_term_event(k(KeyCode::Esc));
+
+            app.on_term_event(ctrl('o'));
+            assert!(app.tool_view_open());
+            app.on_term_event(event.clone());
+            app.on_term_event(k(KeyCode::Esc));
+
+            typ(&mut app, "/help");
+            app.on_term_event(k(KeyCode::Enter));
+            assert!(app.modal.is_some());
+            app.on_term_event(event.clone());
+            app.on_term_event(k(KeyCode::Esc));
+            assert_eq!(app.take_request(), None, "{event:?}");
+
+            app.on_term_event(event.clone());
+            let asked = matches!(app.take_request(), Some(Request::PasteImage { .. }));
+            assert!(asked, "{event:?}");
+            assert!(app.composer.is_empty(), "{event:?}");
+        }
     }
 
     /// The first Esc only arms and says so above the composer; the second

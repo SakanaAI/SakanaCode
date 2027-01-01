@@ -453,6 +453,16 @@ mod tests {
         assert!(rows[cursor.y as usize].starts_with("› word00"));
     }
 
+    /// The words of a marker typed by hand are text like any other.
+    #[tokio::test]
+    async fn an_image_marker_paints_as_a_chip() {
+        let mut app = mk();
+        typ(&mut app, "[Image #7] ");
+        ctrl_v(&mut app, Ok(Some(png("chip"))));
+        assert_eq!(app.composer.text, "[Image #7] [Image #1]");
+        assert_eq!(image_chips(&mut app), ["[Image #1]"]);
+    }
+
     /// A narrow terminal shortens the composer hint and the status line a
     /// part at a time; neither is ever cut at the edge.
     #[tokio::test]

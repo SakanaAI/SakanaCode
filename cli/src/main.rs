@@ -19,6 +19,7 @@
 //!                        imported exactly like the GUI's engine selector.
 
 mod acp;
+mod agent_image;
 mod cli;
 mod doctor;
 mod headless;
@@ -29,6 +30,7 @@ mod module;
 mod pragma;
 mod prefs;
 mod promotion_credit;
+mod session_images;
 mod sessions;
 mod spawn;
 mod textutils;

@@ -230,6 +230,7 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("ctrl+a / ctrl+e", "Jump to the start / end of the line"),
     ("alt+left / right", "Move by word"),
     ("ctrl+z", "Undo the last edit"),
+    ("ctrl+v", "Paste the image on the clipboard (macOS, Linux)"),
     ("ctrl+g", "Edit the prompt in $VISUAL or $EDITOR"),
     ("ctrl+o", "Show every tool call in full"),
     ("esc", "Stop the response; twice to clear what you typed"),

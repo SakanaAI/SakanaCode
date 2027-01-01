@@ -158,8 +158,20 @@ const PASTE_TAIL: Duration = Duration::from_millis(150);
 /// typing and IME commits stay below this and pass through as keys.
 const MIN_KEYS: usize = 16;
 
+/// Whether `key` is the terminal's own paste key, Cmd+V on macOS.
+pub(super) fn is_terminal_paste_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('v')
+        && key.modifiers.contains(KeyModifiers::SUPER)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 /// The text a key press types, when it is one a paste could have produced.
 fn text_key(ev: &CtEvent) -> Option<char> {
+    if matches!(ev, CtEvent::Key(key) if is_terminal_paste_key(key)) {
+        return None;
+    }
     let CtEvent::Key(KeyEvent {
         code,
         modifiers,
@@ -301,5 +313,26 @@ mod tests {
         let ctrl_c = CtEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(text_key(&ctrl_c), None);
         assert_eq!(regroup_fresh(vec![ctrl_c.clone()]), [ctrl_c]);
+    }
+
+    /// The paste key asks for the clipboard, so it must reach the app as a
+    /// key, also right behind a paste.
+    #[test]
+    fn of_the_super_chords_only_the_paste_key_is_no_text() {
+        let chord = |c| CtEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SUPER));
+        for continues in [false, true] {
+            let burst = [typed("one\ntwo"), vec![chord('v')]].concat();
+            assert_eq!(
+                regroup(burst, continues),
+                [CtEvent::Paste("one\ntwo".into()), chord('v')]
+            );
+            assert_eq!(regroup(vec![chord('v')], continues), [chord('v')]);
+
+            let burst = [typed("one\ntwo"), vec![chord('c')]].concat();
+            assert_eq!(
+                regroup(burst, continues),
+                [CtEvent::Paste("one\ntwoc".into())]
+            );
+        }
     }
 }

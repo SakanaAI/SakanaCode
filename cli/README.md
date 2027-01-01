@@ -33,6 +33,36 @@ sakana module build guard/manifest.toml
 Running `sakana` (or `sakana resume`) opens the interactive terminal UI in the
 current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 
+### Images
+
+`Ctrl+V` pastes the image on the clipboard, such as a screenshot. The composer
+shows `[Image #1]` for it. Delete the marker to leave the image out.
+
+The marker is only for an image on the clipboard. A path that you paste stays
+text, also when it is the path of an image. So does the path that the terminal
+pastes when you drop a file on it.
+
+When you send the message, the CLI writes the image to
+`.sakana/sessions/<session id>.images/` in the workspace. The model receives the
+path of that file as text, not the image, and the agent opens the file with its
+`read_image` tool. A space goes between the path and text that touches the
+marker. If the image breaks a limit of the tool, for example because it has too
+many pixels, no marker shows and a note says why.
+
+The file stays there as long as the session that you pasted the image in. A
+draft that you send in another session, and a prompt that you bring back in a
+later one with `Up`, name the file of that first session. A fork gets its own
+copies.
+
+The terminal's own paste key, such as `Cmd+V`, also reads an image on the
+clipboard when the terminal passes the key on or sends an empty paste. If
+nothing happens, press `Ctrl+V`.
+
+Reading the clipboard works on macOS and Linux only for now. On Linux it needs
+`wl-paste` (from wl-clipboard, for Wayland) or `xclip` (for X11), and the image
+has to be on the clipboard as a PNG. A read that takes longer than 5 seconds is
+given up.
+
 ### Slash commands
 
 Type `/` in the composer to open the command palette (`Up`/`Down` to select,
@@ -66,6 +96,7 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Up` / `Down` | Move across lines in a multi-line draft, or recall previous / next prompt at the top/bottom edge |
 | `Ctrl+R` | Search earlier prompts for the text you type (`Ctrl+R` again for an older match, `Enter` to edit it in the composer, `Esc` to go back to your draft) |
 | `Shift+Tab` | Switch permission mode between `workspace-write` and `read-only` (from `full-access`, back to `workspace-write`) |
+| `Ctrl+V` | Paste the image on the clipboard as `[Image #1]` (macOS and Linux only for now) |
 | `Ctrl+G` | Edit the current prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+O` | Open the tool call view: every tool call this session, the selected one with its full command and output (`Esc` returns to the chat; the turn keeps running) |
 | `Ctrl+Z` | Undo the last composer edit |

@@ -39,6 +39,7 @@ use super::fish;
 use super::session_picker;
 use super::status::Status;
 use crate::cli::PermissionMode;
+use crate::session_images::SessionImage;
 use crate::spawn::ClientSettings;
 use chrome::cwd_label;
 use composer::Composer;
@@ -72,6 +73,9 @@ pub enum Request {
     Fork,
     /// Suspend the TUI and open `$VISUAL` / `$EDITOR` on this draft.
     Edit(String),
+    /// Read the image on the system clipboard for the draft. A `quiet` read
+    /// that finds none says nothing.
+    PasteImage { quiet: bool },
     /// Fetch the quota for the `/usage` panel.
     Usage,
 }
@@ -150,6 +154,10 @@ pub struct App {
     // ── input ──
     /// The composer buffer and cursor (see [`composer::Composer`]).
     composer: Composer,
+    /// The clipboard images pasted since the last message. A message that names
+    /// the path of one has its file written first, also when the path came back
+    /// from the external editor as plain text.
+    unsent_images: Vec<SessionImage>,
     /// First composer row on screen, once the text outgrows the visible rows.
     composer_top: usize,
     /// This workspace's past prompts and the `Up`/`Down` walk through them.
@@ -235,6 +243,7 @@ impl App {
             swim: fish::Swim::default(),
             last_width: 80,
             composer: Composer::new(),
+            unsent_images: Vec::new(),
             composer_top: 0,
             should_quit: false,
             exit_armed: false,
@@ -297,6 +306,11 @@ impl App {
     /// The live permission mode (read by `tui::run` on a restart).
     pub fn mode(&self) -> PermissionMode {
         self.mode
+    }
+
+    /// Whether a request waits for [`Self::take_request`].
+    pub fn has_request(&self) -> bool {
+        self.request.is_some()
     }
 
     /// What the app asked `tui::run` to do since the last call, if anything.
@@ -526,6 +540,7 @@ pub(crate) mod test_support {
 
     pub(crate) use super::Request;
     use super::*;
+    pub(crate) use crate::agent_image::fixture::png;
     use crossterm::event::{Event as CtEvent, KeyCode, KeyEvent, KeyModifiers};
     use sakanacode_core::agent::{AgentState, UiKind};
     use sakanacode_core::policy::Policy;
@@ -579,6 +594,11 @@ pub(crate) mod test_support {
     /// [`mk`] over a chosen workspace — what the `/resume` tests need, since
     /// the picker lists the transcripts under the app's own cwd.
     pub(crate) fn mk_in(cwd: PathBuf) -> App {
+        mk_live(cwd).0
+    }
+
+    /// [`mk_in`] with its conversation, which keeps the session alive.
+    pub(crate) fn mk_live(cwd: PathBuf) -> (App, Conversation) {
         let client =
             sakanacode_core::client::LlmClient::new_http("http://127.0.0.1:1", "test-key", "fugu");
         let agent_state = AgentState::default_with_client(client)
@@ -586,7 +606,7 @@ pub(crate) mod test_support {
             .with_cwd(&cwd)
             .with_policy(Policy::full_access());
         let convo = Conversation::spawn_unchecked(agent_state);
-        App::new(
+        let app = App::new(
             convo.submitter(),
             cwd,
             PermissionMode::WorkspaceWrite,
@@ -599,7 +619,8 @@ pub(crate) mod test_support {
                 web_search: true,
             },
             Arc::new(SessionStore::in_memory()),
-        )
+        );
+        (app, convo)
     }
 
     pub(crate) fn ev(id: &str, msg: EventMsg) -> Event {
@@ -623,6 +644,47 @@ pub(crate) mod test_support {
         for c in s.chars() {
             app.on_term_event(k(KeyCode::Char(c)));
         }
+    }
+    /// Send the event `trigger` and answer the read of the clipboard it asks
+    /// for with `clipboard`, the way `tui::run` does.
+    pub(crate) fn read_clipboard(
+        app: &mut App,
+        trigger: CtEvent,
+        clipboard: Result<Option<Vec<u8>>, String>,
+    ) {
+        app.on_term_event(trigger);
+        let Some(Request::PasteImage { quiet }) = app.take_request() else {
+            panic!("the clipboard was not asked for");
+        };
+        app.paste_image(clipboard, quiet);
+    }
+    /// [`read_clipboard`] with Ctrl+V.
+    pub(crate) fn ctrl_v(app: &mut App, clipboard: Result<Option<Vec<u8>>, String>) {
+        read_clipboard(app, ctrl('v'), clipboard);
+    }
+    /// The image markers on screen that are painted as chips, in order.
+    pub(crate) fn image_chips(app: &mut App) -> Vec<String> {
+        let area = ratatui::layout::Rect::new(0, 0, 80, app.tail_height(80, u16::MAX));
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        app.render_tail_into(&mut buf);
+        let muted = crate::tui::theme::muted();
+        let muted: String = buf
+            .content()
+            .iter()
+            .map(|cell| {
+                if cell.fg == muted {
+                    cell.symbol()
+                } else {
+                    "\n"
+                }
+            })
+            .collect();
+        muted
+            .lines()
+            .flat_map(|run| run.split_inclusive(']'))
+            .filter(|run| run.starts_with("[Image #"))
+            .map(str::to_owned)
+            .collect()
     }
     /// The in-flight submission id — tests outside the `app` module need it
     /// to address terminal events at the real turn.

@@ -94,10 +94,12 @@ impl App {
                 self.composer
                     .paste(&s.replace("\r\n", "\n").replace('\r', "\n"));
                 self.palette_selected = 0;
+                self.mention_typed();
             }
             CtEvent::Resize(_, _) => {} // re-render falls out of the next draw
             _ => {}
         }
+        self.settle_mentions();
     }
 
     fn on_key(&mut self, key: KeyEvent) {
@@ -140,6 +142,12 @@ impl App {
         // Editing chords first; what is left below is the app's own keys.
         if let Some(edit) = Edit::from_key(&key) {
             self.edit(edit);
+            self.exit_armed = false;
+            return;
+        }
+
+        // An open path list takes its few keys from the draft and the turn.
+        if self.on_mention_key(&key) {
             self.exit_armed = false;
             return;
         }
@@ -244,11 +252,13 @@ impl App {
     }
 
     /// Apply an edit to the composer. One that changes the text restarts the
-    /// palette selection: the match set may have changed.
+    /// palette selection, since the match set may have changed, and
+    /// recomputes the `@` path list.
     fn edit(&mut self, edit: Edit) {
         self.composer.apply(edit);
         if !edit.is_motion() {
             self.palette_selected = 0;
+            self.mention_typed();
         }
     }
 
@@ -344,6 +354,7 @@ impl App {
     pub fn set_composer(&mut self, text: String) {
         self.composer.set(text);
         self.palette_selected = 0;
+        self.settle_mentions();
     }
 
     /// Ctrl+G: `/edit` seeded with the draft, refused mid-turn the same way.

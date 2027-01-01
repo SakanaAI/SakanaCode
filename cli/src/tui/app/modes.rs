@@ -36,6 +36,8 @@ impl App {
             return;
         }
         self.mode = mode;
+        // The rows on screen passed the other mode's policy.
+        self.refresh_mentions();
         self.request = Some(Request::Restart);
         self.commit(Block::Raw(format!(
             "{} Permission mode → {}",

@@ -1,0 +1,14 @@
+[package]
+name = "persona-memory-manage"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Manage the Markdown profiles read by the persona-memory middleware."
+publish = false
+
+[[bin]]
+name = "persona-memory-manage"
+path = "src/main.rs"
+
+[profile.release]
+strip = true

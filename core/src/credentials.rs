@@ -88,7 +88,7 @@ fn validate(what: &str, part: &str, allow_separator: bool) -> Result<()> {
 // ---- The system (sakana) API key ---------------------------------------
 // One well-known tenant of the vault: namespace `system`, key `api_key`.
 
-const SYSTEM_NAMESPACE: &str = "system";
+pub(crate) const SYSTEM_NAMESPACE: &str = "system";
 const SYSTEM_KEY: &str = "api_key";
 
 /// API key saved by a previous `sakana login`.

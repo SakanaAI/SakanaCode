@@ -12,7 +12,7 @@ use super::super::toolcard::{self, CardStatus, CardView, Detail};
 use super::super::{banner, edits, fish, markdown, theme, ui, working};
 use super::op::{Operation, TurnState};
 use super::verbosity::Verbosity;
-use super::App;
+use super::{slash, App};
 use crate::textutils::{clip_text, one_line};
 use crate::tool_summary::{lead_field, summarize_args};
 
@@ -24,6 +24,9 @@ pub enum Block {
     Banner,
     /// The user's submitted prompt.
     User(String),
+    /// A prompt submitted as a registered middleware command (`/name args`):
+    /// a user prompt in every way, painted with its `/name` marked.
+    Command(String),
     /// The assistant's reply.
     Assistant(String),
     /// A completed tool call, rendered as a compact activity row: header
@@ -64,6 +67,18 @@ pub enum Block {
     Stopped(String),
 }
 
+impl Block {
+    /// The block for a submitted prompt, `is_cmd` when it was sent as a
+    /// registered middleware command.
+    pub(super) fn prompt(text: String, is_cmd: bool) -> Self {
+        if is_cmd {
+            Self::Command(text)
+        } else {
+            Self::User(text)
+        }
+    }
+}
+
 /// A session id shortened to the part that actually tells sessions apart.
 ///
 /// Ids are `<epoch millis>-<random>`, so every session started in the same
@@ -99,26 +114,36 @@ fn render_block(
                 recent,
             ));
         }
-        Block::User(text) => {
+        Block::User(text) | Block::Command(text) => {
             // Every user line carries the brand gutter bar, so the user's
             // own words are findable at a glance. WRAP, never clip: painted
             // rows become immutable scrollback, so a clipped long prompt is
             // content lost forever.
             let wrap_w = (width as usize).saturating_sub(2).max(1);
-            for l in text.split('\n') {
-                for row in markdown::wrap_plain(&ui::printable(l), wrap_w) {
-                    out.push(Line::from(vec![
-                        Span::styled(
-                            format!("{} ", theme::glyph::GUTTER),
-                            Style::default().fg(theme::brand_soft()),
-                        ),
-                        Span::styled(
-                            row,
-                            Style::default()
-                                .fg(theme::ink())
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
+            let ink = Style::default()
+                .fg(theme::ink())
+                .add_modifier(Modifier::BOLD);
+            for (i, l) in text.split('\n').enumerate() {
+                let line = ui::printable(l);
+                // A narrow terminal wraps the command's name over rows.
+                let mut name_bytes_left = match block {
+                    Block::Command(_) if i == 0 => {
+                        slash::name_range(&line).map_or(0, |name| name.end)
+                    }
+                    _ => 0,
+                };
+                for row in markdown::wrap_plain(&line, wrap_w) {
+                    let (lead, rest) = row.split_at(name_bytes_left.min(row.len()));
+                    name_bytes_left -= lead.len();
+                    let mut spans = vec![Span::styled(
+                        format!("{} ", theme::glyph::GUTTER),
+                        Style::default().fg(theme::brand_soft()),
+                    )];
+                    if !lead.is_empty() {
+                        spans.push(Span::styled(lead.to_owned(), ink.fg(theme::skill())));
+                    }
+                    spans.push(Span::styled(rest.to_owned(), ink));
+                    out.push(Line::from(spans));
                 }
             }
         }
@@ -1018,6 +1043,7 @@ mod tests {
     use super::super::op::{Operation, TurnState};
     use super::super::test_support::*;
     use super::*;
+    use ratatui::style::Color;
     use sakanacode_core::protocol::EventMsg;
 
     #[test]
@@ -1214,6 +1240,32 @@ mod tests {
         assert_eq!(row_name("read_skill"), "Read skill");
     }
 
+    /// A skill read names its skill in the skill color, running and done. A
+    /// failed one stays plain: the id may be no skill at all.
+    #[tokio::test]
+    async fn a_skill_read_names_its_skill() {
+        let mut app = mk_turn(Verbosity::Normal);
+        let row = |lines: &[Line]| flat(lines).into_iter().find(|r| r.contains("Read skill"));
+
+        let skill = serde_json::json!({ "id": "poteto-mode" });
+        begin(&mut app, "c1", "read_skill", skill);
+        let running = app.live_lines_capped(80, usize::MAX);
+        assert_eq!(row(&running).unwrap(), "○ Read skill  poteto-mode");
+        assert_eq!(in_skill_color(&running), ["  poteto-mode"]);
+
+        end(&mut app, "c1", "", 0);
+        let done = app.take_unflushed_lines(80);
+        assert_eq!(row(&done).unwrap(), "● Read skill  poteto-mode  <0.1s");
+        assert_eq!(in_skill_color(&done), ["  poteto-mode"]);
+
+        let unknown = serde_json::json!({ "skill_id": "nope" });
+        begin(&mut app, "c2", "read_skill", unknown);
+        end(&mut app, "c2", "", 1);
+        let failed = app.take_unflushed_lines(80);
+        assert_eq!(row(&failed).unwrap(), "● Read skill  failed  nope  <0.1s");
+        assert!(in_skill_color(&failed).is_empty());
+    }
+
     // ── block cache ──
 
     /// Flatten rendered lines to plain text for comparison.
@@ -1368,6 +1420,76 @@ mod tests {
         assert_eq!(user_lines.len(), 2, "both lines carry the bar");
         assert!(user_lines[0].starts_with("▌ first"));
         assert!(user_lines[1].starts_with("▌ second"));
+    }
+
+    /// The prompt rows of `lines` as `(text, color, bold)` spans, without
+    /// the gutter bar.
+    fn prompt_rows(lines: &[Line]) -> Vec<Vec<(String, Option<Color>, bool)>> {
+        lines
+            .iter()
+            .filter(|line| line.spans.first().is_some_and(|s| s.content == "▌ "))
+            .map(|line| {
+                line.spans[1..]
+                    .iter()
+                    .filter(|span| !span.content.is_empty())
+                    .map(|span| {
+                        let bold = span.style.add_modifier.contains(Modifier::BOLD);
+                        (span.content.to_string(), span.style.fg, bold)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A prompt sent as a registered command keeps its name marked in the
+    /// transcript, as bold as the rest of the line. The name stays marked
+    /// after the session's commands change, on a resize replay too.
+    #[tokio::test]
+    async fn a_submitted_command_marks_its_name() {
+        let mut app = mk();
+        app.set_ext_cmds(vec![middleware_command("deploy")]);
+        typ(&mut app, "/deploy now");
+        app.on_term_event(k(crossterm::event::KeyCode::Enter));
+        let (ink, skill) = (Some(theme::ink()), Some(theme::skill()));
+        let marked = vec![vec![
+            ("/deploy".to_string(), skill, true),
+            (" now".to_string(), ink, true),
+        ]];
+        assert_eq!(prompt_rows(&app.take_unflushed_lines(80)), marked);
+        app.set_ext_cmds(Vec::new());
+        assert_eq!(prompt_rows(&app.recent_committed_lines(80, 100)), marked);
+
+        for text in ["/model fugu", "/nope now", "run /deploy"] {
+            app.commit(Block::User(text.into()));
+            assert_eq!(
+                prompt_rows(&app.take_unflushed_lines(80)),
+                [[(text.to_string(), ink, true)]]
+            );
+        }
+    }
+
+    /// A name longer than a row is marked on every row it wraps over, and
+    /// nothing after it is: not the arguments, not a later line that begins
+    /// with the same name.
+    #[tokio::test]
+    async fn a_wrapped_command_marks_its_name_on_every_row() {
+        let mut app = mk();
+        app.commit(Block::Command(
+            "/poteto-mode 日本語 fix it\n/poteto-mode".into(),
+        ));
+        let (ink, skill) = (Some(theme::ink()), Some(theme::skill()));
+        let run = |text: &str, fg| (text.to_string(), fg, true);
+        assert_eq!(
+            prompt_rows(&app.take_unflushed_lines(10)),
+            [
+                vec![run("/poteto-", skill)],
+                vec![run("mode", skill), run(" 日", ink)],
+                vec![run("本語 fix", ink)],
+                vec![run(" it", ink)],
+                vec![run("/poteto-", ink)],
+                vec![run("mode", ink)],
+            ]
+        );
     }
 
     fn read(path: &str, output: &str, seq: usize) -> Block {

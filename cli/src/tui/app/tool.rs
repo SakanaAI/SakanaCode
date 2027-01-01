@@ -75,7 +75,7 @@ pub(super) fn tool_items<'a>(transcript: &'a Transcript, op: &'a Operation) -> V
     let mut items = Vec::new();
     for (block, started) in transcript.blocks_by_start() {
         match block {
-            Block::User(text) => items.push((started, Item::Prompt(text))),
+            Block::User(text) | Block::Command(text) => items.push((started, Item::Prompt(text))),
             Block::Tool {
                 tool,
                 args,

@@ -5,9 +5,10 @@ use serde_json::Value;
 
 use crate::textutils::one_line_clip;
 
-/// The input of a sub-agent tool call: the agent's name and the first line
-/// of its task, or the agents a wait is for.
-fn sub_agent_summary(tool: &str, args: &str) -> Option<String> {
+/// The input of a tool call that names an agent or a skill: the agent's name
+/// and the first line of its task, the agents a wait is for, or the skill's
+/// id.
+fn named_summary(tool: &str, args: &str) -> Option<String> {
     let args: Value = serde_json::from_str(args).ok()?;
     match tool {
         "spawn_sub_agent" | "run_sub_agent" => {
@@ -28,15 +29,20 @@ fn sub_agent_summary(tool: &str, args: &str) -> Option<String> {
                 .collect();
             Some(ids.join(", "))
         }
+        // The skills module takes either spelling from the model.
+        "read_skill" => {
+            let id = args.get("id").or_else(|| args.get("skill_id"))?;
+            Some(id.as_str()?.to_owned())
+        }
         _ => None,
     }
 }
 
-/// A tool's input as one line: what a sub-agent call names, else the first
-/// common field a JSON call carries (see [`lead_field`]), else the raw
+/// A tool's input as one line: the agent or skill the call names, else the
+/// first common field a JSON call carries (see [`lead_field`]), else the raw
 /// arguments.
 pub(crate) fn summarize_args(tool: &str, args: &str) -> String {
-    let lead = sub_agent_summary(tool, args).or_else(|| {
+    let lead = named_summary(tool, args).or_else(|| {
         let fields = serde_json::from_str::<Value>(args).ok()?;
         lead_field(fields.as_object()?).map(|(_, value)| value.to_owned())
     });
@@ -99,5 +105,14 @@ mod tests {
         );
         // Arguments that do not parse fall back to the plain summary.
         assert_eq!(summarize_args("spawn_sub_agent", "not json"), "not json");
+    }
+
+    /// A skill read reads as the skill it asks for, under either name the
+    /// id goes by.
+    #[test]
+    fn a_skill_read_names_its_skill() {
+        for args in [r#"{"id":"deploy"}"#, r#"{"skill_id":"deploy"}"#] {
+            assert_eq!(summarize_args("read_skill", args), "deploy");
+        }
     }
 }

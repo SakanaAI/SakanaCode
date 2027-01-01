@@ -23,7 +23,7 @@ use crate::constants::path::{
     RELOCATIONS_SUBDIR, RELOCATION_LOCKS_SUBDIR, SESSION_STORE_DB_FILE as DB_FILE,
 };
 use crate::constants::session_store::{BUSY_TIMEOUT, NAME_SIDECAR};
-use crate::ioutils::write_atomic;
+use crate::ioutils::{try_lock_advisory, write_atomic};
 use crate::pathutils::{copy_tree, flush_dir, prune_tree_if_empty, remove_tree, same_tree};
 use crate::transcript::{self, list_session_files, Record};
 
@@ -631,21 +631,12 @@ fn normalize_relocation_destination(source: &Path, destination: &Path) -> Result
 
 fn lock_source_transcript(workspace: &Path, id: &str) -> Result<(bool, Option<File>)> {
     let path = transcript::session_file_path(workspace, id);
-    // On windows the file being locked cannot be copied. Here, we give up
-    // consistency on windows, but still report whether the transcript exists.
-    if cfg!(windows) {
-        return match fs::metadata(path) {
-            Ok(metadata) => Ok((metadata.is_file(), None)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((false, None)),
-            Err(error) => Err(error.into()),
-        };
-    }
     let lock = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(lock) => lock,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
         Err(error) => return Err(error.into()),
     };
-    lock.try_lock().context("session is in use")?;
+    try_lock_advisory(&lock).context("session is in use")?;
     Ok((true, Some(lock)))
 }
 
@@ -1231,9 +1222,8 @@ mod tests {
         assert!(transcript::relocation_metadata_path(&destination, RELOCATION_ID).exists());
     }
 
-    #[cfg(windows)]
     #[test]
-    fn recovery_finishes_ready_relocation_without_locking_source() {
+    fn recovery_finishes_ready_relocation() {
         let root = tempfile::tempdir().unwrap();
         let (store, source) = relocation_fixture(root.path());
         let destination = root.path().join("destination");

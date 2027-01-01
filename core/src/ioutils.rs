@@ -1,12 +1,18 @@
 //! I/O helpers shared by file and process-output code.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, Write as _};
 use std::path::Path;
 
 use anyhow::Context as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio_util::sync::CancellationToken;
+
+/// The byte of a file that [`try_lock_advisory`] locks on Windows.
+///
+/// Every version must lock the same byte, or two of them could hold one file.
+#[cfg(windows)]
+const FAR_LOCK_OFFSET: u64 = u64::MAX - 1;
 
 /// Atomically replace the file at `path` with `contents`.
 ///
@@ -74,6 +80,64 @@ fn write_atomic_with(path: &Path, contents: &[u8], private: bool) -> io::Result<
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// Try to take an exclusive advisory lock on `file`, without waiting.
+///
+/// Only other callers of this function are kept out: the file stays readable
+/// and writable through any handle. The lock ends when `file` is closed. On
+/// Windows, `file` must be open for reading or for non-append writing.
+///
+/// # Errors
+///
+/// [`TryLockError::WouldBlock`] when another handle, in this or another
+/// process, holds the lock; [`TryLockError::Error`] when the file cannot be
+/// locked.
+pub fn try_lock_advisory(file: &File) -> Result<(), TryLockError> {
+    #[cfg(not(windows))]
+    return file.try_lock();
+    #[cfg(windows)]
+    return try_lock_far_byte(file);
+}
+
+/// Lock the one byte at [`FAR_LOCK_OFFSET`].
+#[cfg(windows)]
+fn try_lock_far_byte(file: &File) -> Result<(), TryLockError> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    // Windows refuses other handles any read or write of a locked range, so
+    // `File::try_lock`, which locks the whole file, would hide the contents.
+    // Windows allows a lock past the end of the file, where no data is.
+    let mut overlapped = OVERLAPPED::default();
+    overlapped.Anonymous.Anonymous.Offset = FAR_LOCK_OFFSET as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (FAR_LOCK_OFFSET >> 32) as u32;
+    // SAFETY: the handle is open while `file` is borrowed, and `overlapped`
+    // outlives the call, which does not wait.
+    let locked = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if locked != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        Err(TryLockError::WouldBlock)
+    } else {
+        Err(TryLockError::Error(error))
+    }
 }
 
 /// Process output captured up to a byte cap.
@@ -276,6 +340,37 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn an_advisory_lock_keeps_out_lockers_but_not_readers_or_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let open = || {
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap()
+        };
+        let mut held = open();
+        try_lock_advisory(&held).unwrap();
+        let mut other = open();
+        assert!(matches!(
+            try_lock_advisory(&other),
+            Err(TryLockError::WouldBlock)
+        ));
+
+        held.write_all(b"one\n").unwrap();
+        other.write_all(b"two\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo\n");
+        let copy = dir.path().join("copy");
+        std::fs::copy(&path, &copy).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"one\ntwo\n");
+
+        drop(held);
+        try_lock_advisory(&other).unwrap();
     }
 
     #[tokio::test]

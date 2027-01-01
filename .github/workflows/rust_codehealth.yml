@@ -345,6 +345,8 @@ jobs:
         cargo clippy --manifest-path cli/Cargo.toml --tests -- -D warnings
     - name: Run the Windows sandbox tests
       run: cargo test --manifest-path core/Cargo.toml --lib -- sandbox::windows tools::builtins::powershell
+    - name: Run the session lock tests
+      run: cargo test --manifest-path core/Cargo.toml --lib -- advisory_lock held_ relocation
     - name: Check that MXC cannot report usage
       run: |
         set -euo pipefail

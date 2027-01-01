@@ -54,6 +54,15 @@ fn profile(policy: &Policy, home: Option<&Path>) -> String {
             sbpl_string(&path)
         );
     }
+    // Nor may the directory be made anew: the traps name files inside it, so
+    // a prepared directory renamed to its name would bring them along.
+    for path in policy.create_denied_paths() {
+        let _ = writeln!(
+            p,
+            "(deny file-write-create (literal {}))",
+            sbpl_string(&path)
+        );
+    }
 
     match policy.hidden(home) {
         Some(Hidden::Everything) => p.push_str("(deny file-read-data)\n"),
@@ -180,15 +189,31 @@ mod tests {
     #[test]
     fn read_only_never_names_the_root() {
         // WorkspaceWrite names the root once as a write exception plus once per
-        // trap file; ReadOnly never names it at all.
+        // trap file and per trap folder; ReadOnly never names it at all.
         let root = PathBuf::from("/work/space");
         let rw = Policy::workspace_write([root.clone()]);
         let ro = Policy::read_only([root]);
         assert_eq!(
             profile_of(&rw).matches("/work/space").count(),
-            1 + rw.protected_paths().len()
+            1 + rw.protected_paths().len() + rw.create_denied_paths().len()
         );
         assert_eq!(profile_of(&ro).matches("/work/space").count(), 0);
+    }
+
+    #[test]
+    fn trap_folders_cannot_be_made_anew() {
+        let profile = profile_of(&ws());
+        for folder in [".git", ".cargo", ".agents"] {
+            let expected = format!(
+                "(deny file-write-create (literal {}))",
+                sbpl_string(&Path::new("/work/space").join(folder))
+            );
+            assert!(profile.contains(&expected), "{folder}: {profile}");
+        }
+        // ReadOnly already forbids every write; Full promises no protection.
+        let read_only = Policy::read_only([PathBuf::from("/work/space")]);
+        assert!(!profile_of(&read_only).contains("file-write-create"));
+        assert!(!profile_of(&Policy::full_access()).contains("file-write-create"));
     }
 
     #[test]

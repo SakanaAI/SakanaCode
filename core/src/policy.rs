@@ -26,9 +26,7 @@ use cap_std::fs::Dir;
 use either::*;
 use path_clean::PathClean;
 
-use crate::constants::policy::{
-    ALWAYS_WRITABLE, PROTECTED_WRITE_SUBPATHS, SECRET_SUBPATHS, UNMOVABLE_DIR_SUBPATHS,
-};
+use crate::constants::policy::{ALWAYS_WRITABLE, PROTECTED_WRITE_SUBPATHS, SECRET_SUBPATHS};
 use crate::pathutils::{
     anchor, name_folded, open_nofollow, open_parent_nofollow, resolve_symlinks, write_atomic_in_dir,
 };
@@ -413,6 +411,23 @@ impl Policy {
         }
     }
 
+    /// Folders inside the workspace that a confined process may not create.
+    ///
+    /// Each is, or holds, a trap file. The paths are as the kernel names them
+    /// for a new entry: the root resolved, the folder's name kept.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn create_denied_paths(&self) -> Vec<PathBuf> {
+        match self.write_mode {
+            WriteMode::Workspace => self
+                .workspaces
+                .iter()
+                .filter_map(|root| resolve_symlinks(root))
+                .flat_map(|root| trap_folders().map(move |folder| root.join(folder)))
+                .collect(),
+            WriteMode::Denied | WriteMode::Full => Vec::new(),
+        }
+    }
+
     /// File contents a confined process may not read.
     pub(crate) fn hidden(&self, home: Option<&Path>) -> Option<Hidden> {
         match self.read_mode {
@@ -471,6 +486,16 @@ fn trap_paths(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         .iter()
         .map(|sub| root.join(sub))
         .chain(gitdir_protected_subpaths(root))
+}
+
+/// The entries at the top of a root that are, or hold, a trap file.
+fn trap_folders() -> impl Iterator<Item = &'static Path> {
+    let folders: BTreeSet<_> = PROTECTED_WRITE_SUBPATHS
+        .iter()
+        .filter_map(|trap| Path::new(trap).iter().next())
+        .map(Path::new)
+        .collect();
+    folders.into_iter()
 }
 
 /// Whether `path` is one of `protected` or lies beneath one, by name alone.
@@ -582,13 +607,13 @@ where
         })
     };
 
-    for subpath in UNMOVABLE_DIR_SUBPATHS.iter() {
+    for subpath in trap_folders() {
         // A rename is an unlink of the entry, so guard the entry itself and
         // every directory enclosing it (the last is `""`, i.e. `root`):
         // `mv .git .git-moved` would otherwise leave the traps naming a path
         // that no longer exists. The entry's own deny is redundant for a write
         // trap but not for a read-denied secret.
-        for subpath_ans in Path::new(subpath).ancestors() {
+        for subpath_ans in subpath.ancestors() {
             let candidate = root.join(subpath_ans);
             add_to_return_set(candidate);
         }
@@ -1178,6 +1203,21 @@ mod tests {
 
         let denied = p.unlink_denied_paths();
         assert!(denied.contains(&home.join(".git")), "{denied:?}");
+    }
+
+    /// A trap file's folder is not a command's to make, whether or not it is
+    /// there: one renamed into place would bring the trap file along.
+    #[test]
+    fn trap_folders_are_create_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = resolve_symlinks(tmp.path()).unwrap();
+
+        let denied = Policy::workspace_write([root.clone()]).create_denied_paths();
+        for folder in [".git", ".cargo", ".agents"] {
+            assert!(denied.contains(&root.join(folder)), "{folder}: {denied:?}");
+        }
+        assert!(Policy::read_only([root]).create_denied_paths().is_empty());
+        assert!(Policy::full_access().create_denied_paths().is_empty());
     }
 
     /// Include the home directory when enumerating unlink denies for a workspace.

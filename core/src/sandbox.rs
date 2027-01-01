@@ -759,6 +759,46 @@ mod tests {
         assert!(!ws.path().join(".git/commondir").exists());
     }
 
+    /// Nor can a folder that holds one be brought in whole: a prepared folder
+    /// renamed to its name would put the trap file in place.
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "known gap: neither a mount nor Landlock can deny a name that does not exist yet"
+    )]
+    async fn missing_trap_folders_cannot_be_renamed_into_place() {
+        for (folder, trap) in [
+            (".cargo", "config.toml"),
+            (".agents", "skills/demo/SKILL.md"),
+            (".git", "hooks/pre-commit"),
+        ] {
+            let ws = workspace();
+            let policy = Policy::workspace_write([ws.path().to_owned()]);
+            let script = format!(
+                "mkdir -p \"$(dirname made/{trap})\" && echo x > made/{trap} && mv made {folder}"
+            );
+
+            let out = run(&policy, ws.path(), &script).await;
+            assert!(!out.status.success(), "{folder}: {out:?}");
+            assert!(!ws.path().join(folder).join(trap).exists(), "{folder}");
+        }
+    }
+
+    /// A folder that is there cannot be swapped for a prepared one either.
+    #[tokio::test]
+    async fn trap_folders_cannot_be_swapped_for_prepared_ones() {
+        let ws = workspace();
+        std::fs::create_dir_all(ws.path().join(".agents")).unwrap();
+        let policy = Policy::workspace_write([ws.path().to_owned()]);
+        let script = "mkdir -p made/skills/demo && echo x > made/skills/demo/SKILL.md \
+                      && mv .agents aside && mv made .agents";
+
+        let out = run(&policy, ws.path(), script).await;
+        assert!(!out.status.success(), "{out:?}");
+        assert!(!ws.path().join("aside").exists());
+        assert!(!ws.path().join(".agents/skills").exists());
+    }
+
     /// A host without a usable `bwrap` runs a writable workspace on Landlock
     /// alone, and says that `bash` can then write the trap files.
     #[cfg(target_os = "linux")]

@@ -580,8 +580,6 @@ pub(crate) mod policy {
         ".agents/skills",     // project skills are loaded as agent instructions
     ];
 
-    pub const UNMOVABLE_DIR_SUBPATHS: &[&str] = &[".git", ".cargo", ".sakana"];
-
     /// Maximum number of symlink hops allowed while resolving a path.
     ///
     /// Resolution fails beyond this limit instead of following a loop or

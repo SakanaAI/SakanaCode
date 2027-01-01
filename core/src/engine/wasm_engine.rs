@@ -910,6 +910,210 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), engine_task).await;
     }
 
+    /// An engine that starts a turn on its first submission, which must have
+    /// the id `sub-0`. The turn sends one model request.
+    ///
+    /// The tests replace `ANSWER_TO_PROMPT` with what the engine returns for
+    /// that submission. It returns false for every later one.
+    const ONE_TURN_ENGINE: &str = r#"
+(component
+  (import "sakanacode:engine/host@0.1.0" (instance $host
+    (export "notify-turn-completed" (func (param "submission-id" string)))
+    (export "spawn" (func
+      (param "submission-id" string) (param "func-name" string) (param "params-json" string)))
+    (export "call-llm" (func
+      (param "submission-id" string) (param "message-json" string) (result string)))))
+
+  (core module $libc
+    (memory (export "memory") 1)
+    (data (i32.const 60000) "sub-0")
+    ;; The first 8 bytes receive the result of `call-llm`.
+    (global $next (mut i32) (i32.const 8))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (global.get $next)
+      (global.set $next (i32.add (global.get $next) (local.get 3)))))
+  (core instance $libc (instantiate $libc))
+  (alias core export $libc "memory" (core memory $memory))
+  (alias core export $libc "realloc" (core func $realloc))
+
+  (core func $done (canon lower (func $host "notify-turn-completed") (memory $memory)))
+  (core func $spawn (canon lower (func $host "spawn") (memory $memory)))
+  (core func $call_llm
+    (canon lower (func $host "call-llm") (memory $memory) (realloc $realloc)))
+
+  ;; Every string passed to the host is empty, except for the submission id.
+  (core module $main
+    (import "host" "done" (func $done (param i32 i32)))
+    (import "host" "spawn" (func $spawn (param i32 i32 i32 i32 i32 i32)))
+    (import "host" "call-llm" (func $call_llm (param i32 i32 i32 i32 i32)))
+    (global $called (mut i32) (i32.const 0))
+    (func (export "handle-submission") (param i32 i32) (result i32)
+      (if (global.get $called) (then (return (i32.const 0))))
+      (global.set $called (i32.const 1))
+      (call $spawn
+        (i32.const 60000) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+      ANSWER_TO_PROMPT)
+    (func (export "invoke-single-turn") (param i32 i32))
+    (func (export "invoke-sub-task") (param i32 i32 i32 i32)
+      (call $call_llm
+        (i32.const 60000) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 0))
+      (call $done (i32.const 60000) (i32.const 5))))
+  (core instance $main (instantiate $main
+    (with "host" (instance
+      (export "done" (func $done))
+      (export "spawn" (func $spawn))
+      (export "call-llm" (func $call_llm))))))
+
+  (func (export "handle-submission") (param "submission-json" string) (result bool)
+    (canon lift (core func $main "handle-submission") (memory $memory) (realloc $realloc)))
+  (func (export "invoke-single-turn") (param "submission-json" string)
+    (canon lift (core func $main "invoke-single-turn") (memory $memory) (realloc $realloc)))
+  (func (export "invoke-sub-task") (param "func-name" string) (param "params-json" string)
+    (canon lift (core func $main "invoke-sub-task") (memory $memory) (realloc $realloc))))
+"#;
+    const ANSWER_STOP: &str = "(i32.const 0)";
+    const ANSWER_CONTINUE: &str = "(i32.const 1)";
+
+    /// The loop of a [`ONE_TURN_ENGINE`] whose turn waits for the model.
+    struct WaitingTurn {
+        submitter: Submitter,
+        events: UnboundedReceiver<Event>,
+        engine_task: tokio::task::JoinHandle<()>,
+        /// Lets the model answer. The server blocks on it, so this field must
+        /// be dropped before the server is.
+        let_model_answer: std::sync::mpsc::Sender<()>,
+        _server: MockServer,
+        _cwd: tempfile::TempDir,
+    }
+
+    impl WaitingTurn {
+        async fn start(answer_to_prompt: &str) -> Self {
+            let (let_model_answer, answer_rx) = std::sync::mpsc::channel();
+            let answer_rx = std::sync::Mutex::new(answer_rx);
+            let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .respond_with(move |_: &Request| {
+                    let _ = request_tx.send(());
+                    let _ = answer_rx.lock().unwrap().recv();
+                    completion_response("ok")
+                })
+                .mount(&server)
+                .await;
+
+            let cwd = tempfile::tempdir().unwrap();
+            let manifest_path = cwd.path().join("manifest.toml");
+            std::fs::write(
+                cwd.path().join("engine.wat"),
+                ONE_TURN_ENGINE.replace("ANSWER_TO_PROMPT", answer_to_prompt),
+            )
+            .unwrap();
+            std::fs::write(
+                &manifest_path,
+                "name = \"@test/one-turn\"\nkind = \"engine.wasm_module\"\napi_version = \"1.0.0\"\nsource = \"./engine.wat\"\n",
+            )
+            .unwrap();
+            let engine = EngineBuilder::wasm(&manifest_path).build().unwrap();
+
+            let (submission_tx, submission_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
+            let agent_state = Arc::new(
+                AgentState::default_with_client(LlmClient::new_http(
+                    server.uri(),
+                    "test-key",
+                    "test-model",
+                ))
+                .with_cwd(cwd.path())
+                .with_event_sender(event_tx),
+            );
+            let submitter = Submitter::new(submission_tx);
+            let session = Arc::new(
+                Session::new("one_turn_engine", agent_state).with_submitter(submitter.clone()),
+            );
+            let engine_task = tokio::spawn(engine.main_loop(session, submission_rx));
+
+            assert_eq!(submitter.user_input("please wait"), "sub-0");
+            tokio::time::timeout(Duration::from_secs(30), request_rx.recv())
+                .await
+                .expect("the turn must reach the model");
+            Self {
+                submitter,
+                events,
+                engine_task,
+                let_model_answer,
+                _server: server,
+                _cwd: cwd,
+            }
+        }
+
+        /// Wait until the loop has ended, and return how the turn ended.
+        async fn outcome(&mut self) -> Vec<EventMsg> {
+            tokio::time::timeout(Duration::from_secs(30), &mut self.engine_task)
+                .await
+                .expect("the engine loop must end")
+                .expect("engine should terminate normally");
+            std::iter::from_fn(|| self.events.try_recv().ok())
+                .filter(|event| event.id == "sub-0" && event.msg.ends_turn())
+                .map(|event| event.msg)
+                .collect()
+        }
+    }
+
+    /// Nobody handles the second prompt, but the interrupt behind it counts.
+    #[tokio::test]
+    async fn an_interrupt_stops_the_turn_of_an_engine_that_has_stopped() {
+        let mut turn = WaitingTurn::start(ANSWER_STOP).await;
+
+        turn.submitter.user_input("and this?");
+        turn.submitter.interrupt();
+
+        assert_eq!(turn.outcome().await, [EventMsg::TurnAborted]);
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_stops_after_its_prompt_still_completes_the_turn() {
+        let mut turn = WaitingTurn::start(ANSWER_STOP).await;
+
+        turn.let_model_answer.send(()).unwrap();
+
+        assert_eq!(turn.outcome().await, [EventMsg::TurnComplete]);
+    }
+
+    /// `End` lets the turn finish, and nothing sent after it counts. That
+    /// holds for an engine that has stopped and for one that has not.
+    #[tokio::test]
+    async fn an_interrupt_after_end_does_not_stop_the_turn() {
+        for answer_to_prompt in [ANSWER_STOP, ANSWER_CONTINUE] {
+            let mut turn = WaitingTurn::start(answer_to_prompt).await;
+
+            turn.submitter.submit(Op::End);
+            turn.submitter.interrupt();
+            // No event tells that the interrupt was ignored. The loop shares
+            // this test's thread, so let it run before the model answers.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            turn.let_model_answer.send(()).unwrap();
+
+            assert_eq!(
+                turn.outcome().await,
+                [EventMsg::TurnComplete],
+                "the engine answered its prompt with {answer_to_prompt}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_stops_on_the_interrupt_stops_the_turn() {
+        let mut turn = WaitingTurn::start(ANSWER_CONTINUE).await;
+
+        turn.submitter.interrupt();
+        turn.submitter.submit(Op::End);
+
+        assert_eq!(turn.outcome().await, [EventMsg::TurnAborted]);
+    }
+
     /// The single-turn entry point (what sub-agents run on) settles a failing
     /// engine the same way: `TurnStarted`, then `TokenUsage`, then `Error`.
     #[tokio::test]

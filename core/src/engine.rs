@@ -110,6 +110,7 @@ pub enum EngineImpl {
 
 impl EngineImpl {
     pub async fn main_loop(self, session: Arc<Session>, mut rx_sub: UnboundedReceiver<Submission>) {
+        let mut stopped_before_end = false;
         match self {
             Self::Builtin => {
                 while let Some(submission) = rx_sub.recv().await {
@@ -150,7 +151,16 @@ impl EngineImpl {
                     }
                     let handler = handler.as_mut().expect("instantiated just above");
                     match handler.handle_submission(&submission).await {
-                        Ok(control) if control.is_break() => break,
+                        Ok(control) if control.is_break() => {
+                            // The module may have stopped without acting on
+                            // this interrupt, and `Conversation::shutdown()`
+                            // sends only one.
+                            if matches!(submission.op, Op::Interrupt) {
+                                session.interrupt_turn();
+                            }
+                            stopped_before_end = !is_end;
+                            break;
+                        }
                         Ok(_) => {}
                         Err(error) => {
                             session.emit_turn_failed(
@@ -171,7 +181,29 @@ impl EngineImpl {
         // start; close the slot so a still-running turn task cannot fill it.
         session.close_continuation_slot();
         // Nothing the loop started outlives it.
-        session.wait_task().await;
+        let wait = session.wait_task();
+        tokio::pin!(wait);
+        if stopped_before_end {
+            // A turn may still run, and the module no longer reads interrupts,
+            // so the host does. It does not cancel the turn at once, because a
+            // module may handle one prompt and stop.
+            let interrupt = async {
+                while let Some(submission) = rx_sub.recv().await {
+                    if matches!(submission.op, Op::Interrupt) {
+                        session.interrupt_turn();
+                        break;
+                    }
+                    if matches!(submission.op, Op::End) {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = &mut wait => return,
+                () = interrupt => {}
+            }
+        }
+        wait.await;
     }
 
     /// Run one turn outside the submission loop.

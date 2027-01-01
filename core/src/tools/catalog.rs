@@ -19,7 +19,7 @@ use ts_rs::TS;
 use super::builtins::BUILTIN_MODULES;
 use super::wasm::{
     discover_wasm_tool_modules, enabled_services, granted_services, DiscoveredWasmToolModule,
-    WasmToolManifest,
+    WasmToolAuthInput, WasmToolManifest,
 };
 use crate::project_config::ToolActivation;
 use crate::wasm_runtime::WasmManifest;
@@ -53,6 +53,8 @@ pub struct ToolModuleAuth {
     pub can_connect: bool,
     pub can_disconnect: bool,
     pub can_check_status: bool,
+    /// Fields to ask for before connecting; empty when Connect needs none.
+    pub inputs: Vec<WasmToolAuthInput>,
 }
 
 /// One independently switchable surface of a module's account.
@@ -280,6 +282,7 @@ fn wasm_manifest_info(
                 can_connect: auth.connect_tool.is_some(),
                 can_disconnect: auth.disconnect_tool.is_some(),
                 can_check_status: auth.status_tool.is_some(),
+                inputs: auth.inputs.clone(),
             })
             .collect(),
         services: manifest

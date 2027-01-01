@@ -55,6 +55,11 @@ impl App {
     /// Run the session on `model` and `effort`. The client binds at session
     /// spawn, so this asks for a respawn — the same dance as a mode change.
     pub(in crate::tui::app) fn switch_model(&mut self, model: String, effort: Option<String>) {
+        if model != self.model {
+            if let Some(context) = &mut self.context {
+                context.forget_model();
+            }
+        }
         self.model = model;
         self.effort = effort;
         self.model_due = None;
@@ -79,5 +84,44 @@ impl App {
                 "· The pick applies to this run only — saving the default failed: {e:#}"
             )));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::op::Operation;
+    use super::super::super::test_support::*;
+
+    /// Another model keeps the token count and drops the numbers that
+    /// described the old one; `/compact` still knows there is enough to fold.
+    #[tokio::test]
+    async fn another_model_drops_the_old_ones_window_and_threshold() {
+        let mut app = mk();
+        app.cwd_label = "ws".to_string();
+        app.on_core_event(token_usage(42_000, 200_000, 170_000));
+        app.switch_model("fugu-ultra".to_string(), None);
+        assert_eq!(
+            status_row(&mut app, 200),
+            " fugu-ultra · 42k context · ws · workspace-write  shift+tab change mode"
+        );
+
+        app.run_slash("status", "");
+        assert!(painted(&mut app, 80).contains(&"    Context     42k tokens".to_string()));
+
+        app.run_slash("compact", "");
+        assert!(matches!(app.op, Operation::Compact(_)));
+    }
+
+    /// Another effort on the same model keeps the window and the threshold.
+    #[tokio::test]
+    async fn another_effort_keeps_the_whole_context_usage() {
+        let mut app = mk();
+        app.cwd_label = "ws".to_string();
+        app.on_core_event(token_usage(42_000, 200_000, 170_000));
+        app.switch_model("fugu".to_string(), Some("xhigh".to_string()));
+        assert_eq!(
+            status_row(&mut app, 200),
+            " fugu · xhigh · 42k / 200k (21%) · ws · workspace-write  shift+tab change mode"
+        );
     }
 }

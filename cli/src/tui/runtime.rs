@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::Event as CtEvent;
+use crossterm::event::{Event as CtEvent, KeyCode, KeyEventKind, KeyModifiers};
 use jiff::tz::TimeZone;
 use sakanacode_core::client::LlmClient;
 use sakanacode_core::providers::Quota;
@@ -54,6 +54,9 @@ struct Runtime {
     tick: tokio::time::Interval,
     /// Whether the 90ms spinner/fish animation tick runs during active turns.
     allow_animation: bool,
+    /// When true (`Ctrl+S`), keep draining core events into `App` without
+    /// writing to stdout so scrolling/copying mid-stream is never interrupted.
+    render_frozen: bool,
     /// Interactive drag-resize delivers a burst of Resize events, and every
     /// intermediate width would erase-and-repaint the tail. Hold repaints
     /// until the size has been stable for a beat, so one drag costs one
@@ -143,8 +146,12 @@ impl Runtime {
         self.alt = None;
     }
 
-    /// One chat frame, unless a resize debounce is holding repaints.
+    /// One chat frame, unless output is frozen (`Ctrl+S`) or a resize debounce
+    /// is holding repaints.
     fn draw_if_ready(&mut self) -> Result<()> {
+        if self.render_frozen {
+            return Ok(());
+        }
         match self.resize_hold {
             Some(until) if std::time::Instant::now() < until => Ok(()),
             _ => {
@@ -169,6 +176,15 @@ impl Runtime {
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
+                    if let CtEvent::Key(key) = ev {
+                        if key.kind != KeyEventKind::Release
+                            && key.modifiers == KeyModifiers::CONTROL
+                            && matches!(key.code, KeyCode::Char('s' | 'S'))
+                        {
+                            self.render_frozen = !self.render_frozen;
+                            return self.drain_core_events().await;
+                        }
+                    }
                     if let CtEvent::Resize(_, rows) = ev {
                         self.screen.resized(rows);
                         self.resize_hold =
@@ -217,8 +233,8 @@ impl Runtime {
             () = async {
                 let until = self.resize_hold.expect("guarded");
                 tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
-            }, if self.resize_hold.is_some() => {}
-            _ = self.tick.tick(), if self.app.needs_tick(self.allow_animation) => {
+            }, if !self.render_frozen && self.resize_hold.is_some() => {}
+            _ = self.tick.tick(), if !self.render_frozen && self.app.needs_tick(self.allow_animation) => {
                 self.app.on_tick();
             }
         }
@@ -751,6 +767,7 @@ pub(super) async fn run(
                 .as_deref(),
             Some("1" | "true" | "TRUE" | "yes" | "YES")
         ),
+        render_frozen: false,
         resize_hold: None,
         advertised: None,
         continued_rx: Some(program_resume::continued()),

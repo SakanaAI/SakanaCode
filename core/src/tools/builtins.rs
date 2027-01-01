@@ -18,6 +18,7 @@
 //! runtime-installable tools are the wasm tool-module path (`tools::wasm`),
 //! not this one.
 
+mod blessed_cmd;
 mod cont;
 mod fs;
 #[cfg(target_os = "windows")]
@@ -85,6 +86,7 @@ pub(crate) const BUILTIN_MODULES: &[&dyn BuiltinModule] = &[
     &shell::ShellModule,
     #[cfg(target_os = "windows")]
     &powershell::PowerShellModule,
+    &blessed_cmd::BlessedCmdModule,
     &fs::FsModule,
     &sub_agent::SubAgentModule,
     &cont::ContinueModule,

@@ -25,6 +25,7 @@ use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use either::*;
 use path_clean::PathClean;
+use serde::Deserialize;
 
 use crate::constants::policy::{
     ALWAYS_WRITABLE, PROTECTED_WRITE_SUBPATHS, SECRET_SUBPATHS, UNMOVABLE_DIR_SUBPATHS,
@@ -34,7 +35,8 @@ use crate::pathutils::{
 };
 
 /// How much filesystem write access the agent's tools have.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Ord, PartialOrd, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WriteMode {
     /// No writes at all.
     Denied,
@@ -60,7 +62,8 @@ impl WriteMode {
 }
 
 /// How much filesystem read access the agent's tools have.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Ord, PartialOrd, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReadMode {
     /// No reads at all.
     Denied,
@@ -442,6 +445,20 @@ impl Policy {
     /// Whether a confined process may reach the network.
     pub(crate) const fn allows_network(&self) -> bool {
         self.allow_network
+    }
+
+    /// Return true if `self` grants the given read, write and network access.
+    pub(crate) fn check(
+        &self,
+        read_mode: &ReadMode,
+        write_mode: &WriteMode,
+        use_network: bool,
+    ) -> bool {
+        if use_network && !self.allow_network {
+            return false;
+        }
+
+        read_mode <= &self.read_mode && write_mode <= &self.write_mode
     }
 }
 

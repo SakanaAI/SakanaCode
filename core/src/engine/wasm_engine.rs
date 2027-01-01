@@ -233,7 +233,10 @@ impl sakanacode::engine::host::Host for HostState {
     }
 
     async fn notify_turn_started(&mut self, submission_id: String, input: String) {
-        self.session.begin_turn(&submission_id, &input).await;
+        let cancel = self.current_cancel_token();
+        self.session
+            .begin_turn(&submission_id, &input, &cancel)
+            .await;
     }
 
     async fn notify_turn_aborted(&mut self, submission_id: String) {
@@ -241,10 +244,13 @@ impl sakanacode::engine::host::Host for HostState {
     }
 
     async fn notify_turn_completed(&mut self, submission_id: String) {
-        if self.current_cancel_token().is_cancelled() {
+        let cancel = self.current_cancel_token();
+        if cancel.is_cancelled() {
             self.session.finish_turn_aborted(&submission_id).await;
         } else {
-            self.session.finish_turn_completed(&submission_id).await;
+            self.session
+                .finish_turn_completed(&submission_id, &cancel)
+                .await;
         }
     }
 
@@ -551,6 +557,10 @@ mod tests {
     use crate::client::{LlmClient, LlmError};
     use crate::constants::agent::SUMMARIZATION_PROMPT;
     use crate::engine::{EngineBuilder, EngineImpl};
+    use crate::middleware::testing::HookTokenProbe;
+    use crate::middleware::{
+        POINT_MODEL_AFTER_RESPONSE, POINT_MODEL_BEFORE_CALL, POINT_TURN_END, POINT_TURN_START,
+    };
     use crate::policy::Policy;
     use crate::protocol::{Event, EventMsg, QueueMessageState};
     use crate::session::client::Submitter;
@@ -1719,5 +1729,41 @@ mod tests {
             .unwrap();
         engine_task.await.expect("engine should terminate normally");
         server.verify().await;
+    }
+
+    /// The hooks of a turn on a Wasm engine get the token that the caller of
+    /// the turn supplied.
+    #[tokio::test]
+    async fn wasm_std_engine_hooks_get_the_token_of_the_turn() {
+        const SESSION: &str = "wasm_std_engine_hook_tokens";
+        let probe = HookTokenProbe::register(SESSION);
+        let client = LlmClient::Mock(FlakyMockClient::new(
+            0,
+            LlmError::Other("unused initial mock error".to_owned()),
+            Ok(Reply::from_parts(Message::assistant("done"), None)),
+        ));
+        let cwd = tempfile::tempdir().unwrap();
+        let session = Arc::new(Session::new(
+            SESSION,
+            Arc::new(AgentState::new(client, cwd.path())),
+        ));
+        let manifest = WasmEngineManifest::load_toml(&std_engine_manifest()).unwrap();
+        let imp = WasmEngineImpl::load(manifest).unwrap();
+        let cancel = CancellationToken::new();
+
+        EngineImpl::Wasm(imp)
+            .run_single_turn(session, "turn-1".to_owned(), "go".to_owned(), &cancel)
+            .await
+            .unwrap();
+
+        probe.assert_hooks_got(
+            &cancel,
+            &[
+                POINT_TURN_START,
+                POINT_MODEL_BEFORE_CALL,
+                POINT_MODEL_AFTER_RESPONSE,
+                POINT_TURN_END,
+            ],
+        );
     }
 }

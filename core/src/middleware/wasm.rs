@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Store, StoreLimits};
@@ -25,7 +26,8 @@ use super::{
     MiddlewareConfigurationSchema, MiddlewarePointAudit, MiddlewareState, KNOWN_MIDDLEWARE_ACTIONS,
     STANDARD_MIDDLEWARE_HOOKS,
 };
-use crate::client::LlmClient;
+use crate::client::message::Message;
+use crate::client::{LlmClient, NullHandler};
 use crate::constants::middleware::MAX_STATE_BYTES;
 use crate::constants::wasm_runtime::MAX_OUTPUT_BYTES as DEFAULT_MAX_OUTPUT_BYTES;
 use crate::constants::wasm_runtime::MEMORY_MB as DEFAULT_MEMORY_MB;
@@ -71,6 +73,7 @@ use generated_bindings::{sakanacode, MiddlewareModule};
 /// Per-store host state: the WIT `host` import plus the memory limiter.
 struct HostState {
     client: LlmClient,
+    cancel: CancellationToken,
     module_id: String,
     limits: StoreLimits,
     parameters_json: String,
@@ -113,11 +116,23 @@ impl sakanacode::middleware::host::Host for HostState {
     }
 
     async fn simple_call_llm(&mut self, system_prompt: String, user_message: String) -> String {
-        match self.client.oneshot(&system_prompt, &user_message).await {
+        let messages = [Message::system(system_prompt), Message::user(user_message)];
+        let reply = self
+            .client
+            .stream(&messages, &[], NullHandler, &self.cancel)
+            .await;
+        // A cancelled request still returns a reply, empty or cut short. The
+        // module must not take that for the model's answer.
+        let reply = if self.cancel.is_cancelled() {
+            Err("cancelled".to_owned())
+        } else {
+            reply.map_err(|error| error.to_string())
+        };
+        match reply {
             Ok(reply) => {
                 serde_json::to_string(&reply).expect("Reply should always be serializable")
             }
-            Err(e) => {
+            Err(reason) => {
                 #[derive(serde::Serialize)]
                 struct ErrorJson<'a> {
                     #[serde(rename = "type")]
@@ -127,7 +142,7 @@ impl sakanacode::middleware::host::Host for HostState {
 
                 serde_json::to_string(&ErrorJson {
                     kind: "error",
-                    reason: &format!("{}", e),
+                    reason: &reason,
                 })
                 .expect("Error struct should always be serializable.")
             }
@@ -199,6 +214,7 @@ impl Impl {
     async fn call<F, Fut>(
         &self,
         client: &LlmClient,
+        cancel: &CancellationToken,
         roots: &[PathBuf],
         state: Arc<Mutex<Value>>,
         f: F,
@@ -224,6 +240,7 @@ impl Impl {
             &shared_engine(),
             HostState {
                 client: client.clone(),
+                cancel: cancel.clone(),
                 module_id: self.id().to_owned(),
                 limits,
                 parameters_json: self.parameters_json(),
@@ -309,6 +326,7 @@ impl Impl {
         let result = self
             .invoke_impl(
                 &turn_context.client,
+                &turn_context.cancel,
                 &turn_context.roots,
                 &event_json,
                 Arc::clone(&module_state),
@@ -352,12 +370,13 @@ impl Impl {
     async fn invoke_impl(
         &self,
         client: &LlmClient,
+        cancel: &CancellationToken,
         roots: &[PathBuf],
         event_json: &str,
         state: Arc<Mutex<Value>>,
     ) -> Result<String, InvokeError> {
         let output = self
-            .call(client, roots, state, |instance, store| async move {
+            .call(client, cancel, roots, state, |instance, store| async move {
                 instance.call_handle(store, event_json).await
             })
             .await?;
@@ -377,10 +396,12 @@ impl Impl {
         let context_json =
             serde_json::to_string(context).expect("MiddlewareContext must always be serializable");
         // The listing is not part of a turn, so the module sees a throwaway
-        // state rather than the session's persistent one.
+        // state rather than the session's persistent one, and no interrupt
+        // reaches it.
         let state = Arc::new(Mutex::new(Value::Null));
+        let cancel = &CancellationToken::new();
         let result = self
-            .call(client, roots, state, |instance, store| async move {
+            .call(client, cancel, roots, state, |instance, store| async move {
                 instance.call_slash_commands(store, &context_json).await
             })
             .await
@@ -423,6 +444,7 @@ impl Impl {
                 .block_on(async move {
                     this.call(
                         &LlmClient::new_null(),
+                        &CancellationToken::new(),
                         &[],
                         Arc::new(Mutex::new(Value::Null)),
                         |_, _| async { Ok(String::new()) },
@@ -771,5 +793,103 @@ message = "hello"
             serde_json::json!({"blob": "x".repeat(MAX_STATE_BYTES + 1)}),
         ));
         assert_eq!(state, serde_json::json!({"count": 2}));
+    }
+}
+
+#[cfg(test)]
+mod hook_request_tests {
+    use super::*;
+
+    use std::borrow::Cow;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    use crate::agent::UiKind;
+    use crate::client::mock::completion_response;
+    use crate::middleware::POINT_TOOL_BEFORE_EXECUTE;
+
+    /// Call the hook of the `ask` fixture, and return what `simple-call-llm`
+    /// returned to it.
+    async fn ask_in_hook(server: &MockServer, cancel: &CancellationToken) -> Value {
+        let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/wasm_middleware/ask/manifest.toml");
+        let module =
+            Impl::load(WasmMiddlewareManifest::load_toml(&manifest_path).unwrap()).unwrap();
+        let context = MiddlewareTurnContext {
+            client: Cow::Owned(LlmClient::new_http(server.uri(), "test-key", "test-model")),
+            roots: Cow::Owned(Vec::new()),
+            session_id: "s",
+            turn_id: "turn-1",
+            cwd: Path::new("."),
+            is_subagent: false,
+            ui_kind: &UiKind::Unknown,
+            compaction_count: 0,
+            session_title: String::new(),
+            cancel: cancel.clone(),
+        };
+        let payload = MiddlewareEventPayload::tool_before_execute(
+            "write_file".to_owned(),
+            "{}".to_owned(),
+            Vec::new(),
+            None,
+        );
+        let mut state = MiddlewareState::new();
+        let mut audit = MiddlewarePointAudit::new(POINT_TOOL_BEFORE_EXECUTE);
+
+        let hook = module.invoke_one(
+            POINT_TOOL_BEFORE_EXECUTE,
+            &context,
+            payload,
+            &mut state,
+            &mut audit,
+        );
+        tokio::time::timeout(Duration::from_secs(60), hook)
+            .await
+            .expect("the hook must return");
+
+        state.remove("@test/ask").expect("the hook saves its reply")
+    }
+
+    /// An interrupt ends the model request that a hook waits for. The hook
+    /// reads it as a failed request.
+    #[tokio::test]
+    async fn an_interrupt_ends_the_model_request_of_a_hook() {
+        let server = MockServer::start().await;
+        let cancel = CancellationToken::new();
+        let interrupt = cancel.clone();
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(move |_: &wiremock::Request| {
+                // The request is open now, and its answer is an hour away.
+                interrupt.cancel();
+                completion_response("too late").set_delay(Duration::from_secs(3600))
+            })
+            .mount(&server)
+            .await;
+
+        let reply = ask_in_hook(&server, &cancel).await;
+
+        assert_eq!(
+            reply,
+            serde_json::json!({"type": "error", "reason": "cancelled"})
+        );
+    }
+
+    /// Without an interrupt, the hook gets the model's reply.
+    #[tokio::test]
+    async fn a_hook_gets_the_reply_to_its_model_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("fine"))
+            .mount(&server)
+            .await;
+
+        let reply = ask_in_hook(&server, &CancellationToken::new()).await;
+
+        assert_eq!(reply["message"]["content"], "fine", "{reply}");
     }
 }

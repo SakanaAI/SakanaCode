@@ -241,12 +241,24 @@ impl SessionPicker {
             .map(Hit::Said)
     }
 
-    /// Keep `selected` inside the visible window.
+    /// Keep `selected` inside the visible window, and the window full.
     fn scroll_to_selection(&mut self) {
-        if self.selected < self.top {
-            self.top = self.selected;
-        } else if self.selected >= self.top + self.viewport {
-            self.top = self.selected + 1 - self.viewport;
+        // Labels, quotes and counts take rows as well, so the window is
+        // measured rather than computed. A session takes at least one row,
+        // which spares measuring a long history from its start.
+        let first = (self.selected + 1).saturating_sub(self.viewport);
+        self.top = self.top.clamp(first, self.selected);
+        while self.top < self.selected && self.top + self.window(self.viewport).1 <= self.selected {
+            self.top += 1;
+        }
+        // A list that grew has rows to spare under the last session, and
+        // hiding the ones above would waste them.
+        while self.top > 0 {
+            self.top -= 1;
+            if self.top + self.window(self.viewport).1 < self.matches.len() {
+                self.top += 1;
+                break;
+            }
         }
     }
 
@@ -272,14 +284,16 @@ impl SessionPicker {
     }
 
     fn on_key(&mut self, key: KeyEvent) -> Option<Picked> {
+        // A label and the two counts may share the window with the sessions.
+        let page = self.viewport.saturating_sub(3).max(1) as isize;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return Some(Picked::Quit),
             KeyCode::Char('e') if ctrl => self.toggle_expand(),
             KeyCode::Up => self.move_sel(-1),
             KeyCode::Down => self.move_sel(1),
-            KeyCode::PageUp => self.move_sel(-(self.viewport as isize)),
-            KeyCode::PageDown => self.move_sel(self.viewport as isize),
+            KeyCode::PageUp => self.move_sel(-page),
+            KeyCode::PageDown => self.move_sel(page),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Char(c) if !ctrl => self.insert(c),
             // Enter with nothing matching is not a pick — there is nothing to
@@ -321,9 +335,8 @@ impl SessionPicker {
         ])
         .split(area);
 
-        // The window follows the rows the screen actually has, minus the
-        // group label and more-indicator that may share them.
-        self.set_viewport(chunks[4].height.saturating_sub(3).max(1) as usize);
+        // The window follows the rows the screen actually has.
+        self.set_viewport(chunks[4].height as usize);
 
         let buf = frame.buffer_mut();
         Paragraph::new(self.header_lines(workspace)).render(chunks[1], buf);
@@ -404,28 +417,20 @@ impl SessionPicker {
 
     /// The list: time-group labels, the visible window of rows, and the
     /// counts of what sits outside it.
-    ///
-    /// Filled twice when it has to be. The first pass uses every row on
-    /// offer; if anything was left over, the second pass repacks one row
-    /// shorter so the "older below" count has a line of its own. A list that
-    /// silently stops looks complete, which is the one thing it is not.
     fn list_lines(&self, width: usize, available: usize) -> Vec<Line<'static>> {
         if self.matches.is_empty() {
             return clip_all(self.empty_lines(), width);
         }
         let dim = Style::default().fg(theme::dim());
+        let (rows, shown) = self.window(available);
         let mut out = Vec::new();
-        if self.top > 0 {
+        // On a list with no row to spare, the session outranks the count.
+        if self.top > 0 && rows.len() < available {
             out.push(Line::from(Span::styled(
                 format!("{}     {} newer above", ui::MARGIN, self.top),
                 dim,
             )));
         }
-        let budget = available.saturating_sub(out.len());
-        let (rows, shown) = match self.fill(budget) {
-            (rows, shown) if self.top + shown == self.matches.len() => (rows, shown),
-            _ => self.fill(budget.saturating_sub(1)),
-        };
         out.extend(rows);
         let remaining = self.matches.len() - (self.top + shown);
         if remaining > 0 {
@@ -443,9 +448,27 @@ impl SessionPicker {
         clip_all(out, width)
     }
 
+    /// The session rows shown from `top` in a list of `available` rows.
+    ///
+    /// Leaves room for the counts around them where it can. Returns the rows
+    /// and how many sessions they covered.
+    fn window(&self, available: usize) -> (Vec<Line<'static>>, usize) {
+        let budget = available.saturating_sub(usize::from(self.top > 0));
+        // Filled twice when it has to be. The first pass uses every row on
+        // offer; if anything was left over, the second pass repacks one row
+        // shorter so the "older below" count has a line of its own. A list
+        // that silently stops looks complete, which is the one thing it is not.
+        match self.fill(budget) {
+            (rows, shown) if self.top + shown == self.matches.len() => (rows, shown),
+            _ => self.fill(budget.saturating_sub(1)),
+        }
+    }
+
     /// Lay out as many sessions from `top` as fit in `budget` rows, with a
     /// group label wherever the elapsed-time bucket changes. Returns the rows
-    /// and how many sessions they covered.
+    /// and how many sessions they covered. The first session is always there:
+    /// without its label if `budget` is too short for both, and even if its
+    /// own rows overrun `budget`.
     ///
     /// A label is only ever emitted with its first row underneath: a heading
     /// stranded at the bottom of the window reads as a list that broke.
@@ -461,6 +484,10 @@ impl SessionPicker {
             let lead = usize::from(bucket != Some(label))
                 + usize::from(shown > 0 && bucket != Some(label));
             if rows.len() + lead + lines.len() > budget {
+                // Losing a label beats losing the row Enter would resume.
+                if shown == 0 {
+                    return (lines, 1);
+                }
                 break;
             }
             if bucket != Some(label) {
@@ -1090,6 +1117,111 @@ mod tests {
             rows.iter().any(|r| r.contains(ui::MARKER)),
             "the selection stays visible: {rows:?}"
         );
+    }
+
+    /// `n` sessions, newest first, spread evenly over four time groups.
+    fn grouped(n: usize) -> Vec<SessionSummary> {
+        let ages = [5, 300, 3 * 24 * 60, 60 * 24 * 60];
+        (0..n)
+            .map(|i| {
+                let title = format!("title {i:02}");
+                session(&format!("s{i}"), &title, ages[i * 4 / n], 1)
+            })
+            .collect()
+    }
+
+    /// Paint the whole screen and check that the session Enter would resume is
+    /// on it, marked, and that the counts own up to every session left out.
+    /// Returns the screen's rows.
+    fn assert_selection_painted(p: &mut SessionPicker, width: u16, height: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| p.render_frame(frame, "~/project"))
+            .unwrap();
+        let cells = term.backend().buffer().content();
+        let rows: Vec<String> = cells
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let title = p.selection().expect("a selection").label();
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(ui::MARKER) && r.contains(title)),
+            "{title:?} is selected but not painted at {width}x{height}: {rows:#?}"
+        );
+        // A shorter list may have to give up a count for the selection.
+        if p.viewport >= 4 {
+            let count = |what: &str| -> usize {
+                rows.iter()
+                    .find_map(|r| r.trim().strip_suffix(what)?.parse().ok())
+                    .unwrap_or(0)
+            };
+            let listed = rows.iter().filter(|r| r.contains("  title ")).count();
+            assert_eq!(
+                count(" newer above") + listed + count(" older below"),
+                p.matches.len(),
+                "sessions unaccounted for at {width}x{height}: {rows:#?}"
+            );
+        }
+        rows
+    }
+
+    /// Four sessions in four groups need more rows than an 80x24 list has, so
+    /// the last one has to scroll into view before Enter resumes it.
+    #[test]
+    fn group_labels_never_push_the_selection_off_screen() {
+        let newer = |rows: Vec<String>| rows.into_iter().find(|r| r.contains("newer above"));
+        let mut p = picker(grouped(4));
+        let mut rows = assert_selection_painted(&mut p, 80, 24);
+        for _ in 0..3 {
+            p.on_term_event(key(KeyCode::Down));
+            rows = assert_selection_painted(&mut p, 80, 24);
+        }
+        assert_eq!(p.confirm().as_deref(), Some("s3"));
+
+        // Its neighbour is on screen already, so going back does not scroll.
+        let scrolled = newer(rows);
+        p.on_term_event(key(KeyCode::Up));
+        assert_eq!(newer(assert_selection_painted(&mut p, 80, 24)), scrolled);
+
+        // Without the preview all four fit, so none stays scrolled away.
+        p.on_term_event(ctrl('e'));
+        assert_eq!(newer(assert_selection_painted(&mut p, 80, 24)), None);
+    }
+
+    /// The selection is painted whichever key moved it, down to a list of one
+    /// row. "done" is only ever said, so every row it finds brings a quote.
+    #[test]
+    fn the_selection_is_painted_at_every_height() {
+        for (n, query) in [(4, ""), (9, ""), (9, "done")] {
+            let mut p = picker(grouped(n));
+            type_into(&mut p, query);
+            for height in (9..=16).rev() {
+                for code in [
+                    KeyCode::Down,
+                    KeyCode::PageDown,
+                    KeyCode::Up,
+                    KeyCode::PageUp,
+                ] {
+                    for _ in 0..n {
+                        p.on_term_event(key(code));
+                        assert_selection_painted(&mut p, 40, height);
+                    }
+                }
+            }
+        }
+    }
+
+    /// PageDown spares the rows a label and the counts may take, and moves
+    /// even on a list with no more rows than those.
+    #[test]
+    fn a_page_follows_the_height_of_the_list() {
+        for (height, reached) in [(24, "s6"), (11, "s1")] {
+            let mut p = picker(grouped(9));
+            assert_selection_painted(&mut p, 120, height);
+            p.on_term_event(key(KeyCode::PageDown));
+            assert_eq!(p.confirm().as_deref(), Some(reached), "{height} rows");
+        }
     }
 
     /// Rows never exceed the width — they are painted into a fixed buffer,

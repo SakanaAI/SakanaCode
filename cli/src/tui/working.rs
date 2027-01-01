@@ -20,7 +20,8 @@ use super::ui;
 /// What the line says while the model works and no tool runs.
 const WORKING: &str = "Working";
 
-fn fmt_elapsed(secs: u64) -> String {
+/// Format whole seconds compactly: `48s`, `2m 14s`.
+pub(super) fn fmt_elapsed(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
     } else {

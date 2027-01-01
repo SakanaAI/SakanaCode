@@ -83,10 +83,10 @@ fn draw_synced<F: FnOnce(&mut Frame)>(terminal: &mut Tui, render: F) -> Result<(
 }
 
 /// The alternate screen, borrowed by a view the session keeps running under
-/// (Ctrl+O). Raw mode and bracketed paste stay as [`RawGuard`] set them. The
-/// keyboard flags do not carry over: a terminal keeps them per screen, so the
-/// view reads legacy key codes, which cover every key it handles. Dropping it
-/// returns to the chat on the main screen.
+/// (Ctrl+O, `/agents`). Raw mode and bracketed paste stay as [`RawGuard`] set
+/// them. The keyboard flags do not carry over: a terminal keeps them per screen,
+/// so the view reads legacy key codes, which cover every key it handles.
+/// Dropping it returns to the chat on the main screen.
 pub struct AltScreen {
     terminal: Tui,
 }

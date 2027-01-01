@@ -19,7 +19,7 @@ const UNFINISHED: [&str; 2] = [
 ];
 
 /// Whether a call failed, or did not run to its end.
-fn call_failed(output: &str, exit_code: Option<i32>) -> bool {
+pub(super) fn call_failed(output: &str, exit_code: Option<i32>) -> bool {
     match exit_code {
         Some(code) => code != 0,
         // Core reports an unfinished call without an exit code, as it does a
@@ -39,6 +39,11 @@ pub(super) fn error_note(message: &str, error_code: &str, params: &serde_json::V
         );
     }
     format!("Error: {message}")
+}
+
+/// The note for a compaction, live or replayed.
+pub(super) fn compacted_note(tokens_before: u32, tokens_after: u32) -> String {
+    format!("· Compacted {tokens_before} → {tokens_after} tokens")
 }
 
 impl App {
@@ -221,9 +226,7 @@ impl App {
                 if let Operation::Compact(c) = &mut self.op {
                     c.saw_result = true;
                 }
-                self.commit(Block::Raw(format!(
-                    "· Compacted {tokens_before} → {tokens_after} tokens"
-                )));
+                self.commit(Block::Raw(compacted_note(tokens_before, tokens_after)));
             }
             EventMsg::StreamRetry {
                 attempt,

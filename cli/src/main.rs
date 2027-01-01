@@ -19,6 +19,7 @@
 //!                        imported exactly like the GUI's engine selector.
 
 mod acp;
+mod agents;
 mod cli;
 mod doctor;
 mod headless;

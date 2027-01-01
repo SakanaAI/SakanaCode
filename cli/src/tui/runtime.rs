@@ -39,7 +39,7 @@ struct Runtime {
     app: App,
     convo: Conversation,
     screen: Screen,
-    /// The alternate screen while the Ctrl+O view is open.
+    /// The alternate screen while the Ctrl+O or `/agents` view is open.
     alt: Option<AltScreen>,
     guard: RawGuard,
     input: super::input::InputHandle,
@@ -106,14 +106,14 @@ enum Flow {
 impl Runtime {
     const RESIZE_HOLD: Duration = Duration::from_millis(120);
 
-    /// One frame: the Ctrl+O view on the alternate screen while it is open,
-    /// else the chat.
+    /// One frame: the Ctrl+O or `/agents` view on the alternate screen while
+    /// it is open, else the chat.
     ///
     /// The chat's committed rows are only printed by its own frames, so the
     /// rows a turn commits under the view wait in the transcript and print,
     /// in order, on the first frame after it closes.
     fn draw(&mut self) -> Result<()> {
-        match (self.app.tool_view_open(), self.alt.is_some()) {
+        match (self.app.full_screen_open(), self.alt.is_some()) {
             (true, false) => {
                 // The `/resume` move: the tail leaves with the screen and is
                 // repainted from the same row when the chat comes back.
@@ -128,7 +128,7 @@ impl Runtime {
                 let app = &mut self.app;
                 alt.draw(|frame| {
                     let area = frame.area();
-                    app.render_tool_view(area, frame.buffer_mut());
+                    app.render_full_screen(area, frame.buffer_mut());
                 })
             }
             None => self.draw_if_ready(),
@@ -555,8 +555,8 @@ impl Runtime {
 ///
 /// The chat itself never touches the alternate screen — onboarding still
 /// borrows one (a short, genuinely full-screen flow) and drops it before
-/// this loop starts, and the Ctrl+O view borrows one the loop keeps running
-/// under. Every flow that takes the screen erases the tail first.
+/// this loop starts, and the Ctrl+O and `/agents` views borrow one the loop
+/// keeps running under. Every flow that takes the screen erases the tail first.
 pub(super) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,

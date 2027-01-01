@@ -81,8 +81,8 @@ impl App {
             // Release/Repeat, which would double-fire every keystroke.
             CtEvent::Key(k) if k.kind == KeyEventKind::Press => self.on_key(control_key(k)),
             CtEvent::Key(_) => {}
-            // The modal and the tool view own the input while open.
-            CtEvent::Paste(_) if self.modal.is_some() || self.tool_view.is_some() => {}
+            // The modal and the full-screen views own the input while open.
+            CtEvent::Paste(_) if self.modal.is_some() || self.full_screen_open() => {}
             CtEvent::Paste(s) if self.history_search.is_some() => self.on_history_search_paste(&s),
             CtEvent::Paste(s) => {
                 // An edit like any other: it ends the history walk.
@@ -115,6 +115,11 @@ impl App {
         // The Ctrl+O view owns the keyboard, history walk included.
         if self.tool_view.is_some() {
             self.on_tool_view_key(key);
+            return;
+        }
+        // So does the `/agents` view.
+        if self.agents_view.is_some() {
+            self.on_agents_view_key(key);
             return;
         }
 

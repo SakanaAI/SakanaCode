@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use wasmtime::component::{Component, Linker};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
@@ -481,6 +482,9 @@ pub struct ManifestLimits {
     pub max_output_bytes: Option<u64>,
 }
 
+/// Epoch ticks of the shared engine so far; Wasmtime does not expose its epoch.
+static EPOCH_TICKS: AtomicU64 = AtomicU64::new(0);
+
 static DEFAULT_WASM_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
     let mut config = Config::new();
     config.wasm_component_model(true);
@@ -494,6 +498,7 @@ static DEFAULT_WASM_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
         let engine = engine.clone();
         thread::spawn(move || loop {
             thread::sleep(EPOCH_TICK);
+            EPOCH_TICKS.fetch_add(1, Ordering::Relaxed);
             engine.increment_epoch();
         });
     }
@@ -522,6 +527,13 @@ where
     f(store)
 }
 
+/// Runs async Wasm code on a store of the shared engine with a time limit.
+///
+/// While the code computes, it yields to its task at every epoch tick. Ticks
+/// that pass before the task polls it again do not count toward the limit.
+/// Time spent in host calls does. Code that computes past the limit traps with
+/// [`wasmtime::Trap::Interrupt`]. A host call that is still running at the
+/// limit is not cut short, and the code traps after it returns.
 pub async fn run_wasm_with_deadline_async<T, R, F, Fut>(
     mut store: Store<T>,
     timeout_ms: u64,
@@ -534,7 +546,26 @@ where
 {
     let tick_ms = EPOCH_TICK.as_millis().max(1) as u64;
     let ticks = timeout_ms.div_ceil(tick_ms).max(1);
-    store.set_epoch_deadline(ticks);
+    let deadline = Arc::new(AtomicU64::new(EPOCH_TICKS.load(Ordering::Relaxed) + ticks));
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        let paused_at = EPOCH_TICKS.load(Ordering::Relaxed);
+        if paused_at >= deadline.load(Ordering::Relaxed) {
+            return Ok(UpdateDeadline::Interrupt);
+        }
+        let deadline = Arc::clone(&deadline);
+        let pause = async move {
+            // `UpdateDeadline::Yield` would wake the task at once. Tokio could
+            // then poll it many times before it looks at timers, signals and
+            // I/O.
+            tokio::task::yield_now().await;
+            // Other hooks of the task can compute for seconds during the pause,
+            // which must not use up the limit of this one.
+            let paused_for = EPOCH_TICKS.load(Ordering::Relaxed) - paused_at;
+            deadline.fetch_add(paused_for, Ordering::Relaxed);
+        };
+        Ok(UpdateDeadline::YieldCustom(1, Box::pin(pause)))
+    });
 
     f(store).await
 }

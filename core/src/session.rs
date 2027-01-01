@@ -866,7 +866,10 @@ impl Session {
         if let Some(audit) = self
             .middleware_host()
             .notify_turn_cancelled(
-                &self.middleware_turn_context(id),
+                // A `turn.cancel` hook may still ask the model, and after an
+                // interrupt the turn's own token would end that request at
+                // once.
+                &self.middleware_turn_context(id, &CancellationToken::new()),
                 &self.messages(),
                 self.context_tokens(),
                 self.token_count.summary(),
@@ -880,9 +883,9 @@ impl Session {
     }
 
     /// Notify middleware and emit the terminal `TurnCompleted`.
-    pub(crate) async fn finish_turn_completed(&self, id: &str) {
+    pub(crate) async fn finish_turn_completed(&self, id: &str, cancel: &CancellationToken) {
         log::info!("Turn {id} completed.");
-        self.notify_middleware_turn_completed(id).await;
+        self.notify_middleware_turn_completed(id, cancel).await;
         self.emit_turn_complete(id);
     }
 
@@ -1066,7 +1069,16 @@ impl Session {
 
     // BELOW ARE UTILITY FUNCTION FOR ENGINE IMPLEMENTATION
 
-    fn middleware_turn_context<'a>(&'a self, id: &'a str) -> MiddlewareTurnContext<'a> {
+    /// Collect the host facts for the hooks of turn `id`.
+    ///
+    /// `cancel` becomes [`MiddlewareTurnContext::cancel`]. Pass the token that
+    /// the caller got for the turn. The session's active token is missing in a
+    /// sub-agent.
+    fn middleware_turn_context<'a>(
+        &'a self,
+        id: &'a str,
+        cancel: &CancellationToken,
+    ) -> MiddlewareTurnContext<'a> {
         MiddlewareTurnContext {
             client: Cow::Owned(self.client()),
             roots: Cow::Owned(self.agent_state().middleware_host().roots().to_owned()),
@@ -1081,6 +1093,7 @@ impl Session {
                 .session_store()
                 .and_then(|store| store.get(self.id()).ok().flatten())
                 .map_or_default(|row| row.label().to_owned()),
+            cancel: cancel.clone(),
         }
     }
 
@@ -1092,12 +1105,16 @@ impl Session {
     }
 
     /// Open the mailbox and notify middleware that a turn is starting.
-    pub(crate) async fn begin_turn(&self, id: &str, input: &str) {
+    pub(crate) async fn begin_turn(&self, id: &str, input: &str, cancel: &CancellationToken) {
         self.agent_state.open_mailbox();
         self.steer_queue_pending.store(true, Ordering::Relaxed);
         if let Some(audit) = self
             .middleware_host()
-            .notify_turn_started(&self.middleware_turn_context(id), input, &self.messages())
+            .notify_turn_started(
+                &self.middleware_turn_context(id, cancel),
+                input,
+                &self.messages(),
+            )
             .await
         {
             self.record_middleware(id, None, audit);
@@ -1107,12 +1124,16 @@ impl Session {
     /// Notify middleware that a turn completed, and resolve the winning
     /// `session.continue` proposal on the spot: accepted into the slot, or
     /// rejected with the reason in the audit.
-    pub(crate) async fn notify_middleware_turn_completed(&self, id: &str) {
+    pub(crate) async fn notify_middleware_turn_completed(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) {
         let allow_continuation = self.allow_auto_continuation();
         let (mut audit, continuation, title) = self
             .middleware_host()
             .notify_turn_completed(
-                &self.middleware_turn_context(id),
+                &self.middleware_turn_context(id, cancel),
                 &self.messages(),
                 self.context_tokens(),
                 self.token_count.summary(),
@@ -1330,7 +1351,7 @@ impl Session {
         let (mut messages, short_circuit, request_audit) = self
             .middleware_host()
             .reduce_model_request(
-                self.middleware_turn_context(id),
+                self.middleware_turn_context(id, cancel),
                 self.messages(),
                 &mut tool_specs,
             )
@@ -1377,7 +1398,7 @@ impl Session {
 
             let response_audit = self
                 .middleware_host()
-                .reduce_model_response(&self.middleware_turn_context(id), &mut reply_msg)
+                .reduce_model_response(&self.middleware_turn_context(id, cancel), &mut reply_msg)
                 .await;
             if let Some(audit) = response_audit {
                 self.record_middleware(id, None, audit);
@@ -1398,6 +1419,18 @@ impl Session {
         Ok(reply_msg)
     }
 
+    /// Record a call that an interrupt kept from running.
+    ///
+    /// Returns the output and exit code that [`Session::call_tool`] reports for
+    /// it.
+    pub(crate) fn abort_tool_call(&self, call_id: String) -> (String, Option<i32>) {
+        // The CLI recognizes such a call by this exact text and the missing
+        // exit code.
+        let output = "tool call aborted".to_owned();
+        self.record(Message::tool_result(call_id, output.clone()));
+        (output, None)
+    }
+
     pub(crate) async fn call_tool(
         &self,
         id: &str,
@@ -1405,12 +1438,19 @@ impl Session {
         cancel: &CancellationToken,
     ) -> anyhow::Result<(String, Option<i32>)> {
         let declared = self.declared_capabilities(&call);
+        let turn = self.middleware_turn_context(id, cancel);
         let (blocked_output, gate_audit) = self
             .middleware_host()
-            .reduce_tool_before(&self.middleware_turn_context(id), &mut call, &declared)
+            .reduce_tool_before(&turn, &mut call, &declared)
             .await;
         if let Some(audit) = gate_audit {
             self.record_middleware(id, Some(call.id.clone()), audit);
+        }
+        // An interrupt outranks the verdict of the hooks. A hook that fails
+        // closed denies the call when the interrupt cuts its own check short,
+        // and the model would read that as a refusal.
+        if cancel.is_cancelled() {
+            return Ok(self.abort_tool_call(call.id));
         }
 
         log::info!(
@@ -1463,7 +1503,7 @@ impl Session {
             let after_audit = self
                 .middleware_host()
                 .reduce_tool_after(
-                    &self.middleware_turn_context(id),
+                    &self.middleware_turn_context(id, cancel),
                     &call,
                     &mut output,
                     &mut media,
@@ -1938,11 +1978,21 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use crate::agent::AgentState;
+    use crate::client::message::Reply;
+    use crate::client::mock::FlakyMockClient;
     use crate::client::protocol::FunctionCall;
     use crate::client::retryable::fast_retry_schedule;
     use crate::client::LlmClient;
     use crate::client::LlmError;
+    use crate::client::NullHandler;
     use crate::constants::agent::{DEFAULT_SYSTEM_PROMPT, FALLBACK_AUTO_COMPACT_TOKEN_LIMIT};
+    use crate::engine::EngineImpl;
+    use crate::middleware::testing::HookTokenProbe;
+    use crate::middleware::{
+        Middleware, MiddlewareAction, MiddlewareEventPayload, MiddlewareState,
+        POINT_MODEL_AFTER_RESPONSE, POINT_MODEL_BEFORE_CALL, POINT_TOOL_AFTER_EXECUTE,
+        POINT_TOOL_BEFORE_EXECUTE, POINT_TURN_CANCEL, POINT_TURN_END, POINT_TURN_START,
+    };
     use crate::model_catalog::{self, ModelMetadata};
     use crate::project_config::ToolActivation;
     use crate::protocol::{Attachment, Event};
@@ -1985,7 +2035,7 @@ mod tests {
         resumed.call_llm("turn-3", &cancel).await.unwrap();
         // Middleware LLM calls must inherit the same routing identity too.
         resumed
-            .middleware_turn_context("turn-3")
+            .middleware_turn_context("turn-3", &cancel)
             .client
             .oneshot("system", "hello")
             .await
@@ -2362,6 +2412,359 @@ mod tests {
             *SEEN.lock().unwrap(),
             [("host".to_owned(), "attachment_dropped".to_owned())]
         );
+    }
+
+    /// A session whose stub tool has a `tool.before_execute` hook. The model
+    /// asks for that tool in every reply.
+    struct HookedCall {
+        session: Arc<Session>,
+        events: mpsc::UnboundedReceiver<Event>,
+        call: ToolCall,
+        tool_ran: Arc<AtomicBool>,
+    }
+
+    /// The hook of [`HookedCall`]. It returns `verdict`, and with `interrupts`
+    /// it cancels the token of its turn first.
+    struct CallHook {
+        tool: &'static str,
+        verdict: Vec<MiddlewareAction>,
+        interrupts: bool,
+    }
+    impl Middleware for CallHook {
+        fn id(&self) -> &str {
+            self.tool
+        }
+        fn handles(&self, point: &str) -> bool {
+            point == POINT_TOOL_BEFORE_EXECUTE
+        }
+        fn priority(&self) -> i64 {
+            0
+        }
+        fn description(&self) -> &str {
+            "answers the call of one stub tool"
+        }
+        fn invoke_one(
+            &self,
+            _point: &str,
+            context: &MiddlewareTurnContext<'_>,
+            payload: MiddlewareEventPayload,
+            _state: &mut MiddlewareState,
+            _audit: &mut MiddlewarePointAudit,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
+            let own_call = matches!(
+                &payload,
+                MiddlewareEventPayload::ToolBeforeExecutePayload(payload)
+                    if payload.tool_name == self.tool
+            );
+            if !own_call {
+                return Box::pin(async { Vec::new() });
+            }
+            if self.interrupts {
+                context.cancel.cancel();
+            }
+            let verdict = self.verdict.clone();
+            Box::pin(async move { verdict })
+        }
+    }
+
+    /// `tool` names the stub tool, its module, its hook and the session. The
+    /// tool and middleware registries are process-wide, so each `HookedCall`
+    /// needs its own name.
+    fn hooked_call(
+        tool: &'static str,
+        verdict: Vec<MiddlewareAction>,
+        interrupts: bool,
+        cwd: &Path,
+    ) -> HookedCall {
+        crate::middleware::register_builtin_middleware(CallHook {
+            tool,
+            verdict,
+            interrupts,
+        })
+        .unwrap();
+
+        let tool_ran = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&tool_ran);
+        let spec = serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "name": tool,
+            "description": "test stub",
+            "parameters": { "type": "object", "properties": {} },
+        }))
+        .unwrap();
+        // Default-off, so the stub reaches only the agent that turns it on.
+        root_registry().register(
+            &Arc::new(ModuleSpec::new(tool, tool, "test stub", false)),
+            spec,
+            ToolImpl::from_async_fn(move |args| {
+                ran.store(true, Ordering::SeqCst);
+                // The model never stops asking, so a tool that runs ends the
+                // turn.
+                args.cancel.cancel();
+                async { Ok(ToolOutput::text("ran")) }
+            }),
+            Vec::new(),
+        );
+        let mut activation = ToolActivation::default();
+        activation.set_module_enabled(tool.to_owned(), true);
+
+        let call = ToolCall {
+            id: "call_1".to_owned(),
+            kind: "function".to_owned(),
+            function: FunctionCall {
+                name: tool.to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        };
+        let client = LlmClient::Mock(FlakyMockClient::new(
+            0,
+            LlmError::Other("unused".to_owned()),
+            Ok(Reply::from_parts(
+                Message::assistant("").with_tool_calls([call.clone()]),
+                None,
+            )),
+        ));
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let agent_state = Arc::new(
+            AgentState::new(client, cwd)
+                .with_tool_activation(&activation)
+                .with_event_sender(event_tx),
+        );
+        HookedCall {
+            session: Arc::new(Session::new(tool, agent_state)),
+            events,
+            call,
+            tool_ran,
+        }
+    }
+
+    impl HookedCall {
+        /// Assert that the tool did not run, that no tool call event was sent,
+        /// and that the history records the call as aborted.
+        ///
+        /// Returns the events of the session so far.
+        fn assert_call_aborted(&mut self) -> Vec<EventMsg> {
+            assert!(
+                !self.tool_ran.load(Ordering::SeqCst),
+                "the tool ran after the interrupt"
+            );
+            let events: Vec<_> = std::iter::from_fn(|| self.events.try_recv().ok())
+                .map(|event| event.msg)
+                .collect();
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    EventMsg::ToolCallBegin { .. } | EventMsg::ToolCallEnd { .. }
+                )),
+                "{events:?}"
+            );
+            let result = self.session.messages().pop().unwrap();
+            assert_eq!(result.role, "tool");
+            assert_eq!(result.tool_call_id.as_ref(), Some(&self.call.id));
+            assert_eq!(result.content.as_deref(), Some("tool call aborted"));
+            assert_eq!(result.exit_code, None);
+            events
+        }
+    }
+
+    /// An interrupt that arrives while a `tool.before_execute` hook runs keeps
+    /// the tool from starting, whatever the hook returns. A hook that fails
+    /// closed denies the call when the interrupt ends its own check, and the
+    /// model must not read that as a refusal.
+    #[tokio::test]
+    async fn call_tool_does_not_start_a_tool_after_an_interrupt_in_its_hook() {
+        let cwd = tempfile::tempdir().unwrap();
+        let deny = serde_json::from_value(serde_json::json!({
+            "type": "tool.decision",
+            "decision": "deny",
+        }))
+        .unwrap();
+        for (tool, verdict) in [
+            ("hooked_call", Vec::new()),
+            ("hooked_denied_call", vec![deny]),
+        ] {
+            let denies = !verdict.is_empty();
+            let mut hooked = hooked_call(tool, verdict, true, cwd.path());
+
+            let result = hooked
+                .session
+                .call_tool("turn-1", hooked.call.clone(), &CancellationToken::new())
+                .await
+                .unwrap();
+
+            assert_eq!(result, ("tool call aborted".to_owned(), None), "{tool}");
+            hooked.assert_call_aborted();
+            let audited = transcript::read_records(hooked.session.transcript.path())
+                .unwrap()
+                .iter()
+                .any(|record| {
+                    matches!(record, Record::Middleware { audit, .. }
+                        if audit.applied.iter().any(|entry| entry.module_id == tool))
+                });
+            assert_eq!(audited, denies, "the transcript keeps the denial of {tool}");
+        }
+    }
+
+    /// `run_single_turn` runs outside the event loop, as a sub-agent does. Its
+    /// session has no foreground task, so only the supplied token says that the
+    /// turn was interrupted.
+    #[tokio::test]
+    async fn a_single_turn_does_not_start_a_tool_after_an_interrupt_in_its_hook() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut hooked = hooked_call("hooked_single_turn_call", Vec::new(), true, cwd.path());
+
+        EngineImpl::Builtin
+            .run_single_turn(
+                Arc::clone(&hooked.session),
+                "turn-1".to_owned(),
+                "go".to_owned(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let events = hooked.assert_call_aborted();
+        assert_eq!(events.last(), Some(&EventMsg::TurnAborted));
+    }
+
+    /// A `turn.cancel` hook runs after the interrupt, and may still ask the
+    /// model about the turn.
+    #[tokio::test]
+    async fn a_turn_cancel_hook_still_gets_an_answer_from_the_model() {
+        const SESSION: &str = "asks-after-the-interrupt";
+        static ANSWER: Mutex<Option<String>> = Mutex::new(None);
+        struct Probe;
+        impl Middleware for Probe {
+            fn id(&self) -> &str {
+                "@test/turn-cancel-probe"
+            }
+            fn handles(&self, point: &str) -> bool {
+                point == POINT_TURN_CANCEL
+            }
+            fn priority(&self) -> i64 {
+                0
+            }
+            fn description(&self) -> &str {
+                "asks the model about one interrupted turn"
+            }
+            fn invoke_one(
+                &self,
+                _point: &str,
+                context: &MiddlewareTurnContext<'_>,
+                _payload: MiddlewareEventPayload,
+                _state: &mut MiddlewareState,
+                _audit: &mut MiddlewarePointAudit,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Vec<MiddlewareAction>> + Send>> {
+                // The registry is process-wide, so the probe answers for one
+                // session only.
+                if context.session_id != SESSION {
+                    return Box::pin(async { Vec::new() });
+                }
+                let client = LlmClient::clone(&context.client);
+                let cancel = context.cancel.clone();
+                Box::pin(async move {
+                    let question = [Message::user("What was left undone?")];
+                    let reply = client
+                        .stream(&question, &[], NullHandler, &cancel)
+                        .await
+                        .unwrap();
+                    ANSWER.lock().unwrap().clone_from(&reply.message().content);
+                    Vec::new()
+                })
+            }
+        }
+        crate::middleware::register_builtin_middleware(Probe).unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(crate::client::mock::completion_response("nothing"))
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let session = Arc::new(Session::new(
+            SESSION,
+            Arc::new(AgentState::new(client, cwd.path())),
+        ));
+        // The supplied token is the session's active one, already cancelled.
+        assert!(!session.set_busy());
+        session.interrupt_turn();
+        let cancel = session.active_cancel_token().unwrap();
+
+        EngineImpl::Builtin
+            .run_single_turn(session, "turn-1".to_owned(), "go".to_owned(), &cancel)
+            .await
+            .unwrap();
+
+        assert_eq!(ANSWER.lock().unwrap().as_deref(), Some("nothing"));
+    }
+
+    /// The hooks of a turn get the token that its caller supplied. The session
+    /// has no active token to fall back on.
+    #[tokio::test]
+    async fn every_hook_of_a_turn_gets_the_token_of_the_turn() {
+        const SESSION: &str = "keeps-the-token-of-each-hook";
+        let probe = HookTokenProbe::register(SESSION);
+
+        let server = MockServer::start().await;
+        let tool_call = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"continue\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.completed\"}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(tool_call, "text/event-stream"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(crate::client::mock::completion_response("done"))
+            .mount(&server)
+            .await;
+        let cwd = tempfile::tempdir().unwrap();
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let session = Arc::new(Session::new(
+            SESSION,
+            Arc::new(AgentState::new(client, cwd.path())),
+        ));
+        let cancel = CancellationToken::new();
+
+        EngineImpl::Builtin
+            .run_single_turn(session, "turn-1".to_owned(), "go".to_owned(), &cancel)
+            .await
+            .unwrap();
+
+        probe.assert_hooks_got(
+            &cancel,
+            &[
+                POINT_TURN_START,
+                POINT_MODEL_BEFORE_CALL,
+                POINT_MODEL_AFTER_RESPONSE,
+                POINT_TOOL_BEFORE_EXECUTE,
+                POINT_TOOL_AFTER_EXECUTE,
+                POINT_MODEL_BEFORE_CALL,
+                POINT_MODEL_AFTER_RESPONSE,
+                POINT_TURN_END,
+            ],
+        );
+    }
+
+    /// The hook of [`HookedCall`] does not itself keep the tool from running.
+    #[tokio::test]
+    async fn call_tool_starts_the_tool_when_its_hook_returns() {
+        let cwd = tempfile::tempdir().unwrap();
+        let hooked = hooked_call("hooked_allowed_call", Vec::new(), false, cwd.path());
+
+        let (output, _exit_code) = hooked
+            .session
+            .call_tool("turn-1", hooked.call.clone(), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(output, "ran");
+        assert!(hooked.tool_ran.load(Ordering::SeqCst));
     }
 
     /// A tool that returns images (e.g. a `computer` screenshot) gets those
@@ -2981,7 +3384,9 @@ mod tests {
 
     /// Start a turn as an engine does, up to reading the queued inputs.
     async fn start_turn(session: &Session, id: &str, text: &str) {
-        session.begin_turn(id, text).await;
+        session
+            .begin_turn(id, text, &CancellationToken::new())
+            .await;
         session.record(Message::user(text));
         session.steer_queued_inputs(id);
     }
@@ -3010,7 +3415,9 @@ mod tests {
         }
 
         // Nothing moves before the engine has recorded its opening input.
-        session.begin_turn("turn", "first").await;
+        session
+            .begin_turn("turn", "first", &CancellationToken::new())
+            .await;
         assert_eq!(queued_texts(&session), vec!["a", "b", "c", "d"]);
         session.record(Message::user("first"));
         session.steer_queued_inputs("turn");
@@ -4359,7 +4766,9 @@ mod tests {
             session.record(Message::user("initial"));
             assert!(!session.set_busy());
             session.enqueue_submission(session.intake(next()).unwrap());
-            session.begin_turn("turn", "first").await;
+            session
+                .begin_turn("turn", "first", &CancellationToken::new())
+                .await;
             // Simulate a process exit before the engine drains its mailbox.
         }
         let resumed = resume_session(cwd.path(), "crash");

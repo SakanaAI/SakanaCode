@@ -84,7 +84,7 @@ pub async fn run_turn(
     input: &UserInputPayload,
     cancel: &CancellationToken,
 ) {
-    session.begin_turn(id, input.text()).await;
+    session.begin_turn(id, input.text(), cancel).await;
     session.record(Message::user_from_input(input));
     // Ahead of the first compaction check, so the budget counts them.
     if !cancel.is_cancelled() {
@@ -143,7 +143,7 @@ pub async fn run_turn(
         let cancelled = cancel.is_cancelled();
         let batch = calls.into_iter().map(|call| async move {
             if cancelled {
-                session.record(Message::tool_result(call.id, "tool call aborted"));
+                session.abort_tool_call(call.id);
             } else {
                 // A tool failure is already rendered into the result it records.
                 let _ = session.call_tool(id, call, cancel).await;
@@ -161,7 +161,7 @@ pub async fn run_turn(
     if cancel.is_cancelled() {
         session.finish_turn_aborted(id).await;
     } else {
-        session.finish_turn_completed(id).await;
+        session.finish_turn_completed(id, cancel).await;
     }
 }
 

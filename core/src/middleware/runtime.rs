@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use tokio_util::sync::CancellationToken;
+
 pub use super::apply::SessionContinuation;
 use super::apply::{
     apply_model_after_actions, apply_model_before_actions, apply_tool_after_actions,
@@ -131,6 +133,17 @@ pub struct MiddlewareTurnContext<'a> {
     pub ui_kind: &'a UiKind,
     pub compaction_count: u64,
     pub session_title: String,
+    /// Cancelled when the turn is interrupted. A hook that waits should watch
+    /// it, or pass it to [`LlmClient::stream`], and then return early.
+    ///
+    /// A cancelled `stream` can still return `Ok` with an empty or partial
+    /// reply. Check `cancel.is_cancelled()` before you use the reply.
+    ///
+    /// The token can already be cancelled when a hook starts, for example the
+    /// `tool.after_execute` hook of an interrupted call.
+    ///
+    /// A `turn.cancel` hook gets a new token that nothing cancels.
+    pub cancel: CancellationToken,
 }
 
 /// Per-project middleware state. Compiled implementations live in the shared

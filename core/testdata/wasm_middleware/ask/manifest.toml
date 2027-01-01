@@ -1,0 +1,12 @@
+name = "@test/ask"
+kind = "middleware.wasm_module"
+api_version = "1.0.0"
+source = "./ask.wat"
+
+[contributes]
+hooks = ["tool.before_execute"]
+
+[limits]
+# The deadline also runs while the hook waits for the model, so it is far
+# longer than the 60 s that a test waits.
+timeout_ms = 600000

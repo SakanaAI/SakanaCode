@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Store, StoreLimits};
@@ -25,7 +26,8 @@ use super::{
     MiddlewareConfigurationSchema, MiddlewarePointAudit, MiddlewareState, KNOWN_MIDDLEWARE_ACTIONS,
     STANDARD_MIDDLEWARE_HOOKS,
 };
-use crate::client::LlmClient;
+use crate::client::message::Message;
+use crate::client::{LlmClient, NullHandler};
 use crate::constants::middleware::MAX_STATE_BYTES;
 use crate::constants::wasm_runtime::MAX_OUTPUT_BYTES as DEFAULT_MAX_OUTPUT_BYTES;
 use crate::constants::wasm_runtime::MEMORY_MB as DEFAULT_MEMORY_MB;
@@ -71,6 +73,7 @@ use generated_bindings::{sakanacode, MiddlewareModule};
 /// Per-store host state: the WIT `host` import plus the memory limiter.
 struct HostState {
     client: LlmClient,
+    cancel: CancellationToken,
     module_id: String,
     limits: StoreLimits,
     parameters_json: String,
@@ -113,11 +116,23 @@ impl sakanacode::middleware::host::Host for HostState {
     }
 
     async fn simple_call_llm(&mut self, system_prompt: String, user_message: String) -> String {
-        match self.client.oneshot(&system_prompt, &user_message).await {
+        let messages = [Message::system(system_prompt), Message::user(user_message)];
+        let reply = self
+            .client
+            .stream(&messages, &[], NullHandler, &self.cancel)
+            .await;
+        // A cancelled request still returns a reply, empty or cut short. The
+        // module must not take that for the model's answer.
+        let reply = if self.cancel.is_cancelled() {
+            Err("cancelled".to_owned())
+        } else {
+            reply.map_err(|error| error.to_string())
+        };
+        match reply {
             Ok(reply) => {
                 serde_json::to_string(&reply).expect("Reply should always be serializable")
             }
-            Err(e) => {
+            Err(reason) => {
                 #[derive(serde::Serialize)]
                 struct ErrorJson<'a> {
                     #[serde(rename = "type")]
@@ -127,7 +142,7 @@ impl sakanacode::middleware::host::Host for HostState {
 
                 serde_json::to_string(&ErrorJson {
                     kind: "error",
-                    reason: &format!("{}", e),
+                    reason: &reason,
                 })
                 .expect("Error struct should always be serializable.")
             }
@@ -199,6 +214,7 @@ impl Impl {
     async fn call<F, Fut>(
         &self,
         client: &LlmClient,
+        cancel: &CancellationToken,
         roots: &[PathBuf],
         state: Arc<Mutex<Value>>,
         f: F,
@@ -224,6 +240,7 @@ impl Impl {
             &shared_engine(),
             HostState {
                 client: client.clone(),
+                cancel: cancel.clone(),
                 module_id: self.id().to_owned(),
                 limits,
                 parameters_json: self.parameters_json(),
@@ -304,11 +321,16 @@ impl Impl {
 
         let event_json = serde_json::to_string(&envelope)
             .expect("MiddlewareEventEnvelope must always be serializable");
-        let module_state = Arc::new(Mutex::new(state.remove(module_id).unwrap_or(Value::Null)));
+        // The entry stays in place during the call, because the caller can drop
+        // this future before the module returns.
+        let module_state = Arc::new(Mutex::new(
+            state.get(module_id).cloned().unwrap_or(Value::Null),
+        ));
 
         let result = self
             .invoke_impl(
                 &turn_context.client,
+                &turn_context.cancel,
                 &turn_context.roots,
                 &event_json,
                 Arc::clone(&module_state),
@@ -318,7 +340,9 @@ impl Impl {
             .lock()
             .expect("middleware module state poisoned")
             .clone();
-        if updated_state != Value::Null {
+        if updated_state == Value::Null {
+            state.remove(module_id);
+        } else {
             state.insert(module_id.to_owned(), updated_state);
         }
 
@@ -352,12 +376,13 @@ impl Impl {
     async fn invoke_impl(
         &self,
         client: &LlmClient,
+        cancel: &CancellationToken,
         roots: &[PathBuf],
         event_json: &str,
         state: Arc<Mutex<Value>>,
     ) -> Result<String, InvokeError> {
         let output = self
-            .call(client, roots, state, |instance, store| async move {
+            .call(client, cancel, roots, state, |instance, store| async move {
                 instance.call_handle(store, event_json).await
             })
             .await?;
@@ -377,10 +402,12 @@ impl Impl {
         let context_json =
             serde_json::to_string(context).expect("MiddlewareContext must always be serializable");
         // The listing is not part of a turn, so the module sees a throwaway
-        // state rather than the session's persistent one.
+        // state rather than the session's persistent one, and no interrupt
+        // reaches it.
         let state = Arc::new(Mutex::new(Value::Null));
+        let cancel = &CancellationToken::new();
         let result = self
-            .call(client, roots, state, |instance, store| async move {
+            .call(client, cancel, roots, state, |instance, store| async move {
                 instance.call_slash_commands(store, &context_json).await
             })
             .await
@@ -423,6 +450,7 @@ impl Impl {
                 .block_on(async move {
                     this.call(
                         &LlmClient::new_null(),
+                        &CancellationToken::new(),
                         &[],
                         Arc::new(Mutex::new(Value::Null)),
                         |_, _| async { Ok(String::new()) },
@@ -630,7 +658,13 @@ impl Embedded {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
     use super::*;
+    use crate::agent::UiKind;
+    use crate::middleware::POINT_TOOL_BEFORE_EXECUTE;
     use crate::wasm_runtime::ManifestLoadError;
 
     const VALID: &str = r#"
@@ -655,6 +689,169 @@ max_output_bytes = 65536
 [parameters]
 message = "hello"
 "#;
+
+    /// A module whose hook runs `BODY` and then answers without an action.
+    const MODULE: &str = r#"
+(component
+  (import "sakanacode:middleware/host@0.1.0" (instance $host
+    (export "set-state" (func (param "value-json" string)))
+    (export "simple-call-llm"
+      (func (param "system-prompt" string) (param "user-message" string) (result string)))))
+  (core module $libc
+    (memory (export "memory") 1)
+    (global $next (mut i32) (i32.const 1024))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (global.set $next (i32.add (global.get $next) (local.get 3)))
+      (i32.sub (global.get $next) (local.get 3))))
+  (core instance $libc (instantiate $libc))
+  (alias core export $libc "memory" (core memory $memory))
+  (alias core export $libc "realloc" (core func $realloc))
+  (core func $set_state (canon lower (func $host "set-state") (memory $memory)))
+  (core func $ask
+    (canon lower (func $host "simple-call-llm") (memory $memory) (realloc $realloc)))
+  (core module $main
+    (import "env" "memory" (memory 1))
+    (import "env" "set-state" (func $set_state (param i32 i32)))
+    (import "env" "ask" (func $ask (param i32 i32 i32 i32 i32)))
+    (data (i32.const 16) "null")
+    (data (i32.const 32) "{\"actions\":[],\"commands\":[]}")
+    (func (export "answer") (param i32 i32) (result i32)
+      BODY
+      (i32.store (i32.const 0) (i32.const 32))
+      (i32.store (i32.const 4) (i32.const 28))
+      (i32.const 0)))
+  (core instance $main (instantiate $main (with "env" (instance
+    (export "memory" (memory $memory))
+    (export "set-state" (func $set_state))
+    (export "ask" (func $ask))))))
+  (func (export "handle") (param "event-json" string) (result string)
+    (canon lift (core func $main "answer") (memory $memory) (realloc $realloc)))
+  (func (export "slash-commands") (param "context-json" string) (result string)
+    (canon lift (core func $main "answer") (memory $memory) (realloc $realloc))))
+"#;
+
+    /// Load [`MODULE`] with `body` as its hook.
+    fn load_module(body: &str, timeout_ms: u64) -> Impl {
+        let mut manifest = WasmMiddlewareManifest::from_toml_str(VALID).unwrap();
+        manifest.header_mut().limits.timeout_ms = Some(timeout_ms);
+        Impl::embedded(manifest, MODULE.replace("BODY", body).as_bytes()).unwrap()
+    }
+
+    /// Call `invoke_one` of `module` once with a minimal turn context.
+    async fn invoke(module: &Impl, client: LlmClient, state: &mut MiddlewareState) {
+        let turn = MiddlewareTurnContext {
+            client: Cow::Owned(client),
+            roots: Cow::Borrowed(&[]),
+            session_id: "session",
+            turn_id: "turn",
+            cwd: Path::new("."),
+            is_subagent: false,
+            ui_kind: &UiKind::Cli,
+            compaction_count: 0,
+            session_title: String::new(),
+            cancel: CancellationToken::new(),
+        };
+        let payload =
+            MiddlewareEventPayload::tool_before_execute("bash".into(), "{}".into(), vec![], None);
+        let mut audit = MiddlewarePointAudit::new(POINT_TOOL_BEFORE_EXECUTE);
+        module
+            .invoke_one(POINT_TOOL_BEFORE_EXECUTE, &turn, payload, state, &mut audit)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_hook_dropped_during_a_call_keeps_the_saved_state() {
+        let module = load_module(
+            "(call $ask (i32.const 16) (i32.const 4) (i32.const 16) (i32.const 4) (i32.const 64))",
+            60_000,
+        );
+        let saved =
+            MiddlewareState::from([(module.id().to_owned(), serde_json::json!({"count": 1}))]);
+        let mut state = saved.clone();
+        // This listener stands in for a model that never answers.
+        let model = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", model.local_addr().unwrap());
+        let client = LlmClient::new_http(base_url, "test-key", "test-model");
+
+        tokio::select! {
+            () = invoke(&module, client, &mut state) => panic!("the hook did not wait"),
+            connection = model.accept() => { connection.unwrap(); }
+        }
+
+        assert_eq!(state, saved);
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_sets_null_removes_its_saved_state() {
+        let module = load_module("(call $set_state (i32.const 16) (i32.const 4))", 60_000);
+        let mut state =
+            MiddlewareState::from([(module.id().to_owned(), serde_json::json!({"count": 1}))]);
+
+        invoke(&module, LlmClient::new_null(), &mut state).await;
+
+        assert_eq!(state, MiddlewareState::new());
+    }
+
+    #[tokio::test]
+    async fn a_computing_hook_does_not_block_its_task() {
+        let module = load_module("(loop $forever (br $forever))", 10_000);
+        let mut state = MiddlewareState::new();
+
+        // The second branch is always ready, so it is taken as soon as the
+        // hook gives the task back.
+        tokio::select! {
+            biased;
+            () = invoke(&module, LlmClient::new_null(), &mut state) => {
+                panic!("the hook blocked its task until its time limit")
+            }
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endless_hook_ends_at_its_time_limit() {
+        let module = load_module("(loop $forever (br $forever))", 50);
+        let state = Arc::new(Mutex::new(Value::Null));
+        let cancel = CancellationToken::new();
+
+        let result = module
+            .invoke_impl(&LlmClient::new_null(), &cancel, &[], "{}", state)
+            .await;
+
+        assert!(
+            matches!(result, Err(InvokeError::Timeout { timeout_ms: 50 })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hooks_that_compute_in_one_task_do_not_share_a_time_limit() {
+        let module = load_module("(loop $forever (br $forever))", 100);
+        let client = LlmClient::new_null();
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+
+        let results = futures::future::join_all((0..10).map(|_| {
+            let state = Arc::new(Mutex::new(Value::Null));
+            module.invoke_impl(&client, &cancel, &[], "{}", state)
+        }))
+        .await;
+
+        // Each hook has to use up its own limit of ten epoch ticks. Together
+        // that is at least 99 whole ticks, and a tick is never shorter than
+        // 10 ms. So the bound holds on a machine of any speed.
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "ten hooks ended after {elapsed:?}"
+        );
+        for result in results {
+            assert!(
+                matches!(result, Err(InvokeError::Timeout { timeout_ms: 100 })),
+                "{result:?}"
+            );
+        }
+    }
 
     #[test]
     fn parameter_overrides_merge_over_manifest_defaults() {
@@ -771,5 +968,103 @@ message = "hello"
             serde_json::json!({"blob": "x".repeat(MAX_STATE_BYTES + 1)}),
         ));
         assert_eq!(state, serde_json::json!({"count": 2}));
+    }
+}
+
+#[cfg(test)]
+mod hook_request_tests {
+    use super::*;
+
+    use std::borrow::Cow;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    use crate::agent::UiKind;
+    use crate::client::mock::completion_response;
+    use crate::middleware::POINT_TOOL_BEFORE_EXECUTE;
+
+    /// Call the hook of the `ask` fixture, and return what `simple-call-llm`
+    /// returned to it.
+    async fn ask_in_hook(server: &MockServer, cancel: &CancellationToken) -> Value {
+        let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/wasm_middleware/ask/manifest.toml");
+        let module =
+            Impl::load(WasmMiddlewareManifest::load_toml(&manifest_path).unwrap()).unwrap();
+        let context = MiddlewareTurnContext {
+            client: Cow::Owned(LlmClient::new_http(server.uri(), "test-key", "test-model")),
+            roots: Cow::Owned(Vec::new()),
+            session_id: "s",
+            turn_id: "turn-1",
+            cwd: Path::new("."),
+            is_subagent: false,
+            ui_kind: &UiKind::Unknown,
+            compaction_count: 0,
+            session_title: String::new(),
+            cancel: cancel.clone(),
+        };
+        let payload = MiddlewareEventPayload::tool_before_execute(
+            "write_file".to_owned(),
+            "{}".to_owned(),
+            Vec::new(),
+            None,
+        );
+        let mut state = MiddlewareState::new();
+        let mut audit = MiddlewarePointAudit::new(POINT_TOOL_BEFORE_EXECUTE);
+
+        let hook = module.invoke_one(
+            POINT_TOOL_BEFORE_EXECUTE,
+            &context,
+            payload,
+            &mut state,
+            &mut audit,
+        );
+        tokio::time::timeout(Duration::from_secs(60), hook)
+            .await
+            .expect("the hook must return");
+
+        state.remove("@test/ask").expect("the hook saves its reply")
+    }
+
+    /// An interrupt ends the model request that a hook waits for. The hook
+    /// reads it as a failed request.
+    #[tokio::test]
+    async fn an_interrupt_ends_the_model_request_of_a_hook() {
+        let server = MockServer::start().await;
+        let cancel = CancellationToken::new();
+        let interrupt = cancel.clone();
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(move |_: &wiremock::Request| {
+                // The request is open now, and its answer is an hour away.
+                interrupt.cancel();
+                completion_response("too late").set_delay(Duration::from_secs(3600))
+            })
+            .mount(&server)
+            .await;
+
+        let reply = ask_in_hook(&server, &cancel).await;
+
+        assert_eq!(
+            reply,
+            serde_json::json!({"type": "error", "reason": "cancelled"})
+        );
+    }
+
+    /// Without an interrupt, the hook gets the model's reply.
+    #[tokio::test]
+    async fn a_hook_gets_the_reply_to_its_model_request() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("fine"))
+            .mount(&server)
+            .await;
+
+        let reply = ask_in_hook(&server, &CancellationToken::new()).await;
+
+        assert_eq!(reply["message"]["content"], "fine", "{reply}");
     }
 }

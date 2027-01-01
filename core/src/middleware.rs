@@ -19,6 +19,8 @@ pub mod audit;
 mod errors;
 mod registry;
 pub(crate) mod runtime;
+#[cfg(test)]
+pub(crate) mod testing;
 mod types;
 pub(crate) mod wasm;
 

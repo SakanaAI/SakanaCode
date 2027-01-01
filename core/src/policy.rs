@@ -1033,6 +1033,23 @@ mod tests {
         assert!(!p.check_read(&secret.join("credentials")));
     }
 
+    /// `git credential-store` keeps passwords in plain text in these files.
+    #[test]
+    fn git_credential_stores_are_on_the_secret_floor() {
+        let home = dirs::home_dir().unwrap();
+        let p = Policy::read_only([home.join("project")]);
+
+        assert!(p.check_read(&home.join(".gitconfig")));
+        assert!(p.check_read(&home.join(".config/git/ignore")));
+        for store in [".git-credentials", ".config/git/credentials"] {
+            assert!(!p.check_read(&home.join(store)), "{store}");
+            assert!(
+                p.secret_paths(Some(&home)).contains(&home.join(store)),
+                "{store}"
+            );
+        }
+    }
+
     /// A symlinked secret (`~/.aws -> ~/credential-store`) stays on the floor at its real location.
     #[cfg(unix)]
     #[test]

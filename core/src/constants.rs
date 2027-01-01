@@ -542,6 +542,8 @@ pub(crate) mod policy {
         ".aws",
         ".gnupg",
         ".netrc",
+        ".git-credentials",        // `git credential-store`, in plain text
+        ".config/git/credentials", // the same store at its XDG location
         ".config/gh",
         ".config/gcloud",
         ".cargo/credentials",

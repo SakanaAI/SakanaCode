@@ -4,7 +4,9 @@
   closed-source Sakana Code app.
 - `cli/` — `sakana` TUI/headless frontend over `core`; no agent logic.
 - `sdk/` — Rust and Go plugin SDKs. `sdk/rust` compiles for Wasm targets only;
-  do not add implementations for other targets.
+  do not add implementations for other targets. The one exception is its
+  `sidecar` module, the channel a plugin's native helper uses to talk to
+  Sakana Code.
 - `protocol/` — v0 JSON Schema contracts for plugins/relay; WIT is in
   `core/wit/`.
 - `std_modules/` — Built-in plugins shipped with Sakana Code; follows Sakana

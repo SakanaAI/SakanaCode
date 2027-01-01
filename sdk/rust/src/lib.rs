@@ -6,6 +6,10 @@
 /// Session paths, write-scope checks, and file operations for tool plugins.
 pub mod scoped_fs;
 
+/// The checked channel between Sakana Code and a plugin's native helper.
+#[cfg(target_os = "macos")]
+pub mod sidecar;
+
 /// Types for middleware events and actions.
 #[allow(clippy::all, missing_docs)]
 pub mod middleware {

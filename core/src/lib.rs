@@ -401,6 +401,7 @@ enabled = true
                     | EventMsg::AutoContinuation { .. }
                     | EventMsg::AutoContinuationDropped { .. }
                     | EventMsg::UserMessage(_)
+                    | EventMsg::ApprovalRequested(_)
                     | EventMsg::TurnAborted => {}
                 }
             }
@@ -480,6 +481,7 @@ enabled = true
                 | EventMsg::AutoContinuation { .. }
                 | EventMsg::AutoContinuationDropped { .. }
                 | EventMsg::UserMessage(_)
+                | EventMsg::ApprovalRequested(_)
                 | EventMsg::TurnAborted => {}
             }
         }
@@ -794,6 +796,7 @@ enabled = true
                         | EventMsg::AutoContinuation { .. }
                 | EventMsg::AutoContinuationDropped { .. }
                     | EventMsg::UserMessage(_)
+                    | EventMsg::ApprovalRequested(_)
                         | EventMsg::TurnAborted => {}
                     }
                 }
@@ -971,6 +974,7 @@ enabled = true
                 | EventMsg::AutoContinuation { .. }
                 | EventMsg::AutoContinuationDropped { .. }
                 | EventMsg::UserMessage(_)
+                | EventMsg::ApprovalRequested(_)
                 | EventMsg::TurnAborted => {}
             }
         }

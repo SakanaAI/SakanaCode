@@ -8,7 +8,9 @@
 //! stdout is codex-schema JSON Lines and stderr stays silent, so even a
 //! `2>&1` consumer parses cleanly. Every native event is also appended to
 //! `<session>.events.jsonl` beside the transcript, so metrics survive any
-//! pipe. Exit codes: 0 complete, 1 error, 130 interrupted.
+//! pipe. Exit codes: 0 complete, 1 error, 130 interrupted; a run that a signal
+//! interrupted, or whose output it cut off, exits with 128 plus the signal's
+//! number (SIGINT 130, SIGTERM 143, SIGHUP 129).
 //!
 //! The core has no approval prompts — the sandbox [`Policy`] bound at spawn
 //! decides all tool access — so a headless run can never block on a human.
@@ -16,27 +18,37 @@
 //! This file owns only the RUN ORCHESTRATION (gates → spawn → submit →
 //! settle); the reusable pieces live in submodules so both stay small as the
 //! surface grows: [`schema`] is the codex output contract, [`event_log`] the
-//! native-event JSONL, and [`drain`] the per-turn event pump.
+//! native-event JSONL, [`events`] the run's events and [`output`] its writes,
+//! each with how long a stopped run waits for them, and [`drain`] the per-turn
+//! event pump.
 //!
 //! [`Policy`]: sakanacode_core::policy::Policy
 
 mod drain;
 mod event_log;
+mod events;
+mod output;
 mod schema;
 
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use sakanacode_core::protocol::Op;
 use sakanacode_core::providers;
 use sakanacode_core::session::store::SessionStore;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 
 use crate::cli::PermissionMode;
+use crate::signals::StopSignals;
 use crate::spawn::{self, ClientSettings};
 use event_log::EventLog;
+use events::Events;
+use output::Output;
 use schema::{outcome_word, turn_failed};
 
 /// Headless run options.
@@ -50,8 +62,15 @@ pub struct Options {
 }
 
 /// Run a single turn and exit. `Error` terminal → exit(1); `TurnAborted` →
-/// exit(130); `TurnComplete` → exit(0). `prompt: None` reads the prompt from
-/// stdin (the `echo "…" | sakana -p` shape).
+/// exit(130), or 128 plus the number of the signal that interrupted the turn;
+/// `TurnComplete` → exit(0). `prompt: None` reads the prompt from stdin (the
+/// `echo "…" | sakana -p` shape).
+///
+/// A signal ends the session, which interrupts the turn, and the run waits
+/// until the session has shut down. After the signal, a write that does not
+/// finish within a grace period is given up, and the rest of the output is
+/// skipped. A run whose turn the signal interrupted, or whose output was given
+/// up, exits with that signal's code.
 ///
 /// In `--json` mode even pre-flight failures (no key, empty prompt, broken
 /// engine) keep the contract: a `turn.failed` line on stdout, exit 1, stderr
@@ -136,7 +155,8 @@ async fn run_inner(
         Arc::clone(&opts.store),
     );
     let mut log = EventLog::beside(convo.transcript_path());
-    let mut out = tokio::io::stdout();
+    let (stop, stopped) = watch::channel(false);
+    let mut out = Output::new(stopped.clone());
 
     // In text mode on stderr; `--json` logs it so stderr stays silent and a
     // merged `2>&1` stream remains parseable JSON Lines.
@@ -155,8 +175,7 @@ async fn run_inner(
             "transcript": convo.transcript_path(),
             "events": log.path(),
         });
-        let _ = out.write_all(header.to_string().as_bytes()).await;
-        let _ = out.write_all(b"\n").await;
+        out.write(format!("{header}\n").as_bytes()).await;
     } else {
         // The codex-style config block: what this run is, before it runs — so
         // a CI log always shows the model, sandbox, and workspace a surprise
@@ -181,18 +200,56 @@ async fn run_inner(
         eprintln!("Sakana Code");
     }
 
+    // Before the turn is submitted: from then on it can start a command, which
+    // a signal's default action would leave running.
+    let mut stop_signals = StopSignals::listen();
     let sub_id = convo.submitter().user_input(prompt);
-    let started = Instant::now();
-    // First Ctrl-C interrupts the turn (drains to TurnAborted → exit 130);
-    // a second one falls back to the OS default and kills the process.
-    let interrupter = convo.submitter();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            interrupter.interrupt();
+    let submitter = convo.submitter();
+    let exit_code = {
+        let mut events = Events::new(&mut convo, stopped);
+        let mut settled = pin!(settle(&mut events, &sub_id, &cwd, opts, &mut out, &mut log));
+        tokio::select! {
+            code = &mut settled => code,
+            signal_code = stop_signals.recv() => {
+                // `Events::next` ends the session too, but a write that blocks
+                // keeps the run from calling it until the write is given up.
+                // Until then the command would go on, and the session's time
+                // limit for the turn would not start.
+                submitter.interrupt();
+                submitter.submit(Op::End);
+                let _ = stop.send(true);
+                match settled.await {
+                    130 => signal_code,
+                    code => code,
+                }
+            }
         }
-    });
+    };
+
+    // Exiting before the turn is gone could leave its command running. The
+    // cost is that a slow middleware hook can delay the exit.
+    convo.shutdown().await;
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+    Ok(())
+}
+
+/// Drain the turn, then write the output file and the footer.
+///
+/// Returns the exit code, which is 130 for every interrupt and for a run whose
+/// output a stop signal cut off.
+async fn settle(
+    events: &mut Events<'_>,
+    sub_id: &str,
+    cwd: &Path,
+    opts: &Options,
+    out: &mut Output,
+    log: &mut EventLog,
+) -> i32 {
+    let started = Instant::now();
     let (mut exit_code, last_message, metrics) =
-        drain::drain_turn(&mut convo, &sub_id, opts, &mut out, &mut log).await;
+        drain::drain_turn(events, sub_id, opts, out, log).await;
 
     // `-o/--output-last-message`: persist the final assistant text. A run that
     // did not complete leaves the file alone: its last message is an interim
@@ -205,16 +262,17 @@ async fn run_inner(
         };
         if let Some(reason) = skipped {
             if !opts.json {
-                eprintln!("{reason}; {} not written", path.display());
+                out.note(&format!("{reason}; {} not written", path.display()))
+                    .await;
             }
-        } else if let Err(e) = write_last_message(&cwd, path, &last_message)
-            .with_context(|| format!("writing last message to {}", path.display()))
-        {
+        } else if let Some(Err(e)) = out.wait(write_last_message(cwd, path, last_message)).await {
+            let e = e.context(format!("writing last message to {}", path.display()));
             log::error!("{e:#}");
             if opts.json {
-                println!("{}", json!({"type": "error", "message": format!("{e:#}")}));
+                let line = json!({"type": "error", "message": format!("{e:#}")});
+                out.write(format!("{line}\n").as_bytes()).await;
             } else {
-                eprintln!("error: {e:#}");
+                out.note(&format!("error: {e:#}")).await;
             }
             exit_code = 1;
         }
@@ -223,19 +281,15 @@ async fn run_inner(
     // The metrics footer outlives the pipe (the log file holds the rest).
     // Silent in `--json`: `turn.completed` already carried the usage.
     if !opts.json {
-        eprintln!("tokens used");
-        eprintln!(
-            "{}",
-            metrics.footer(outcome_word(exit_code), started.elapsed().as_secs_f32())
-        );
+        out.note("tokens used").await;
+        out.note(&metrics.footer(outcome_word(exit_code), started.elapsed().as_secs_f32()))
+            .await;
     }
-
-    // Drop the conversation explicitly (cascades core shutdown) before exit.
-    drop(convo);
-    if exit_code != 0 {
-        std::process::exit(exit_code);
+    if out.lost() {
+        // Whatever the turn did, the run's output is incomplete.
+        return 130;
     }
-    Ok(())
+    exit_code
 }
 
 /// The CLI's kebab name for a sandbox mode.
@@ -267,18 +321,23 @@ async fn read_stdin_prompt() -> Result<String> {
 
 /// Write the final assistant message to `path` (resolved against `cwd` when
 /// relative), creating parent directories.
-fn write_last_message(cwd: &Path, path: &Path, text: &str) -> Result<()> {
+async fn write_last_message(cwd: &Path, path: &Path, text: String) -> Result<()> {
     let file = if path.is_absolute() {
         path.to_path_buf()
     } else {
         cwd.join(path)
     };
-    if let Some(parent) = file.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+    // The target can be a pipe that nobody reads. A write that blocks this
+    // thread would keep it from seeing a signal.
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = file.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-    }
-    std::fs::write(&file, text)?;
+        std::fs::write(&file, text)
+    })
+    .await??;
     Ok(())
 }
 
@@ -287,12 +346,14 @@ mod tests {
     use super::*;
 
     /// `-o` resolves relative paths against the workspace and creates parents.
-    #[test]
-    fn last_message_lands_relative_to_the_workspace() {
+    #[tokio::test]
+    async fn last_message_lands_relative_to_the_workspace() {
         let dir = std::env::temp_dir().join(format!("sakanacode-lastmsg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        write_last_message(&dir, Path::new("out/reply.md"), "pong").unwrap();
+        write_last_message(&dir, Path::new("out/reply.md"), "pong".to_string())
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("out/reply.md")).unwrap(),
             "pong"

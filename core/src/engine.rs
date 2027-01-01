@@ -157,6 +157,14 @@ impl EngineImpl {
                                 &submission_id,
                                 &Coded::new(error, "engine.wasm.handle_submission"),
                             );
+                            // Nothing can interrupt the turn once the loop is
+                            // gone, and the wait below has no limit for a turn
+                            // that was not interrupted. The cost is a turn cut
+                            // short when the module failed on something else.
+                            // That turn then reports an interrupt, and the
+                            // failure is reported under the submission that
+                            // caused it.
+                            session.cancel_task();
                             break;
                         }
                     }

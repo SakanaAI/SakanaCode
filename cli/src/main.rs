@@ -30,6 +30,7 @@ mod pragma;
 mod prefs;
 mod promotion_credit;
 mod sessions;
+mod signals;
 mod spawn;
 mod textutils;
 mod tool_summary;

@@ -1480,6 +1480,121 @@ mod tests {
         server.verify().await;
     }
 
+    /// An engine that starts a turn, then traps on the next submission.
+    ///
+    /// The turn is a single model request.
+    const TRAPS_ON_SECOND_SUBMISSION: &str = r#"
+(component
+  (import "sakanacode:engine/host@0.1.0" (instance $host
+    (export "spawn" (func
+      (param "submission-id" string) (param "func-name" string) (param "params-json" string)))
+    (export "call-llm" (func
+      (param "submission-id" string) (param "message-json" string) (result string)))))
+
+  (core module $libc
+    (memory (export "memory") 1)
+    ;; The first 8 bytes receive the result of `call-llm`.
+    (global $next (mut i32) (i32.const 8))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (global.get $next)
+      (global.set $next (i32.add (global.get $next) (local.get 3)))))
+  (core instance $libc (instantiate $libc))
+  (alias core export $libc "memory" (core memory $memory))
+  (alias core export $libc "realloc" (core func $realloc))
+
+  (core func $spawn (canon lower (func $host "spawn") (memory $memory)))
+  (core func $call_llm
+    (canon lower (func $host "call-llm") (memory $memory) (realloc $realloc)))
+
+  ;; Every string passed to the host is empty (address 0, length 0).
+  (core module $main
+    (import "host" "spawn" (func $spawn (param i32 i32 i32 i32 i32 i32)))
+    (import "host" "call-llm" (func $call_llm (param i32 i32 i32 i32 i32)))
+    (global $called (mut i32) (i32.const 0))
+    (func (export "handle-submission") (param i32 i32) (result i32)
+      (if (global.get $called) (then (unreachable)))
+      (global.set $called (i32.const 1))
+      (call $spawn
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+      (i32.const 1))
+    (func (export "invoke-single-turn") (param i32 i32))
+    (func (export "invoke-sub-task") (param i32 i32 i32 i32)
+      (call $call_llm
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))))
+  (core instance $main (instantiate $main
+    (with "host" (instance
+      (export "spawn" (func $spawn))
+      (export "call-llm" (func $call_llm))))))
+
+  (func (export "handle-submission") (param "submission-json" string) (result bool)
+    (canon lift (core func $main "handle-submission") (memory $memory) (realloc $realloc)))
+  (func (export "invoke-single-turn") (param "submission-json" string)
+    (canon lift (core func $main "invoke-single-turn") (memory $memory) (realloc $realloc)))
+  (func (export "invoke-sub-task") (param "func-name" string) (param "params-json" string)
+    (canon lift (core func $main "invoke-sub-task") (memory $memory) (realloc $realloc))))
+"#;
+
+    #[tokio::test]
+    async fn an_engine_that_traps_during_a_turn_stops_the_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(completion_response("late").set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+
+        let (submission_tx, submission_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cwd_guard = tempfile::tempdir().unwrap();
+        let cwd = cwd_guard.path().to_path_buf();
+        let manifest_path = cwd.join("manifest.toml");
+        std::fs::write(cwd.join("engine.wat"), TRAPS_ON_SECOND_SUBMISSION).unwrap();
+        std::fs::write(
+            &manifest_path,
+            "name = \"@test/traps\"\nkind = \"engine.wasm_module\"\napi_version = \"1.0.0\"\nsource = \"./engine.wat\"\n",
+        )
+        .unwrap();
+        let agent_state = Arc::new(
+            AgentState::default_with_client(LlmClient::new_http(
+                server.uri(),
+                "test-key",
+                "test-model",
+            ))
+            .with_policy(Policy::full_access())
+            .with_cwd(&cwd)
+            .with_event_sender(event_tx),
+        );
+        let session = loop_session("engine_trap_session", agent_state, submission_tx.clone());
+        let manifest = WasmEngineManifest::load_toml(&manifest_path).unwrap();
+        let imp = WasmEngineImpl::load(manifest).unwrap();
+        let engine_task = tokio::spawn(EngineImpl::Wasm(imp).main_loop(session, submission_rx));
+
+        submission_tx
+            .send(Submission::new(
+                "s_001",
+                UserInputPayload::new("please wait"),
+            ))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the turn must reach the model");
+
+        submission_tx
+            .send(Submission::new("s_interrupt", Op::Interrupt))
+            .unwrap();
+
+        let (events, at) = events_until_error(&mut event_rx).await;
+        assert_eq!(events[at].id, "s_interrupt");
+        tokio::time::timeout(Duration::from_secs(20), engine_task)
+            .await
+            .expect("the engine loop must not wait for the model's answer")
+            .expect("engine should terminate normally");
+    }
+
     async fn wait_until_turn_start(event_rx: &mut UnboundedReceiver<Event>) {
         while let Some(ev) = event_rx.recv().await {
             if ev.msg == EventMsg::TurnStarted {

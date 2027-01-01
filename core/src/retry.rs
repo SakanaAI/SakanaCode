@@ -152,17 +152,22 @@ impl std::fmt::Display for TimeoutOrCancelled {
 
 impl std::error::Error for TimeoutOrCancelled {}
 
-/// Run a cancellable asynchronous operation with retries.
+/// Run a cooperatively cancellable asynchronous operation with retries.
 ///
-/// This function repeatedly invokes `body` when it returns a retryable error.
-/// Before each retry, it calls `on_retry` with the error, the one-based retry
+/// Repeatedly invokes `body` with a clone of `cancel` when it returns a
+/// retryable error. Cancellation is checked before each attempt and during
+/// backoff waits; once an attempt is in flight, `body` handles `cancel`
+/// itself.
+///
+/// Before each retry, `on_retry` is called with the error, the one-based retry
 /// count, and the selected delay. Returning `false` from `on_retry` stops the
 /// retry loop.
 ///
 /// # Returns
 ///
 /// The inner result contains the operation's result. The outer result reports
-/// cancellation triggered through `cancel`. This function never returns
+/// cancellation triggered through `cancel` before an attempt starts or while
+/// waiting to retry. This function never returns
 /// [`TimeoutOrCancelled::Timeout`].
 ///
 /// If `Result<T, E>` can represent cancellation itself, the outer result can be
@@ -176,7 +181,7 @@ pub async fn run_with_retry<S, F, Fut, G, T, E>(
     mut body: F,
 ) -> Result<Result<T, E>, TimeoutOrCancelled>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(CancellationToken) -> Fut,
     Fut: Future<Output = Result<T, E>>,
     E: MaybeRetryable,
     G: FnMut(&E, usize, Duration) -> bool,
@@ -185,15 +190,18 @@ where
     let mut delays = scheduler.delays();
     let mut count = 0;
     loop {
-        let res = tokio::select! {
-            _ = cancel.cancelled() => {
-                return Err(TimeoutOrCancelled::Cancelled);
-            }
-            res = body() => res,
-        };
-        match res {
+        if cancel.is_cancelled() {
+            return Err(TimeoutOrCancelled::Cancelled);
+        }
+        // Let the in-flight attempt own `cancel` rather than racing an outer
+        // `select!`: operations with partial progress (such as streaming LLM
+        // replies) need to settle and return what they already received.
+        match body(cancel.clone()).await {
             Ok(ret) => return Ok(Ok(ret)),
             Err(err) if err.is_retryable() => {
+                if cancel.is_cancelled() {
+                    return Err(TimeoutOrCancelled::Cancelled);
+                }
                 let Some(delay) = delays.next() else {
                     return Ok(Err(err));
                 };
@@ -205,13 +213,139 @@ where
                 }
 
                 tokio::select! {
-                    _ = cancel.cancelled() => {
+                    biased;
+                    () = cancel.cancelled() => {
                         return Err(TimeoutOrCancelled::Cancelled);
                     }
-                    _ = tokio::time::sleep(delay) => {}
+                    () = tokio::time::sleep(delay) => {}
                 }
             }
             Err(err) => return Ok(Err(err)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TestErr(bool);
+
+    impl MaybeRetryable for TestErr {
+        fn is_retryable(&self) -> bool {
+            self.0
+        }
+
+        fn retry_after(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_lets_in_flight_body_settle_its_partial_result() {
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let schedule = StdSchedule::from_millis(1).with_max_attempts(3);
+
+        let result = run_with_retry(
+            &schedule,
+            &cancel,
+            |_, _, _| true,
+            |token| {
+                let trigger = cancel_trigger.clone();
+                async move {
+                    trigger.cancel();
+                    token.cancelled().await;
+                    // Yield once to prove an outer select does not drop the
+                    // body while it finishes settling its partial result.
+                    tokio::task::yield_now().await;
+                    Ok::<_, TestErr>("partial")
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Ok(Ok("partial")));
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_first_attempt_skips_body() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let schedule = StdSchedule::from_millis(1).with_max_attempts(3);
+
+        let result = run_with_retry(
+            &schedule,
+            &cancel,
+            |_, _, _| true,
+            |_| {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, TestErr>("should not run")
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err(TimeoutOrCancelled::Cancelled));
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_racing_a_retryable_error_skips_on_retry() {
+        let cancel = CancellationToken::new();
+        let retries = Arc::new(AtomicUsize::new(0));
+        let schedule = StdSchedule::from_millis(1).with_max_attempts(3);
+
+        let result = run_with_retry(
+            &schedule,
+            &cancel,
+            |_, _, _| {
+                retries.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            |token| async move {
+                token.cancel();
+                Err::<(), _>(TestErr(true))
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err(TimeoutOrCancelled::Cancelled));
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_in_on_retry_stops_even_with_zero_delay() {
+        let cancel = CancellationToken::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let schedule = StdSchedule::from_millis(0).with_max_attempts(5);
+
+        let result = run_with_retry(
+            &schedule,
+            &cancel,
+            |_, _, _| {
+                cancel.cancel();
+                true
+            },
+            |_| {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), _>(TestErr(true))
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Err(TimeoutOrCancelled::Cancelled));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

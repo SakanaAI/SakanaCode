@@ -224,7 +224,16 @@ impl Client {
             let status = resp.status();
             if !status.is_success() {
                 let retry_after = parse_retry_after(resp.headers());
-                let body = resp.text().await.unwrap_or_default();
+                let body =
+                    match check_timeout_and_cancel(|| resp.text(), &cancel, STREAM_IDLE_TIMEOUT)
+                        .await
+                    {
+                        Err(TimeoutOrCancelled::Cancelled) => {
+                            return Ok(Reply::cancelled_empty());
+                        }
+                        Err(TimeoutOrCancelled::Timeout) => String::new(),
+                        Ok(body) => body.unwrap_or_default(),
+                    };
                 return Err(LlmError::from_http_status(
                     status.as_u16(),
                     body,
@@ -290,13 +299,13 @@ where
     FFut: Future<Output = T>,
     F: FnOnce() -> FFut,
 {
-    let output = tokio::select! {
-        _ = cancel.cancelled() => Err(TimeoutOrCancelled::Cancelled),
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(TimeoutOrCancelled::Cancelled),
         output_or_timeout = tokio::time::timeout(timeout, f()) => {
             output_or_timeout.map_err(|_| TimeoutOrCancelled::Timeout)
         }
-    };
-    output
+    }
 }
 
 /// Delay from a `Retry-After` header; only the seconds form is parsed (the
@@ -656,5 +665,113 @@ mod tests {
             LlmError::Api { code: Some(code), .. } if code == "insufficient_quota"
         ));
         assert!(!err.is_retryable());
+    }
+
+    /// Cancelling while a non-2xx error response stalls on its body must
+    /// return promptly instead of hanging on `resp.text()`.
+    #[tokio::test]
+    async fn cancellation_interrupts_a_stalled_error_response_body() {
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let headers_sent = Arc::new(Notify::new());
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = {
+            let headers_sent = Arc::clone(&headers_sent);
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\n")
+                    .await
+                    .unwrap();
+                socket.flush().await.unwrap();
+                headers_sent.notify_one();
+                let _ = (&mut done_rx).await;
+            })
+        };
+
+        let cancel = CancellationToken::new();
+        let cancel_task = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                headers_sent.notified().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancel.cancel();
+            })
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            Client::new(format!("http://{addr}"), "key", "model").stream(
+                &[Message::user("hi")],
+                &[],
+                NullHandler,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("cancelling during a stalled error body must not hang")
+        .expect("cancellation is not an error");
+
+        cancel_task.await.unwrap();
+        let _ = done_tx.send(());
+        server.await.unwrap();
+
+        assert_eq!(result.message().content.as_deref(), Some(""));
+    }
+
+    /// Once cancelled, the SSE loop stops before pulling additional lines that
+    /// are already buffered in the stream.
+    #[tokio::test]
+    async fn cancellation_stops_before_reading_buffered_sse_lines() {
+        struct CancelOnFirstDelta(CancellationToken);
+
+        impl LlmStreamHandler for CancelOnFirstDelta {
+            fn on_message_delta(&mut self, _content: &str) -> Result<(), anyhow::Error> {
+                self.0.cancel();
+                Ok(())
+            }
+        }
+
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"second\"}\n\n",
+                    "data: {\"type\":\"response.completed\"}\n\n",
+                ),
+                "text/event-stream",
+            ),
+        )
+        .await;
+
+        for round in 0..20 {
+            let cancel = CancellationToken::new();
+            let reply = Client::new(server.uri(), "key", "model")
+                .stream(
+                    &[Message::user("hi")],
+                    &[],
+                    CancelOnFirstDelta(cancel.clone()),
+                    &cancel,
+                )
+                .await
+                .expect("cancellation is not an error");
+
+            assert_eq!(
+                reply.message().content.as_deref(),
+                Some("first"),
+                "round {round}: buffered SSE lines were consumed after cancel"
+            );
+        }
     }
 }

@@ -92,7 +92,7 @@ impl Retryable {
                     handler_on_retry.on_retry(err, delay, max_attempts);
                     true
                 },
-                || {
+                |cancel| {
                     self.inner
                         .stream(&messages, &tools, Arc::clone(&handler), &cancel)
                 },
@@ -326,5 +326,93 @@ mod tests {
 
         assert_eq!(reply.message().content.as_deref(), Some(""));
         assert!(reply.usage().is_none());
+    }
+
+    /// Cancelling mid-stream through `Retryable` must preserve the text already
+    /// received instead of letting an outer select drop the stream accumulator.
+    #[tokio::test]
+    async fn cancellation_mid_stream_preserves_partial_text() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        struct NotifyOnDelta(Arc<Notify>);
+
+        impl LlmStreamHandler for NotifyOnDelta {
+            fn on_message_delta(&mut self, _content: &str) -> Result<(), anyhow::Error> {
+                self.0.notify_one();
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+
+        let server = tokio::spawn(async move {
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"partial answer\"}\n\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"\"}}\n\n",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"comm\"}\n\n",
+            );
+            loop {
+                let mut done = done_rx.clone();
+                let accepted = tokio::select! {
+                    biased;
+                    _ = done.changed() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut socket, _)) = accepted else {
+                    break;
+                };
+                let mut hold = done_rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(sse.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    let _ = hold.changed().await;
+                });
+            }
+        });
+
+        let client = LlmClient::new_http(format!("http://{addr}"), "key", "model")
+            .with_retry_schedule(fast_retry_schedule(3));
+
+        for round in 0..20 {
+            let cancel = CancellationToken::new();
+            let seen = Arc::new(Notify::new());
+            let cancel_task = {
+                let cancel = cancel.clone();
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    seen.notified().await;
+                    tokio::task::yield_now().await;
+                    cancel.cancel();
+                })
+            };
+
+            let reply = client
+                .stream(&[Message::user("hi")], &[], NotifyOnDelta(seen), &cancel)
+                .await
+                .expect("cancellation is not an error");
+            cancel_task.await.unwrap();
+
+            assert_eq!(
+                reply.message().content.as_deref(),
+                Some("partial answer"),
+                "round {round}: partial streamed text was lost on cancel"
+            );
+            assert!(reply.message().tool_calls.is_none());
+            assert!(reply.message().response_items.is_empty());
+        }
+
+        let _ = done_tx.send(true);
+        server.await.unwrap();
     }
 }

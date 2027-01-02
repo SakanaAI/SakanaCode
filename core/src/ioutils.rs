@@ -1,7 +1,7 @@
 //! I/O helpers shared by file and process-output code.
 
 use std::fs::OpenOptions;
-use std::io::{self, BufRead, Write as _};
+use std::io::{self, BufRead, Read as _, Write as _};
 use std::path::Path;
 
 use anyhow::Context as _;
@@ -172,32 +172,45 @@ fn unfinished_tail(bytes: &[u8]) -> usize {
 /// Read one line, failing if it exceeds `max_bytes`.
 ///
 /// Returns the number of bytes read, including the delimiter. Returns `0` at
-/// EOF. The line is appended to `line` by [`BufRead::read_line`].
+/// EOF. At most `max_bytes + 1` bytes of the line are retained, so an overlong
+/// line is rejected without buffering the whole of it. When that prefix does
+/// not already end the line, the rest is discarded through the next newline
+/// or EOF so the reader stays aligned, still without retaining those bytes.
+/// The line is appended to `line` on success and `line` is left unchanged on
+/// error.
 ///
 /// # Errors
 ///
-/// When reading fails or the line exceeds `max_bytes`.
+/// When reading fails, the line is not valid UTF-8, or the line exceeds
+/// `max_bytes`.
 pub fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     line: &mut String,
     max_bytes: usize,
 ) -> Result<usize, String> {
-    let mut total = 0usize;
-    loop {
-        let read = reader
-            .read_line(line)
-            .map_err(|e| format!("read failed: {e}"))?;
-        if read == 0 {
-            return Ok(total);
+    let mut bytes = Vec::new();
+    // One byte past the limit: an ending exactly at `max_bytes` is accepted,
+    // and one more byte proves the line is too long without retaining the rest.
+    let read = reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if read > max_bytes {
+        // A writer blocked on a full pipe cannot finish until the rest of an
+        // unfinished line is consumed. A prefix that already ends with `\n`
+        // is a complete line; discarding further would drop the next one.
+        if !bytes.ends_with(b"\n") {
+            reader
+                .skip_until(b'\n')
+                .map_err(|e| format!("read failed: {e}"))?;
         }
-        total += read;
-        if total > max_bytes {
-            return Err(format!("response line exceeds {max_bytes} bytes"));
-        }
-        if line.ends_with('\n') {
-            return Ok(total);
-        }
+        return Err(format!("response line exceeds {max_bytes} bytes"));
     }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| "read failed: stream did not contain valid UTF-8".to_owned())?;
+    line.push_str(text);
+    Ok(read)
 }
 
 /// Collect both process outputs and the exit code under a deadline.
@@ -312,14 +325,131 @@ mod tests {
     #[test]
     fn read_bounded_line_enforces_the_limit() {
         let mut line = String::new();
-        let mut reader = std::io::Cursor::new(b"abc\n");
+        let mut reader = std::io::Cursor::new(b"abc\nrest");
         assert_eq!(read_bounded_line(&mut reader, &mut line, 4).unwrap(), 4);
         assert_eq!(line, "abc\n");
+        assert_eq!(
+            reader.position(),
+            4,
+            "a complete line stops at its delimiter"
+        );
 
-        let mut line = String::new();
+        let mut line = String::from("kept");
         let mut reader = std::io::Cursor::new(b"abcdef");
         let error = read_bounded_line(&mut reader, &mut line, 3).unwrap_err();
         assert!(error.contains("exceeds 3 bytes"), "{error}");
+        assert_eq!(line, "kept", "the line is left unchanged on error");
+        assert_eq!(
+            reader.position(),
+            6,
+            "an unfinished overlong line is discarded through EOF"
+        );
+    }
+
+    /// An overlong line is rejected without retaining more than one byte past
+    /// the limit. The rest is discarded so a later read starts at EOF.
+    #[test]
+    fn read_bounded_line_stops_reading_at_the_limit() {
+        let mut line = String::new();
+        let mut reader = std::io::Cursor::new(vec![b'a'; 1024 * 1024]);
+        let error = read_bounded_line(&mut reader, &mut line, 16).unwrap_err();
+        assert!(error.contains("exceeds 16 bytes"), "{error}");
+        assert!(line.is_empty());
+        assert_eq!(
+            reader.position(),
+            1024 * 1024,
+            "discards the rest of the unfinished line without storing it"
+        );
+    }
+
+    #[test]
+    fn read_bounded_line_accepts_a_line_ending_at_the_limit() {
+        let mut line = String::new();
+        let mut reader = std::io::Cursor::new(b"abcd");
+        assert_eq!(read_bounded_line(&mut reader, &mut line, 4).unwrap(), 4);
+        assert_eq!(line, "abcd");
+
+        let mut line = String::from("kept");
+        let mut reader = std::io::Cursor::new(b"abcde\nnext\n");
+        let error = read_bounded_line(&mut reader, &mut line, 4).unwrap_err();
+        assert!(error.contains("exceeds 4 bytes"), "{error}");
+        assert_eq!(line, "kept");
+        let mut next = String::new();
+        assert_eq!(read_bounded_line(&mut reader, &mut next, 16).unwrap(), 5);
+        assert_eq!(next, "next\n");
+    }
+
+    #[test]
+    fn read_bounded_line_handles_utf8_across_refills_and_rejects_invalid_bytes() {
+        let mut line = String::new();
+        let mut reader =
+            std::io::BufReader::with_capacity(1, std::io::Cursor::new("日本\n".as_bytes()));
+        assert_eq!(read_bounded_line(&mut reader, &mut line, 7).unwrap(), 7);
+        assert_eq!(line, "日本\n");
+
+        let mut line = String::from("kept");
+        let mut reader = std::io::Cursor::new(b"a\xff\nnext\n");
+        let error = read_bounded_line(&mut reader, &mut line, 16).unwrap_err();
+        assert!(error.contains("valid UTF-8"), "{error}");
+        assert_eq!(line, "kept", "the line is left unchanged on error");
+        let mut next = String::new();
+        assert_eq!(read_bounded_line(&mut reader, &mut next, 16).unwrap(), 5);
+        assert_eq!(
+            next, "next\n",
+            "a complete invalid line leaves the next one"
+        );
+    }
+
+    /// The newline sitting one byte past the limit still ends the line, so the
+    /// following line stays available.
+    #[test]
+    fn read_bounded_line_keeps_the_next_line_when_the_limit_is_the_newline() {
+        let mut line = String::from("kept");
+        let mut reader = std::io::Cursor::new(b"abcd\nnext\n");
+        let error = read_bounded_line(&mut reader, &mut line, 4).unwrap_err();
+        assert!(error.contains("exceeds 4 bytes"), "{error}");
+        assert_eq!(line, "kept");
+        let mut next = String::new();
+        assert_eq!(read_bounded_line(&mut reader, &mut next, 16).unwrap(), 5);
+        assert_eq!(next, "next\n");
+    }
+
+    /// An unfinished overlong line is discarded through its newline so the
+    /// following line can be read.
+    #[test]
+    fn read_bounded_line_discards_the_rest_of_an_unfinished_overlong_line() {
+        let mut line = String::from("kept");
+        let mut reader = std::io::Cursor::new(b"abcdef\nnext\n");
+        let error = read_bounded_line(&mut reader, &mut line, 4).unwrap_err();
+        assert!(error.contains("exceeds 4 bytes"), "{error}");
+        assert_eq!(line, "kept");
+        let mut next = String::new();
+        assert_eq!(read_bounded_line(&mut reader, &mut next, 16).unwrap(), 5);
+        assert_eq!(next, "next\n");
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_invalid_utf8_without_a_trailing_newline() {
+        let mut line = String::from("kept");
+        let mut reader = std::io::Cursor::new(b"a\xff");
+        let error = read_bounded_line(&mut reader, &mut line, 16).unwrap_err();
+        assert!(error.contains("valid UTF-8"), "{error}");
+        assert_eq!(line, "kept");
+        assert_eq!(reader.position(), 2);
+        let mut next = String::new();
+        assert_eq!(read_bounded_line(&mut reader, &mut next, 16).unwrap(), 0);
+    }
+
+    #[test]
+    fn read_bounded_line_discards_an_overlong_invalid_utf8_line() {
+        let mut line = String::from("kept");
+        let mut reader = std::io::Cursor::new(b"ab\xffcdef\nnext\n");
+        let error = read_bounded_line(&mut reader, &mut line, 4).unwrap_err();
+        assert!(error.contains("exceeds 4 bytes"), "{error}");
+        assert_eq!(line, "kept");
+        let mut next = String::new();
+        assert_eq!(read_bounded_line(&mut reader, &mut next, 16).unwrap(), 5);
+        assert_eq!(next, "next\n");
     }
 
     #[tokio::test]

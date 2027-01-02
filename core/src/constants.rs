@@ -384,10 +384,12 @@ pub(crate) mod tool {
 
     /// How long `bash` and each `bash_poll` wait for a command to finish.
     // The model cannot choose this. Given the choice it asks for one second
-    // and polls, and every poll is a model request. Four minutes also ends
-    // before a prompt cache typically expires, at five.
+    // and polls, and every poll is a model request. Four and a half minutes
+    // ends before a prompt cache typically expires, at five. The tool
+    // descriptions say "about 4 minutes" so that a `sleep` the model sizes to
+    // match finishes inside one wait.
     pub const BASH_WAIT: std::time::Duration =
-        std::time::Duration::from_secs(if cfg!(test) { 1 } else { 240 });
+        std::time::Duration::from_secs(if cfg!(test) { 1 } else { 270 });
 
     /// How the `powershell` tool starts a confined command on Windows, before
     /// its script; `sandbox::backend` proves the sandbox with the same line.

@@ -54,7 +54,7 @@ impl BuiltinModule for ShellModule {
 
 define_tool!(
     name = "bash",
-    description = "Run a shell command and return its combined stdout/stderr and exit code. A command still running after 4 minutes returns its output so far and a job ID for bash_poll. Start servers and watchers in the background with their output redirected to a file.",
+    description = "Run a shell command and return its combined stdout/stderr and exit code. A command still running after about 4 minutes returns its output so far and a job ID for bash_poll. Start servers and watchers in the background with their output redirected to a file.",
     args = {
         command: String => ( type = "string", description = "Shell command to execute." ),
         workdir: Option<String> => (
@@ -86,7 +86,7 @@ define_tool!(
 
 define_tool!(
     name = "bash_poll",
-    description = "Wait for a running bash job. Returns its new output as soon as it exits, or after 4 minutes if it is still running. Collect every job before you end your turn: any left are stopped and their output is lost.",
+    description = "Wait for a running bash job. Returns its new output as soon as it exits, or after about 4 minutes if it is still running. Collect every job before you end your turn: any left are stopped and their output is lost.",
     args = {
         job_id: String => ( type = "string", description = "Job ID returned by bash in this turn." ),
         terminate: Option<bool> => ( type = "boolean", description = "Stop this job and everything it started now." ),

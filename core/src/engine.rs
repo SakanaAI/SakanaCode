@@ -11,6 +11,7 @@ use crate::error::Coded;
 use crate::middleware::ModuleLoadReport;
 use crate::protocol::{Op, Submission, UserInputPayload};
 use crate::session::Session;
+use crate::tools::builtins::with_turn_scope;
 use crate::wasm_runtime::{best_effort_name, WasmManifest};
 
 pub(crate) mod builtin;
@@ -188,13 +189,13 @@ impl EngineImpl {
         session.emit(&id, crate::protocol::EventMsg::TurnStarted);
         let result = match self {
             Self::Builtin => {
-                builtin::run_turn(&session, &id, &UserInputPayload::new(&text), cancel).await;
+                let input = UserInputPayload::new(&text);
+                with_turn_scope(builtin::run_turn(&session, &id, &input, cancel)).await;
                 Ok(())
             }
             Self::Wasm(imp) => {
-                let result = imp
-                    .run_single_turn(Arc::clone(&session), id.clone(), text, cancel)
-                    .await;
+                let turn = imp.run_single_turn(Arc::clone(&session), id.clone(), text, cancel);
+                let result = with_turn_scope(turn).await;
                 if let Err(error) = &result {
                     session
                         .emit_turn_failed(&id, &Coded::new(error, "engine.wasm.run_single_turn"));

@@ -7,6 +7,7 @@ use super::common_tasks::{run_compaction, spawn_compaction};
 use crate::client::message::Message;
 use crate::protocol::{Op, Submission, UserInputPayload};
 use crate::session::Session;
+use crate::tools::builtins::stop_turn_jobs;
 use crate::transcript::CompactionReason;
 
 pub fn handle_submission(session: Arc<Session>, sub: Submission) -> ControlFlow<()> {
@@ -110,6 +111,7 @@ pub async fn run_turn(
                 Ok(_) => compaction_helps = !session.over_compact_limit(),
                 Err(e) => {
                     if !cancel.is_cancelled() {
+                        stop_turn_jobs().await;
                         session.emit_turn_failed(id, &e);
                         is_err = true;
                     }
@@ -438,6 +440,155 @@ mod tests {
                     .iter()
                     .any(|item| item["type"] == "function_call_output")
             })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_handle_and_poll_result_reach_the_next_requests() {
+        check_bash_yield(async |session| {
+            assert!(!session.set_busy());
+            spawn_turn(
+                Arc::clone(&session),
+                "turn-1".to_owned(),
+                UserInputPayload::new("run"),
+            );
+            session.wait_task().await;
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wasm_single_turn_can_poll_bash() {
+        check_bash_yield(async |session| {
+            let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../test_modules/std_engine/manifest.toml");
+            crate::engine::EngineBuilder::wasm(&manifest)
+                .build()
+                .unwrap()
+                .run_single_turn(
+                    session,
+                    "turn-1".into(),
+                    "run".into(),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    async fn check_bash_yield(run: impl std::ops::AsyncFnOnce(Arc<Session>)) {
+        use serde_json::{json, Value};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request};
+
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let server = MockServer::start().await;
+        let (agent, _events) = AgentState::test_with_cwd_and_event_rx(
+            LlmClient::new_http(server.uri(), "test-key", "test-model"),
+            dir.path(),
+        );
+        let call = |name: &str, args: Value| {
+            sse(
+                &[json!({
+                    "type": "response.output_item.done", "output_index": 0,
+                    "item": {"type": "function_call", "call_id": format!("call_{name}"),
+                             "name": name, "arguments": args.to_string()},
+                })],
+                1,
+            )
+        };
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body = request.body_json::<Value>().unwrap();
+                let last = body["input"].as_array().unwrap().last().unwrap();
+                match last["call_id"].as_str() {
+                    None => call("bash", json!({
+                        "command": "echo first; while [ ! -f release ]; do sleep 0.05; done; echo last >&2; exit 3",
+                        "timeout_ms": 15000
+                    })),
+                    Some("call_bash") => {
+                        let output = last["output"].as_str().unwrap();
+                        assert!(output.contains("first"), "{output}");
+                        let id = output.lines().next().unwrap().strip_prefix("Process running with job ID ").unwrap();
+                        std::fs::write(&release, "").unwrap();
+                        call("bash_poll", json!({"job_id": id}))
+                    }
+                    Some("call_bash_poll") => {
+                        let output = last["output"].as_str().unwrap();
+                        assert!(output.starts_with("exit code 3\nelapsed "), "{output}");
+                        assert!(output.contains("last") && !output.contains("first"));
+                        text_reply("done")
+                    }
+                    other => panic!("unexpected call {other:?}"),
+                }
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+        run(Arc::new(Session::new("yield", agent))).await;
+        server.verify().await;
+    }
+
+    /// A turn stops its bash jobs before it reports its end: `sakana exec` may
+    /// exit on that event, which skips any later cleanup.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_jobs_stop_before_the_turn_completes() {
+        check_bash_stops(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_jobs_stop_before_a_failed_request_is_reported() {
+        check_bash_stops(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn check_bash_stops(fail: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        // With no mock mounted, every request gets a 404.
+        let server = wiremock::MockServer::start().await;
+        let client = LlmClient::new_http(server.uri(), "test-key", "test-model");
+        let (agent, mut events) = AgentState::test_with_cwd_and_event_rx(client, dir.path());
+        let session = Session::new("stop", agent);
+        crate::tools::builtins::with_turn_scope(async {
+            let args = r#"{"command":"echo $$ > pid; exec sleep 30"}"#;
+            let out = session
+                .agent_state()
+                .dispatch_tool("bash", args, &CancellationToken::new(), "stop")
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, None);
+            let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+            let pid = pid.trim().parse().unwrap();
+            assert!(crate::process_tree::testing::is_running(pid));
+            let end_turn = async {
+                if fail {
+                    let cancel = CancellationToken::new();
+                    assert!(session.call_llm("turn", &cancel).await.is_err());
+                } else {
+                    session.finish_turn_completed("turn").await;
+                }
+            };
+            // The check blocks this test's only thread, so a job still alive at
+            // the event stays alive. `biased` runs it right after the event.
+            let check_at_end = async {
+                while let Some(event) = events.recv().await {
+                    if event.msg.ends_turn() {
+                        assert_eq!(matches!(event.msg, EventMsg::Error { .. }), fail);
+                        return crate::process_tree::testing::stops_running(pid);
+                    }
+                }
+                false
+            };
+            let ((), stopped) = tokio::join!(biased; end_turn, check_at_end);
+            assert!(stopped, "the job outlived the event that ends the turn");
+        })
+        .await;
     }
 
     /// Two tool calls in one reply run concurrently: each writes its own marker

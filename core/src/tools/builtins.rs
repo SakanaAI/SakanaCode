@@ -28,6 +28,17 @@ mod sub_agent;
 #[cfg(test)]
 mod testing;
 
+#[cfg(not(windows))]
+pub(crate) use shell::jobs::{stop_turn_jobs, with_turn_scope};
+
+#[cfg(windows)]
+pub(crate) async fn with_turn_scope<F: std::future::Future>(turn: F) -> F::Output {
+    turn.await
+}
+
+#[cfg(windows)]
+pub(crate) async fn stop_turn_jobs() {}
+
 use std::sync::Arc;
 
 use super::registry::{ModuleSpec, ToolRegistry};
@@ -124,6 +135,8 @@ mod tests {
         for expected in [
             #[cfg(not(target_os = "windows"))]
             "bash",
+            #[cfg(not(target_os = "windows"))]
+            "bash_poll",
             #[cfg(target_os = "windows")]
             "powershell",
             "read_file",

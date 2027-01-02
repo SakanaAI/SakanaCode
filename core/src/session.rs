@@ -863,6 +863,7 @@ impl Session {
     /// task that never was.
     pub(crate) async fn finish_turn_aborted(&self, id: &str) {
         log::info!("Turn {id} aborted.");
+        crate::tools::builtins::stop_turn_jobs().await;
         if let Some(audit) = self
             .middleware_host()
             .notify_turn_cancelled(
@@ -882,6 +883,7 @@ impl Session {
     /// Notify middleware and emit the terminal `TurnCompleted`.
     pub(crate) async fn finish_turn_completed(&self, id: &str) {
         log::info!("Turn {id} completed.");
+        crate::tools::builtins::stop_turn_jobs().await;
         self.notify_middleware_turn_completed(id).await;
         self.emit_turn_complete(id);
     }
@@ -1059,7 +1061,7 @@ impl Session {
                 id: id_str.clone(),
             };
             self.emit(&id_str, EventMsg::TurnStarted);
-            f(Arc::clone(&self), cancel_token).await;
+            crate::tools::builtins::with_turn_scope(f(Arc::clone(&self), cancel_token)).await;
         });
         *session.task.lock().unwrap() = Some(task);
     }
@@ -1357,18 +1359,23 @@ impl Session {
                 session: self,
                 retry_count: 0,
             };
-            let reply = self
+            let reply = match self
                 .client()
                 .stream(&messages, &tool_specs, handler, cancel)
                 .await
-                .map_err(|e| {
+            {
+                Ok(reply) => reply,
+                Err(e) => {
                     if matches!(e, LlmError::ContextWindowExceeded(_)) {
                         self.token_count.mark_full(self.compact_limit());
                     }
+                    // The `Error` event ends the turn for clients.
+                    crate::tools::builtins::stop_turn_jobs().await;
                     self.emit_turn_failed(id, &e);
                     log::error!("{e:#}");
-                    SessionError::LlmCall(e)
-                })?;
+                    return Err(SessionError::LlmCall(e));
+                }
+            };
             let mut reply_msg = reply.message().clone();
 
             if let Some(usage) = reply.usage() {
